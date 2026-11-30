@@ -14,6 +14,7 @@ mod glyph;
 mod hairline;
 mod hover;
 mod modules;
+mod persist;
 mod popup;
 mod regions;
 mod reserve;

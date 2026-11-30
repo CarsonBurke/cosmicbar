@@ -109,7 +109,7 @@ Placing a module is what starts its subscription; leaving it out costs nothing.
 | `bluetooth` | connected count and battery, scan, connect | BlueZ |
 | `volume` | sink and source levels, device switching | libpulse |
 | `mpris` | what is playing, working transport | MPRIS2 signals |
-| `notifications` | rich notification list with inline local images and do-not-disturb | mako's D-Bus interface |
+| `notifications` | notifications grouped by app with arrival times, timed do-not-disturb, restore | mako's D-Bus interface |
 | `tray` | tray icons with real menus | StatusNotifierItem host |
 | `updates` | pending packages, upgrade in a terminal | `checkupdates` |
 | `battery` | charge and time left, peripherals too | UPower |
@@ -158,6 +158,10 @@ Joining or dropping a network and the power actions keep the popup open and
 answer in the row that started them: pending, then the result or the reason it
 failed. A power action that succeeds closes the popup, since it takes you away
 from the desktop.
+
+Do not disturb can run for an hour or until 8:00. The bar keeps the end time in
+`$XDG_STATE_HOME/cosmicbar/state.toml` and turns mako's mode off when it passes,
+including on the next start if it passed while the bar was not running.
 
 Brightness discovers internal panels and external monitors together. Open its
 popup or reload to discover newly connected displays; background DDC reads stop

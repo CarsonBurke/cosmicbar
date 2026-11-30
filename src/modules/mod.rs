@@ -443,6 +443,10 @@ impl Modules {
     /// bindings of the waybar config this replaces. Anything not listed falls
     /// through to the bar's default, which is to open the module's popup.
     pub fn right_click(&self, id: ModuleId) -> Option<Message> {
+        // An extension names its own verb in its frame, or has none.
+        if let ModuleId::Extension(index) = id {
+            return self.extensions.get(&index)?.right_click();
+        }
         let event = match id {
             // Pausing is the verb you want without looking, and the popup's own
             // controls stay for everything else.

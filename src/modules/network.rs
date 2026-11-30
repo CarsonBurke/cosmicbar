@@ -469,23 +469,27 @@ impl State {
             actions,
         ));
 
-        let mut connection = popup::column().push(field(
-            ctx,
-            "state",
-            state_name(snapshot.state, snapshot.connectivity),
-        ));
+        let mut connection = popup::column().push(
+            popup::detail_row("state", state_name(snapshot.state, snapshot.connectivity), ctx),
+        );
         if let Some(active) = &snapshot.primary {
             if !active.device.iface.is_empty() {
-                connection = connection.push(field(ctx, "interface", active.device.iface.clone()));
+                connection = connection.push(
+                    popup::detail_row("interface", active.device.iface.clone(), ctx),
+                );
             }
             if !active.ip4.addresses.is_empty() {
-                connection = connection.push(field(ctx, "ipv4", active.ip4.addresses.join(", ")));
+                connection = connection.push(
+                    popup::detail_row("ipv4", active.ip4.addresses.join(", "), ctx),
+                );
             }
             if let Some(gateway) = &active.ip4.gateway {
-                connection = connection.push(field(ctx, "gateway", gateway.clone()));
+                connection = connection.push(popup::detail_row("gateway", gateway.clone(), ctx));
             }
             if !active.ip4.dns.is_empty() {
-                connection = connection.push(field(ctx, "dns", active.ip4.dns.join(", ")));
+                connection = connection.push(
+                    popup::detail_row("dns", active.ip4.dns.join(", "), ctx),
+                );
             }
             if let Some(ap) = &active.ap {
                 let mut signal =
@@ -493,31 +497,30 @@ impl State {
                 if let Some(bitrate) = active.bitrate {
                     signal.push_str(&format!(" · {} Mb/s", bitrate / 1000));
                 }
-                connection = connection.push(field(ctx, "signal", signal));
+                connection = connection.push(popup::detail_row("signal", signal, ctx));
             }
             if let Some(speed) = active.speed.filter(|speed| *speed > 0) {
                 let carrier = match active.carrier {
                     Some(false) => " · no carrier",
                     _ => "",
                 };
-                connection = connection.push(field(ctx, "link", format!("{speed} Mb/s{carrier}")));
+                connection = connection.push(
+                    popup::detail_row("link", format!("{speed} Mb/s{carrier}"), ctx),
+                );
             }
             connection = connection.push(match self.rates {
                 Some((rx, tx)) => {
                     // Down and up are one reading, so each direction keeps its
                     // glyph beside its own number the way a bar cell does.
                     let muted = cosmic::theme::Text::Color(palette.muted());
-                    labelled(
-                        ctx,
-                        "traffic",
-                        widget::Row::new()
-                            .push(crate::theme::label(ICON_DOWN, rate(rx), ctx.small(), muted))
-                            .push(crate::theme::label(ICON_UP, rate(tx), ctx.small(), muted))
-                            .spacing(popup::ROW_GAP)
-                            .width(Length::Fill),
-                    )
+                    let rates = widget::Row::new()
+                        .push(crate::theme::label(ICON_DOWN, rate(rx), ctx.small(), muted))
+                        .push(crate::theme::label(ICON_UP, rate(tx), ctx.small(), muted))
+                        .spacing(popup::ROW_GAP)
+                        .width(Length::Fill);
+                    popup::detail_row_with("traffic", rates, ctx)
                 }
-                None => field(ctx, "traffic", "sampling…"),
+                None => popup::detail_row("traffic", "sampling…", ctx),
             });
             if !snapshot.secondary.is_empty() {
                 let also = snapshot
@@ -526,7 +529,7 @@ impl State {
                     .map(|active| active.id.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
-                connection = connection.push(field(ctx, "also up", also));
+                connection = connection.push(popup::detail_row("also up", also, ctx));
             }
         }
         card = card.block(connection);
@@ -857,33 +860,6 @@ fn rate(bytes: f64) -> String {
     }
 }
 
-/// Width of the label column in the connection block. Fixed rather than sized
-/// to each label, because it is what makes the labels of one block line up:
-/// shrink-to-fit would start every value at its own left edge.
-const LABEL_WIDTH: f32 = 76.0;
-
-/// One line of the connection block: its label in that column, its value
-/// beside it.
-fn labelled<'a>(
-    ctx: &Ctx,
-    label: &'a str,
-    value: impl Into<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    widget::Row::new()
-        .spacing(popup::ROW_GAP)
-        .push(popup::section(label, ctx).width(Length::Fixed(LABEL_WIDTH)))
-        .push(value)
-        .into()
-}
-
-/// The common case, where the value is nothing but text.
-fn field<'a>(
-    ctx: &Ctx,
-    label: &'a str,
-    value: impl Into<std::borrow::Cow<'a, str>> + 'a,
-) -> Element<'a, Message> {
-    labelled(ctx, label, popup::detail(value, ctx).width(Length::Fill))
-}
 
 /// `+N more` when a list was cut off.
 fn more<'a>(

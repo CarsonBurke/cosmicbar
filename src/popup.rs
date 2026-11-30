@@ -301,6 +301,109 @@ pub fn detail<'a>(text: impl Into<Cow<'a, str>> + 'a, ctx: &Ctx) -> Text<'a> {
         .class(cosmic::theme::Text::Color(ctx.palette.muted()))
 }
 
+/// Width of the label column in a block of [`detail_row`]s. Fixed rather than
+/// shrink-to-fit: it is what puts the values of one block - load, clock and
+/// temperature; address, gateway and dns - in one column instead of each at
+/// the indent its own label happened to need.
+pub const LABEL_WIDTH: f32 = 76.0;
+
+/// One labelled reading in a popup block: an optional glyph, its label in the
+/// column every other row of the card shares, and its value.
+///
+/// Built with [`detail_row`] for a text value, or [`detail_row_with`] for a
+/// value that is a widget of its own (two rates side by side), then turned into
+/// an element wherever an element is expected.
+pub struct DetailRow<'a> {
+    glyph: Option<&'a str>,
+    label: Cow<'a, str>,
+    value: Value<'a>,
+    color: Option<Color>,
+    size: f32,
+    faint: Color,
+    muted: Color,
+}
+
+enum Value<'a> {
+    Text(Cow<'a, str>),
+    Widget(Element<'a, Message>),
+}
+
+/// A row whose value is text: `ipv4  192.168.1.4/24`.
+pub fn detail_row<'a>(
+    label: impl Into<Cow<'a, str>>,
+    value: impl Into<Cow<'a, str>>,
+    ctx: &Ctx,
+) -> DetailRow<'a> {
+    DetailRow::new(label.into(), Value::Text(value.into()), ctx)
+}
+
+/// A row whose value is already a widget, laid out in the value column.
+pub fn detail_row_with<'a>(
+    label: impl Into<Cow<'a, str>>,
+    value: impl Into<Element<'a, Message>>,
+    ctx: &Ctx,
+) -> DetailRow<'a> {
+    DetailRow::new(label.into(), Value::Widget(value.into()), ctx)
+}
+
+impl<'a> DetailRow<'a> {
+    fn new(label: Cow<'a, str>, value: Value<'a>, ctx: &Ctx) -> Self {
+        Self {
+            glyph: None,
+            label,
+            value,
+            color: None,
+            size: ctx.small(),
+            faint: ctx.palette.faint(),
+            muted: ctx.palette.muted(),
+        }
+    }
+
+    /// A nerd-font glyph before the label. It takes the value's colour,
+    /// because what it stands for is the state of that reading.
+    pub fn glyph(mut self, glyph: &'a str) -> Self {
+        self.glyph = Some(glyph);
+        self
+    }
+
+    /// The colour of the reading - a temperature's tier, a pool's share -
+    /// instead of the quiet default. Applies to the glyph and to a text value.
+    pub fn color(mut self, color: Color) -> Self {
+        self.color = Some(color);
+        self
+    }
+}
+
+impl<'a> From<DetailRow<'a>> for Element<'a, Message> {
+    fn from(row: DetailRow<'a>) -> Self {
+        let color = row.color.unwrap_or(row.muted);
+        let value: Element<'a, Message> = match row.value {
+            Value::Text(text) => crate::theme::text(text)
+                .size(row.size)
+                .class(cosmic::theme::Text::Color(color))
+                .width(Length::Fill)
+                .into(),
+            Value::Widget(widget) => widget,
+        };
+        widget::Row::new()
+            .push_maybe(row.glyph.map(|glyph| {
+                crate::theme::icon_text(glyph)
+                    .size(row.size)
+                    .class(cosmic::theme::Text::Color(color))
+            }))
+            .push(
+                crate::theme::text(row.label)
+                    .size(row.size)
+                    .class(cosmic::theme::Text::Color(row.faint))
+                    .width(Length::Fixed(LABEL_WIDTH)),
+            )
+            .push(value)
+            .align_y(Alignment::Center)
+            .spacing(ROW_GAP)
+            .into()
+    }
+}
+
 /// `text` cut to at most `limit` characters on one line, ending in `…` when
 /// anything was cut.
 ///

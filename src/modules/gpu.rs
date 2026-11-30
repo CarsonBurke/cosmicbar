@@ -31,8 +31,7 @@ use std::time::Duration;
 use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::futures::{SinkExt, Stream};
-use cosmic::iced::{Alignment, Color, Length, Subscription};
-use cosmic::widget;
+use cosmic::iced::{Color, Subscription};
 
 use crate::bar::Message;
 use crate::modules::{Ctx, ModuleEvent};
@@ -84,10 +83,6 @@ const GTT_SHOWN: u64 = 256 * 1024 * 1024;
 /// temperature sits beside it in the header and a name long enough to push that
 /// reading off the card would hide what the popup is really reporting.
 const NAME_LIMIT: usize = 26;
-/// Width of the label column in every detail row. Fixed rather than
-/// shrink-to-fit: it is what puts the gauge, clock and fan values in one column
-/// instead of at a different indent per label.
-const LABEL_WIDTH: f32 = 76.0;
 
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -417,26 +412,22 @@ impl State {
 
         let mut usage = popup::column()
             .push(popup::section("usage", ctx))
-            .push(row(
-                ICON,
-                "utilization",
-                format!("{}%", sample.gpu_percent),
-                palette.green,
-                ctx,
-            ))
+            .push(
+                popup::detail_row("utilization", format!("{}%", sample.gpu_percent), ctx)
+                    .glyph(ICON)
+                    .color(palette.green),
+            )
             .push(popup::meter(
                 sample.gpu_percent as f32 / 100.0,
                 palette.green,
                 palette,
                 METER_HEIGHT,
             ))
-            .push(row(
-                ICON_VRAM,
-                "vram",
-                gibibytes(sample.vram_used, sample.vram_total),
-                palette.mauve,
-                ctx,
-            ))
+            .push(
+                popup::detail_row("vram", gibibytes(sample.vram_used, sample.vram_total), ctx)
+                    .glyph(ICON_VRAM)
+                    .color(palette.mauve),
+            )
             .push(popup::meter(
                 fraction(sample.vram_used, sample.vram_total),
                 palette.mauve,
@@ -448,13 +439,11 @@ impl State {
             // keeps a few MiB of GTT at idle.
             if let Some((used, total)) = detail.gtt.filter(|(used, _)| *used >= GTT_SHOWN) {
                 usage = usage
-                    .push(row(
-                        ICON_VRAM,
-                        "gtt",
-                        gibibytes(used, total),
-                        palette.lavender,
-                        ctx,
-                    ))
+                    .push(
+                        popup::detail_row("gtt", gibibytes(used, total), ctx)
+                            .glyph(ICON_VRAM)
+                            .color(palette.lavender),
+                    )
                     .push(popup::meter(
                         fraction(used, total),
                         palette.lavender,
@@ -464,13 +453,11 @@ impl State {
             }
             if let (Some(power), Some(limit)) = (detail.power_w, detail.power_limit_w) {
                 usage = usage
-                    .push(row(
-                        ICON_POWER,
-                        "power",
-                        format!("{power:.0} / {limit:.0} W"),
-                        palette.peach,
-                        ctx,
-                    ))
+                    .push(
+                        popup::detail_row("power", format!("{power:.0} / {limit:.0} W"), ctx)
+                            .glyph(ICON_POWER)
+                            .color(palette.peach),
+                    )
                     .push(popup::meter(
                         power / limit,
                         palette.peach,
@@ -478,25 +465,21 @@ impl State {
                         METER_HEIGHT,
                     ));
             } else if let Some(power) = detail.power_w {
-                usage = usage.push(row(
-                    ICON_POWER,
-                    "power",
-                    format!("{power:.0} W"),
-                    palette.peach,
-                    ctx,
-                ));
+                usage = usage.push(
+                    popup::detail_row("power", format!("{power:.0} W"), ctx)
+                        .glyph(ICON_POWER)
+                        .color(palette.peach),
+                );
             }
             // How busy the memory interface was is another share of the card
             // being used up, so it belongs with the gauges rather than with the
             // clocks it used to sit under.
             if let Some(busy) = detail.memory_percent {
-                usage = usage.push(row(
-                    ICON_BUS,
-                    "memory bus",
-                    format!("{busy}%"),
-                    palette.teal,
-                    ctx,
-                ));
+                usage = usage.push(
+                    popup::detail_row("memory bus", format!("{busy}%"), ctx)
+                        .glyph(ICON_BUS)
+                        .color(palette.teal),
+                );
             }
         }
 
@@ -515,22 +498,18 @@ impl State {
             if detail.core_mhz.is_some() || detail.mem_mhz.is_some() {
                 let mut clocks = popup::column().push(popup::section("clocks", ctx));
                 if let Some(mhz) = detail.core_mhz {
-                    clocks = clocks.push(row(
-                        ICON_CLOCK,
-                        "core clock",
-                        clock(mhz, detail.core_max_mhz),
-                        palette.blue,
-                        ctx,
-                    ));
+                    clocks = clocks.push(
+                        popup::detail_row("core clock", clock(mhz, detail.core_max_mhz), ctx)
+                            .glyph(ICON_CLOCK)
+                            .color(palette.blue),
+                    );
                 }
                 if let Some(mhz) = detail.mem_mhz {
-                    clocks = clocks.push(row(
-                        ICON_CLOCK,
-                        "mem clock",
-                        clock(mhz, detail.mem_max_mhz),
-                        palette.blue,
-                        ctx,
-                    ));
+                    clocks = clocks.push(
+                        popup::detail_row("mem clock", clock(mhz, detail.mem_max_mhz), ctx)
+                            .glyph(ICON_CLOCK)
+                            .color(palette.blue),
+                    );
                 }
                 card = card.block(clocks);
             }
@@ -547,29 +526,27 @@ impl State {
                         Some(limit) => level_style(level(temp.temp_c, limit), palette).1,
                         None => palette.fg(),
                     };
-                    thermals = thermals.push(row(
-                        ICON_TEMP,
-                        label,
-                        temperature(temp.temp_c, temp.limit_c),
-                        color,
-                        ctx,
-                    ));
+                    thermals = thermals.push(
+                        popup::detail_row(label, temperature(temp.temp_c, temp.limit_c), ctx)
+                            .glyph(ICON_TEMP)
+                            .color(color),
+                    );
                 }
                 if let Some(fan) = detail.fan_percent {
-                    thermals = thermals.push(row(
-                        ICON_FAN,
-                        "fan",
-                        match detail.fan_rpm {
-                            Some(rpm) => format!("{fan}% · {rpm} rpm"),
-                            None => format!("{fan}%"),
-                        },
-                        if fan == 0 {
-                            palette.muted()
-                        } else {
-                            palette.teal
-                        },
-                        ctx,
-                    ));
+                    let speed = match detail.fan_rpm {
+                        Some(rpm) => format!("{fan}% · {rpm} rpm"),
+                        None => format!("{fan}%"),
+                    };
+                    let color = if fan == 0 {
+                        palette.muted()
+                    } else {
+                        palette.teal
+                    };
+                    thermals = thermals.push(
+                        popup::detail_row("fan", speed, ctx)
+                            .glyph(ICON_FAN)
+                            .color(color),
+                    );
                 }
                 card = card.block(thermals);
             }
@@ -692,34 +669,6 @@ fn fraction(used: u64, total: u64) -> f32 {
         return 0.0;
     }
     used as f32 / total as f32
-}
-
-/// One detail row: its glyph, its label in the column every other label in the
-/// card shares, and its value. The glyph takes the value's colour because it is
-/// the same reading in another form — the gauge under the row is that colour
-/// too.
-fn row<'a>(
-    icon: &'a str,
-    label: &'a str,
-    value: String,
-    value_color: Color,
-    ctx: &Ctx,
-) -> Element<'a, Message> {
-    widget::Row::new()
-        .push(
-            crate::theme::icon_text(icon)
-                .size(ctx.small())
-                .class(cosmic::theme::Text::Color(value_color)),
-        )
-        .push(popup::section(label, ctx).width(Length::Fixed(LABEL_WIDTH)))
-        .push(
-            popup::detail(value, ctx)
-                .class(cosmic::theme::Text::Color(value_color))
-                .width(Length::Fill),
-        )
-        .align_y(Alignment::Center)
-        .spacing(popup::ROW_GAP)
-        .into()
 }
 
 #[cfg(test)]

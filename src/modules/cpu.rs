@@ -75,10 +75,6 @@ const TOP_PROCESSES: usize = 5;
 /// usage sits beside it in the header and a marketing name long enough to push
 /// that number off the card would hide the one reading the popup is about.
 const MODEL_LIMIT: usize = 32;
-/// Width of the label column in every detail row. Fixed rather than
-/// shrink-to-fit: it is what puts the load, clock and temperature values in one
-/// column instead of at three different indents.
-const LABEL_WIDTH: f32 = 76.0;
 
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -284,30 +280,28 @@ impl State {
         // Present from the first detailed poll, a quarter second after the
         // popup opens.
         if let Some(detail) = &sample.detail {
+            let load = format!(
+                "{:.2} {:.2} {:.2}   {} runnable",
+                detail.load[0], detail.load[1], detail.load[2], detail.entities
+            );
             let mut block = popup::column()
                 .push(popup::section("activity", ctx))
-                .push(field(
-                    ICON_LOAD,
-                    "load",
-                    format!(
-                        "{:.2} {:.2} {:.2}   {} runnable",
-                        detail.load[0], detail.load[1], detail.load[2], detail.entities
-                    ),
-                    palette.muted(),
-                    ctx,
-                ));
+                .push(
+                    popup::detail_row("load", load, ctx)
+                        .glyph(ICON_LOAD)
+                        .color(palette.muted()),
+                );
             if detail.mhz_max > 0.0 {
-                block = block.push(field(
-                    ICON_CLOCK,
-                    "clock",
-                    format!(
-                        "{:.2} GHz avg   {:.2} GHz peak",
-                        detail.mhz_avg / 1000.0,
-                        detail.mhz_max / 1000.0
-                    ),
-                    palette.muted(),
-                    ctx,
-                ));
+                let clock = format!(
+                    "{:.2} GHz avg   {:.2} GHz peak",
+                    detail.mhz_avg / 1000.0,
+                    detail.mhz_max / 1000.0
+                );
+                block = block.push(
+                    popup::detail_row("clock", clock, ctx)
+                        .glyph(ICON_CLOCK)
+                        .color(palette.muted()),
+                );
             }
             card = card.block(block);
         }
@@ -316,13 +310,11 @@ impl State {
             let mut block = popup::column().push(popup::section("temperatures", ctx));
             for (label, value) in &sample.temps {
                 let (icon, color) = temp_state(*value, palette);
-                block = block.push(field(
-                    icon,
-                    label.as_str(),
-                    format!("{value:.1}°C"),
-                    color,
-                    ctx,
-                ));
+                block = block.push(
+                    popup::detail_row(label.as_str(), format!("{value:.1}°C"), ctx)
+                        .glyph(icon)
+                        .color(color),
+                );
             }
             card = card.block(block);
         }
@@ -443,33 +435,6 @@ fn core_grid<'a>(cores: &[f32], ctx: &Ctx) -> Element<'a, Message> {
         columns = columns.push(column);
     }
     columns.into()
-}
-
-/// One detail row: its glyph, its label in the column every other label in the
-/// card shares, and its value. The glyph takes the value's colour because what
-/// it reports is the state of that reading.
-fn field<'a>(
-    icon: &'a str,
-    label: &'a str,
-    value: String,
-    color: Color,
-    ctx: &Ctx,
-) -> Element<'a, Message> {
-    widget::Row::new()
-        .push(
-            crate::theme::icon_text(icon)
-                .size(ctx.small())
-                .class(cosmic::theme::Text::Color(color)),
-        )
-        .push(popup::section(label, ctx).width(Length::Fixed(LABEL_WIDTH)))
-        .push(
-            popup::detail(value, ctx)
-                .class(cosmic::theme::Text::Color(color))
-                .width(Length::Fill),
-        )
-        .align_y(Alignment::Center)
-        .spacing(popup::ROW_GAP)
-        .into()
 }
 
 /// Jiffy counters for one `/proc/stat` cpu line.

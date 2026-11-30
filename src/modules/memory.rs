@@ -14,8 +14,7 @@ use std::time::Duration;
 
 use cosmic::app::Task;
 use cosmic::iced::futures::{SinkExt, Stream};
-use cosmic::iced::{Alignment, Color, Length, Subscription};
-use cosmic::widget;
+use cosmic::iced::{Color, Subscription};
 use cosmic::Element;
 
 use crate::bar::Message;
@@ -46,10 +45,6 @@ const ICON_FREE: &str = "\u{f0130}";
 /// Height of the usage meter, and of the slimmer bar under each process.
 const METER_HEIGHT: f32 = 7.0;
 const PROCESS_METER_HEIGHT: f32 = 3.0;
-/// Width of the label column in every detail row. Fixed rather than
-/// shrink-to-fit: it is what puts the available, cache and swap values in one
-/// column instead of at three different indents.
-const LABEL_WIDTH: f32 = 76.0;
 /// Processes listed in the popup.
 const TOP_PROCESSES: usize = 5;
 /// x86-64 base page size; `/proc/<pid>/statm` counts pages, and this kernel
@@ -223,6 +218,8 @@ impl State {
             palette.muted()
         };
 
+        let available = format!("{:.1} GiB", gib(sample.available_kib));
+        let cached = format!("{:.1} GiB", gib(sample.cached_kib));
         let mut card = Card::new()
             .block(
                 popup::column()
@@ -244,21 +241,17 @@ impl State {
             .block(
                 popup::column()
                     .push(popup::section("breakdown", ctx))
-                    .push(row(
-                        ICON_FREE,
-                        "available",
-                        format!("{:.1} GiB", gib(sample.available_kib)),
-                        palette.green,
-                        ctx,
-                    ))
-                    .push(row(
-                        ICON_CACHE,
-                        "page cache",
-                        format!("{:.1} GiB", gib(sample.cached_kib)),
-                        palette.blue,
-                        ctx,
-                    ))
-                    .push(row(ICON_SWAP, "swap", swap, swap_color, ctx)),
+                    .push(
+                        popup::detail_row("available", available, ctx)
+                            .glyph(ICON_FREE)
+                            .color(palette.green),
+                    )
+                    .push(
+                        popup::detail_row("page cache", cached, ctx)
+                            .glyph(ICON_CACHE)
+                            .color(palette.blue),
+                    )
+                    .push(popup::detail_row("swap", swap, ctx).glyph(ICON_SWAP).color(swap_color)),
             );
 
         if !sample.top.is_empty() {
@@ -331,33 +324,6 @@ fn state(percent: f32, palette: &Palette) -> (&'static str, Color) {
 
 fn gib(kib: u64) -> f64 {
     kib as f64 / (KIB * KIB)
-}
-
-/// One detail row: its glyph, its label in the column every other label in the
-/// card shares, and its value. The glyph takes the value's colour because what
-/// it reports is the state of that reading.
-fn row<'a>(
-    icon: &'a str,
-    label: &'a str,
-    value: String,
-    value_color: Color,
-    ctx: &Ctx,
-) -> Element<'a, Message> {
-    widget::Row::new()
-        .push(
-            crate::theme::icon_text(icon)
-                .size(ctx.small())
-                .class(cosmic::theme::Text::Color(value_color)),
-        )
-        .push(popup::section(label, ctx).width(Length::Fixed(LABEL_WIDTH)))
-        .push(
-            popup::detail(value, ctx)
-                .class(cosmic::theme::Text::Color(value_color))
-                .width(Length::Fill),
-        )
-        .align_y(Alignment::Center)
-        .spacing(popup::ROW_GAP)
-        .into()
 }
 
 /// The usage meter, coloured by the same thresholds as the bar text.

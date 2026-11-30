@@ -87,6 +87,8 @@ terminal = "kitty"
 overlay_layer = false          # true to draw over fullscreen windows
 outputs = []                   # empty = every monitor
 taskbar_scope = "output"       # or "workspace"
+workspace_windows = false      # true: workspaces hold their windows' icons
+workspace_title = false        # with it, the shown window's title beside them
 next_event = false             # true for a next-event chip beside the clock
 
 left = ["launcher", "taskbar"]
@@ -101,7 +103,7 @@ Placing a module is what starts its subscription; leaving it out costs nothing.
 | --- | --- | --- |
 | `time` | clock | the bar's own tick |
 | `date` | date, month grid with busy days, the day's GNOME Calendar events, optional next-event chip | system clock, Evolution Data Server |
-| `workspaces` | per-output pills, click to focus | niri IPC events |
+| `workspaces` | per-output pills, or capsules of window icons, click to focus | niri IPC events |
 | `taskbar` | this output's windows | niri IPC events |
 | `cpu` | 2-minute usage sparkline and percent, coloured by CPU pressure; temperature only near its limit; per-core popup with a 3-minute chart | `/proc/stat`, `/proc/pressure/cpu`, hwmon |
 | `memory` | meter and GiB used, coloured by memory pressure; breakdown popup with a 3-minute chart | `/proc/meminfo`, `/proc/pressure/memory` |
@@ -121,6 +123,18 @@ Placing a module is what starts its subscription; leaving it out costs nothing.
 
 Three cells have nothing to open: `workspaces` and `idle_inhibitor` act on the
 click itself, and `time` says all it has to say in the bar.
+
+With `workspace_windows = true`, each occupied workspace is a capsule holding
+its windows' icons in niri's column order, up to four and then `+N`; empty
+workspaces stay dots. The focused workspace is filled and the focused window
+underlined, and a window asking for attention is ringed in red. Click an icon
+to focus that window, middle-click to close it, click the capsule to switch
+workspace, and scroll to walk workspaces. Right-click opens the window list,
+grouped by workspace. The strip keeps to the taskbar's share of the bar,
+folding icons into `+N` evenly when it would not fit. `workspace_title = true`
+adds the title of the window each output is showing, on outputs at least
+1600 logical pixels wide. `workspaces` and `taskbar` share one niri event
+stream, so placing both costs one connection.
 
 The center region stays centered when it fits between the edges. On narrow
 outputs it moves into the free space; if the regions still cannot fit, each

@@ -448,6 +448,7 @@ impl Modules {
                 let _ = self.network.update(network::Event::Opened);
             }
             ModuleId::Tray => tray::popup_shown(true),
+            ModuleId::Launcher => self.launcher.opened(),
             _ => {}
         }
     }

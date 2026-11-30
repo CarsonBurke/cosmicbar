@@ -10,7 +10,7 @@ use cosmic::cctk::sctk::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer}
 use cosmic::iced::event::wayland::{Event as WaylandEvent, OutputEvent};
 use cosmic::iced::event::{self, listen_with};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
-    destroy_layer_surface, get_layer_surface,
+    destroy_layer_surface, get_layer_surface, set_keyboard_interactivity,
 };
 use cosmic::iced::platform_specific::shell::commands::popup::{
     destroy_popup, get_popup, reposition,
@@ -161,6 +161,11 @@ struct Popup {
     id: SurfaceId,
     parent: SurfaceId,
     module: ModuleId,
+    /// Whether it holds a pointer grab. One opened from a keybind has no input
+    /// serial to grab with, and so no keyboard either until the bar takes it;
+    /// see [`Bar::keyboard`]. Fixed for the surface's life: a reposition to
+    /// another module keeps the grab it had.
+    grab: bool,
     /// Last compositor-confirmed geometry, required by xdg-popup reposition.
     size: (u32, u32),
 }
@@ -177,6 +182,9 @@ pub struct Bar {
     popup: Option<Popup>,
     tracker: Option<Tracker>,
     rects: HashMap<TrackedRect, Rectangle>,
+    /// The bar surface switched to Exclusive keyboard interactivity for a
+    /// popup without a grab, if any.
+    exclusive: Option<SurfaceId>,
     /// The last key carried to the popup; see [`crate::focus::Keys`].
     keys: crate::focus::Keys,
 }
@@ -207,6 +215,7 @@ impl cosmic::Application for Bar {
                 popup: None,
                 tracker: None,
                 rects: HashMap::new(),
+                exclusive: None,
                 keys: Default::default(),
             },
             modules::brightness::State::load_modes(),
@@ -357,6 +366,10 @@ impl cosmic::Application for Bar {
             true => Task::batch([task, self.close_popup()]),
             false => task,
         };
+        // After every message for the same reason as `set_popup` below: a
+        // popup leaves by Esc, a toggle, the compositor or its output going
+        // away, and the keyboard has to come back on every one of those paths.
+        let task = Task::batch([task, self.keyboard()]);
         // Extensions are told which popup is open here rather than at each site
         // that opens or closes one: the compositor dismisses popups on its own,
         // so the only reliable moment is after whatever just happened.
@@ -598,6 +611,48 @@ impl Bar {
         Task::batch(tasks)
     }
 
+    /// Give the bar the keyboard while a popup without a grab is up, and hand
+    /// it back once that popup is gone.
+    ///
+    /// A popup opened from a keybind has no input serial, so it gets no grab
+    /// and the compositor gives no surface of ours the keyboard: its keys
+    /// would go to the window that had focus. Exclusive interactivity on the
+    /// bar it hangs from takes the keyboard for as long as it is up (keys then
+    /// reach the popup through `focus`), and OnDemand gives it back: the
+    /// compositor returns focus to whatever had it, since nothing of ours was
+    /// clicked. A pointer-opened popup needs none of this - the click already
+    /// gave the bar on-demand focus.
+    fn keyboard(&mut self) -> Task<Message> {
+        let wanted = self
+            .popup
+            .as_ref()
+            .filter(|popup| !popup.grab)
+            .map(|popup| popup.parent);
+        if wanted == self.exclusive {
+            return Task::none();
+        }
+        let previous = std::mem::replace(&mut self.exclusive, wanted);
+        let mut tasks = Vec::new();
+        // A bar that went with its output has no interactivity to restore.
+        if let Some(previous) = previous.filter(|surface| self.has_bar(*surface)) {
+            tasks.push(set_keyboard_interactivity(
+                previous,
+                KeyboardInteractivity::OnDemand,
+            ));
+        }
+        if let Some(wanted) = wanted {
+            tasks.push(set_keyboard_interactivity(
+                wanted,
+                KeyboardInteractivity::Exclusive,
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    fn has_bar(&self, surface: SurfaceId) -> bool {
+        self.bars.iter().any(|bar| bar.surface == surface)
+    }
+
     fn close_popup(&mut self) -> Task<Message> {
         match self.popup.take() {
             Some(popup) => destroy_popup(popup.id),
@@ -644,6 +699,7 @@ impl Bar {
             id,
             parent,
             module,
+            grab,
             size: (360, 240),
         });
         log::debug!(

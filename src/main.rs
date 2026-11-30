@@ -12,15 +12,20 @@ mod extension;
 mod fill;
 mod glyph;
 mod hairline;
+mod history;
 mod hover;
 mod modules;
 mod persist;
+mod plot;
 mod popup;
+mod pressure;
 mod progress;
 mod regions;
 mod reserve;
+mod session;
 mod slider;
 mod theme;
+mod toggle;
 mod tracked;
 
 fn main() -> cosmic::iced::Result {

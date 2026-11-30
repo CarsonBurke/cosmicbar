@@ -206,15 +206,33 @@ impl State {
         if total == 0 {
             return None;
         }
-        let color = match total {
-            _ if self.checking => palette.muted(),
+        // The count rides on a badge, so a glance says how much is waiting
+        // and not only that something is. The badge takes the colour; the
+        // glyph stays plain.
+        let badge = match total {
+            _ if self.checking => palette.surface1,
             total if total >= CRITICAL_AT => palette.red,
             total if total >= WARN_AT => palette.yellow,
-            _ => palette.fg(),
+            _ => palette.accent(),
+        };
+        let digits = match self.checking {
+            true => palette.fg(),
+            false => palette.crust,
         };
         Some(
-            crate::theme::glyph_only(ICON, ctx.font_size)
-                .class(cosmic::theme::Text::Color(color))
+            cosmic::widget::Row::new()
+                .push(
+                    crate::theme::glyph_only(ICON, ctx.font_size)
+                        .class(cosmic::theme::Text::Color(palette.fg()))
+                        .align_y(Alignment::Center),
+                )
+                .push(crate::theme::badge(
+                    total.to_string(),
+                    ctx.font_size,
+                    badge,
+                    digits,
+                ))
+                .spacing(2)
                 .align_y(Alignment::Center)
                 .into(),
         )
@@ -420,7 +438,8 @@ async fn repo_updates() -> Result<Vec<Update>, String> {
 /// Run one command and take stdout, recognizing only documented no-update
 /// statuses rather than treating arbitrary failures as an up-to-date system.
 async fn run(program: &str, args: &[&str]) -> Result<String, String> {
-    let child = tokio::process::Command::new(program)
+    let mut command = tokio::process::Command::new(program);
+    let child = crate::session::die_with_bar(&mut command)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

@@ -1,16 +1,30 @@
-//! Popup-scoped Evolution Data Server worker. No interpreter or GI startup.
-//! Process isolation lets the bar stop even an unresponsive native backend.
+//! Evolution Data Server worker for the date module. No interpreter or GI
+//! startup, and process isolation lets the bar stop even an unresponsive
+//! native backend.
+//!
+//! The bar writes one JSON line whenever what it shows changes:
+//! `{"zone": "Europe/Berlin", "ranges": [["2026-10-26", "2026-12-08"]]}`, each
+//! range a half-open span of local days. The worker answers with every event
+//! instance overlapping any range, and answers again after any calendar change
+//! its views report: `{"zone", "ranges", "calendars": [{"name", "color"}],
+//! "events": [{"title", "start", "end", "all_day", "location", "calendar"}]}`,
+//! times as Unix seconds and `calendar` an index into `calendars`. An answer
+//! identical to the previous one is not repeated. Failure is a final
+//! `{"error": "..."}` line and a non-zero exit; end of input is a clean exit.
+//!
+//! Nothing here wakes on a timer: the bar owns the clock and sends a new range
+//! when its day or time zone changes.
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use jiff::{Zoned, civil::Date, tz::TimeZone};
-use serde::Serialize;
+use jiff::{civil::Date, tz::TimeZone};
+use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
-    collections::BTreeMap,
-    ffi::{CStr, CString, c_void},
-    io::{self, Write},
+    collections::{BTreeMap, HashSet},
+    ffi::{CStr, CString, c_char, c_void},
+    io::{self, BufRead, Write},
     ptr,
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
 
@@ -31,19 +45,36 @@ mod ffi {
 }
 use ffi::*;
 
-#[derive(Serialize, PartialEq, Eq)]
-struct Event {
-    title: String,
-    time: String,
+/// What the bar is showing: the popup's month grid, the next-event chip's
+/// window, or both. Dates are local to `zone`.
+#[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
+struct Want {
+    zone: String,
+    ranges: Vec<(Date, Date)>,
 }
 
-fn fail() -> ! {
+#[derive(Serialize)]
+struct Event {
+    title: String,
+    start: i64,
+    end: i64,
+    all_day: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    location: Option<String>,
+    calendar: usize,
+}
+
+fn fail_with(message: &str) -> ! {
     let _ = writeln!(
         io::stdout().lock(),
         "{}",
-        serde_json::json!({"date": Zoned::now().date().to_string(), "error": "Calendar connection failed; check GNOME Calendar and Evolution Data Server"})
+        serde_json::json!({ "error": message })
     );
     std::process::exit(1)
+}
+
+fn fail() -> ! {
+    fail_with("Calendar connection failed; check GNOME Calendar and Evolution Data Server")
 }
 
 // Every potentially blocking native call is bounded; no idle watchdog polling.
@@ -105,28 +136,12 @@ unsafe extern "C" fn completed(_: *mut c_void, error: *mut c_void, data: *mut c_
 unsafe extern "C" fn backend_died(_: *mut c_void, data: *mut c_void) {
     (*(data as *const Changes)).failed.set(true);
 }
-unsafe extern "C" fn clock_tick(_: *mut c_void) -> i32 {
-    let now = Zoned::now();
-    let midnight = now
-        .date()
-        .tomorrow()
-        .unwrap()
-        .to_zoned(now.time_zone().clone())
-        .unwrap();
-    let delay = (midnight.timestamp().as_millisecond() - now.timestamp().as_millisecond() + 1)
-        .clamp(1, 60_000) as u32;
-    g_timeout_add(delay, Some(clock_tick), ptr::null_mut());
-    0
-}
 unsafe extern "C" fn source_service_lost(
     _: *mut GDBusConnection,
-    _: *const std::ffi::c_char,
+    _: *const c_char,
     _: *mut c_void,
 ) {
     fail();
-}
-unsafe extern "C" fn backend_error(_: *mut c_void, _: *mut c_void, data: *mut c_void) {
-    (*(data as *const Changes)).failed.set(true);
 }
 unsafe fn signal<T>(
     object: *mut T,
@@ -150,9 +165,38 @@ unsafe fn check(error: *mut GError) {
     }
 }
 
+/// Borrowed C string, copied; `None` for null or blank.
+unsafe fn string(value: *const c_char) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    let value = CStr::from_ptr(value).to_string_lossy();
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// How a calendar is labelled where its events are shown: the name and colour
+/// GNOME Calendar gives it.
+#[derive(Serialize, Clone, PartialEq, Eq)]
+struct Look {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color: Option<String>,
+}
+impl Look {
+    unsafe fn of(source: *mut ESource) -> Self {
+        let selectable = e_source_get_extension(source, c"Calendar".as_ptr());
+        Self {
+            name: string(e_source_get_display_name(source)).unwrap_or_default(),
+            color: string(e_source_selectable_get_color(selectable.cast())),
+        }
+    }
+}
+
 struct Calendar {
     view: Object<ECalClientView>,
     client: Object<ECalClient>,
+    look: Look,
 }
 unsafe fn reconcile(
     registry: *mut ESourceRegistry,
@@ -180,7 +224,16 @@ unsafe fn reconcile(
         cursor = (*cursor).next;
     }
     g_list_free(list);
-    let changed = calendars.keys().ne(selected.keys());
+    let mut changed = calendars.keys().ne(selected.keys());
+    // A renamed or recoloured calendar keeps its connection; only its label
+    // changes, and that alone is worth a new answer.
+    for (uid, calendar) in calendars.iter_mut() {
+        if let Some(source) = selected.get(uid) {
+            let look = Look::of(source.0);
+            changed |= calendar.look != look;
+            calendar.look = look;
+        }
+    }
     calendars.retain(|uid, calendar| {
         if selected.contains_key(uid) {
             true
@@ -264,69 +317,66 @@ unsafe fn reconcile(
                 >(backend_died),
                 changes,
             );
-            signal(
-                client.0,
-                c"backend-error",
-                std::mem::transmute::<
-                    unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void),
-                    unsafe extern "C" fn(),
-                >(backend_error),
-                changes,
-            );
+            // `backend-error` is deliberately not watched: it reports a failed
+            // operation (an offline CalDAV server, an expired token), not a
+            // dead connection, and the backend keeps serving its cache. With
+            // the chip on, treating it as fatal would restart the worker
+            // every time a remote calendar is unreachable. `backend-died` is
+            // the one that means the connection is gone.
             e_cal_client_view_start(view.0, &mut error);
             check(error);
-            Calendar { view, client }
+            Calendar {
+                view,
+                client,
+                look: Look::of(source.0),
+            }
         });
         calendars.insert(uid, calendar);
     }
     changed
 }
 
+/// Instances gathered for one answer. `calendar` and the range bounds are set
+/// before each calendar's expansion; libecal calls `collect` once per instance.
 struct Collection {
-    date: Date,
     start: i64,
     end: i64,
     zone: TimeZone,
     native_zone: *mut ICalTimezone,
-    events: Vec<(i64, i64, Event)>,
+    calendar: usize,
+    /// An instance overlapping two of the requested ranges is expanded twice.
+    seen: HashSet<(usize, String, i64)>,
+    events: Vec<Event>,
 }
 impl Collection {
-    unsafe fn timestamp(&self, value: *mut ICalTime, all_day: bool) -> i64 {
+    /// `None` for a date no calendar should hold; that one instance is
+    /// skipped rather than aborting the worker from inside a C callback.
+    unsafe fn timestamp(&self, value: *mut ICalTime, all_day: bool) -> Option<i64> {
         if all_day {
-            Date::new(
-                i_cal_time_get_year(value) as i16,
-                i_cal_time_get_month(value) as i8,
-                i_cal_time_get_day(value) as i8,
+            let date = Date::new(
+                i16::try_from(i_cal_time_get_year(value)).ok()?,
+                i8::try_from(i_cal_time_get_month(value)).ok()?,
+                i8::try_from(i_cal_time_get_day(value)).ok()?,
             )
-            .unwrap()
-            .to_zoned(self.zone.clone())
-            .unwrap()
-            .timestamp()
-            .as_second()
+            .ok()?;
+            Some(
+                date.to_zoned(self.zone.clone())
+                    .ok()?
+                    .timestamp()
+                    .as_second(),
+            )
         } else {
             // Borrowed cached timezone; releasing it invalidates other times.
             let zone = i_cal_time_get_timezone(value);
-            i_cal_time_as_timet_with_zone(
+            Some(i_cal_time_as_timet_with_zone(
                 value,
                 if zone.is_null() {
                     self.native_zone
                 } else {
                     zone
                 },
-            )
+            ))
         }
-    }
-    fn clock(&self, stamp: i64) -> String {
-        let value = jiff::Timestamp::from_second(stamp)
-            .unwrap()
-            .to_zoned(self.zone.clone());
-        value
-            .strftime(if value.date() == self.date {
-                "%H:%M"
-            } else {
-                "%b %d %H:%M"
-            })
-            .to_string()
     }
 }
 unsafe extern "C" fn collect(
@@ -346,59 +396,80 @@ unsafe extern "C" fn collect(
         return 1;
     }
     let all_day = i_cal_time_is_date(dtstart.0) != 0;
-    let (first, last) = (
+    let (Some(first), Some(last)) = (
         output.timestamp(first, all_day),
         output.timestamp(last, all_day),
-    );
+    ) else {
+        return 1;
+    };
+    // Zero-length events (reminders, deadlines) count at their instant.
     if first >= output.end || (last <= output.start && !(first == last && first >= output.start)) {
         return 1;
     }
-    let time = if all_day {
-        "All day".to_owned()
-    } else if first == last {
-        output.clock(first)
-    } else {
-        format!("{}–{}", output.clock(first), output.clock(last))
-    };
-    let summary = i_cal_component_get_summary(component);
-    let title = if summary.is_null() {
-        "Untitled event".to_owned()
-    } else {
-        CStr::from_ptr(summary).to_string_lossy().into_owned()
-    };
-    output.events.push((first, last, Event { title, time }));
+    let uid = string(i_cal_component_get_uid(component)).unwrap_or_default();
+    if !output.seen.insert((output.calendar, uid, first)) {
+        return 1;
+    }
+    output.events.push(Event {
+        title: string(i_cal_component_get_summary(component))
+            .unwrap_or_else(|| "Untitled event".to_owned()),
+        start: first,
+        end: last,
+        all_day,
+        location: string(i_cal_component_get_location(component)),
+        calendar: output.calendar,
+    });
     1
 }
 
+/// Overlapping and touching ranges become one, so a month grid that already
+/// contains today's window costs one query per calendar, not two.
+fn merge(ranges: &[(Date, Date)]) -> Vec<(Date, Date)> {
+    let mut ranges: Vec<_> = ranges
+        .iter()
+        .copied()
+        .filter(|(start, end)| start < end)
+        .collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(Date, Date)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// Answer `want`, unless the answer is the one last sent.
 unsafe fn refresh(
     calendars: &BTreeMap<String, Calendar>,
     deadline: &Deadline,
-    previous: &mut Option<(Date, Vec<Event>)>,
-    selected: Option<Date>,
-) -> (Date, TimeZone) {
-    let now = Zoned::now();
-    let date = selected.unwrap_or_else(|| now.date());
-    let zone = now.time_zone().clone();
-    let start = date.to_zoned(zone.clone()).unwrap().timestamp().as_second();
-    let end = date
-        .tomorrow()
-        .unwrap()
-        .to_zoned(zone.clone())
-        .unwrap()
-        .timestamp()
-        .as_second();
-    let tzid = CString::new(zone.iana_name().unwrap_or_else(|| fail())).unwrap();
+    want: &Want,
+    previous: &mut String,
+) {
+    let Ok(zone) = TimeZone::get(&want.zone) else {
+        fail_with("Unknown time zone");
+    };
+    let tzid = CString::new(want.zone.as_str()).unwrap_or_else(|_| fail());
     let native_zone = i_cal_timezone_get_builtin_timezone(tzid.as_ptr());
     if native_zone.is_null() {
-        fail();
+        fail_with("Unknown time zone");
     }
     let mut output = Collection {
-        date,
-        start,
-        end,
+        start: 0,
+        end: 0,
         zone: zone.clone(),
         native_zone,
+        calendar: 0,
+        seen: HashSet::new(),
         events: Vec::new(),
+    };
+    let stamp = |date: Date| {
+        date.to_zoned(zone.clone())
+            .unwrap_or_else(|_| fail())
+            .timestamp()
+            .as_second()
     };
     let utc = |stamp| {
         jiff::Timestamp::from_second(stamp)
@@ -406,87 +477,107 @@ unsafe fn refresh(
             .strftime("%Y%m%dT%H%M%SZ")
             .to_string()
     };
-    let expression = CString::new(format!(
-        "(occur-in-time-range? (make-time \"{}\") (make-time \"{}\"))",
-        utc(start - 86400),
-        utc(end + 86400)
-    ))
-    .unwrap();
-    for calendar in calendars.values() {
-        deadline.call(|| {
-            e_cal_client_set_default_timezone(calendar.client.0, native_zone);
-            let mut components = ptr::null_mut();
-            let mut error = ptr::null_mut();
-            if e_cal_client_get_object_list_sync(
-                calendar.client.0,
-                expression.as_ptr(),
-                &mut components,
-                ptr::null_mut(),
-                &mut error,
-            ) == 0
-            {
-                check(error);
-                fail();
-            }
-            let any = !components.is_null();
-            g_slist_free_full(components, Some(g_object_unref));
-            if any {
-                e_cal_client_generate_instances_sync(
+    let ranges = merge(&want.ranges);
+    for (index, calendar) in calendars.values().enumerate() {
+        output.calendar = index;
+        for &(first, last) in &ranges {
+            let (start, end) = (stamp(first), stamp(last));
+            output.start = start;
+            output.end = end;
+            // A day of slack each side: all-day events are floating dates that
+            // the server places in UTC, not in the user's zone.
+            let expression = CString::new(format!(
+                "(occur-in-time-range? (make-time \"{}\") (make-time \"{}\"))",
+                utc(start - 86400),
+                utc(end + 86400)
+            ))
+            .unwrap();
+            deadline.call(|| {
+                e_cal_client_set_default_timezone(calendar.client.0, native_zone);
+                let mut components = ptr::null_mut();
+                let mut error = ptr::null_mut();
+                if e_cal_client_get_object_list_sync(
                     calendar.client.0,
-                    start - 86400,
-                    end + 86400,
+                    expression.as_ptr(),
+                    &mut components,
                     ptr::null_mut(),
-                    Some(collect),
-                    (&mut output as *mut Collection).cast(),
-                );
-            }
-        });
-    }
-    if (selected.is_none() && Zoned::now().date() != date) || TimeZone::system() != zone {
-        return (date, zone);
+                    &mut error,
+                ) == 0
+                {
+                    check(error);
+                    fail();
+                }
+                let any = !components.is_null();
+                g_slist_free_full(components, Some(g_object_unref));
+                if any {
+                    e_cal_client_generate_instances_sync(
+                        calendar.client.0,
+                        start - 86400,
+                        end + 86400,
+                        ptr::null_mut(),
+                        Some(collect),
+                        (&mut output as *mut Collection).cast(),
+                    );
+                }
+            });
+        }
     }
     output
         .events
-        .sort_by(|a, b| (&a.0, &a.1, &a.2.title).cmp(&(&b.0, &b.1, &b.2.title)));
-    let events: Vec<_> = output
-        .events
-        .into_iter()
-        .map(|(_, _, event)| event)
-        .collect();
-    if previous
-        .as_ref()
-        .is_some_and(|(day, old)| *day == date && *old == events)
-    {
-        return (date, zone);
-    }
+        .sort_by(|a, b| (a.start, a.end, &a.title).cmp(&(b.start, b.end, &b.title)));
     #[derive(Serialize)]
     struct Reply<'a> {
-        date: String,
+        #[serde(flatten)]
+        want: &'a Want,
+        calendars: Vec<&'a Look>,
         events: &'a [Event],
     }
-    let stdout = io::stdout();
-    let mut stdout = stdout.lock();
-    serde_json::to_writer(
-        &mut stdout,
-        &Reply {
-            date: date.to_string(),
-            events: &events,
-        },
-    )
+    let reply = serde_json::to_string(&Reply {
+        want,
+        calendars: calendars.values().map(|calendar| &calendar.look).collect(),
+        events: &output.events,
+    })
     .unwrap();
-    writeln!(stdout).unwrap();
-    stdout.flush().unwrap();
-    *previous = Some((date, events));
-    (date, zone)
+    if reply == *previous {
+        return;
+    }
+    let mut stdout = io::stdout().lock();
+    // The bar closed the pipe: it no longer wants an answer.
+    if writeln!(stdout, "{reply}")
+        .and_then(|()| stdout.flush())
+        .is_err()
+    {
+        std::process::exit(0);
+    }
+    *previous = reply;
+}
+
+/// Read wants on their own thread, keeping only the latest, and wake the GLib
+/// loop for each. End of input means the bar is gone.
+fn read_wants() -> Arc<Mutex<Option<Want>>> {
+    let latest = Arc::new(Mutex::new(None));
+    let shared = Arc::clone(&latest);
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            let Ok(want) = serde_json::from_str::<Want>(&line) else {
+                fail_with("Calendar worker received an invalid request");
+            };
+            *shared.lock().unwrap() = Some(want);
+            // SAFETY: waking the default context is thread-safe by contract.
+            unsafe { g_main_context_wakeup(ptr::null_mut()) };
+        }
+        std::process::exit(0);
+    });
+    latest
 }
 
 fn main() {
-    let selected = std::env::args().nth(1).map(|value| {
-        value.parse::<Date>().unwrap_or_else(|_| {
-            eprintln!("Usage: cosmicbar-calendar [YYYY-MM-DD]");
-            std::process::exit(2);
-        })
-    });
+    if std::env::args_os().len() > 1 {
+        eprintln!("Usage: cosmicbar-calendar < requests (see the source for the protocol)");
+        std::process::exit(2);
+    }
+    let wants = read_wants();
     // All FFI objects and callbacks stay on this process's GLib main thread.
     unsafe {
         let deadline = Deadline::new();
@@ -539,22 +630,15 @@ fn main() {
                 &changes,
             );
         }
+        // Connecting overlaps with the bar sending its first request. Answers
+        // do not wait for initial view completion: the first read renders at
+        // once, and the completion fence reconciles anything it missed.
         let mut calendars = BTreeMap::new();
         reconcile(registry.0, &mut calendars, &changes, &deadline);
-        // Do not wait for initial view completion: render the first read now,
-        // then reconcile at the completion fence and on subsequent changes.
-        let mut previous = None;
-        let mut day = refresh(&calendars, &deadline, &mut previous, selected);
-        clock_tick(ptr::null_mut());
+        let mut want: Option<Want> = None;
+        let mut previous = String::new();
         loop {
-            // A query spanning midnight is discarded; retry its new day before
-            // waiting for another signal, including during initial loading.
-            let now = Zoned::now();
-            if (selected.is_none() && day.0 != now.date()) || &day.1 != now.time_zone() {
-                day = refresh(&calendars, &deadline, &mut previous, selected);
-                continue;
-            }
-            // Wait for GLib signals; the timer only checks day/timezone changes.
+            // Blocks until a view or the registry signals, or a request wakes it.
             g_main_context_iteration(ptr::null_mut(), 1);
             while g_main_context_iteration(ptr::null_mut(), 0) != 0 {}
             if changes.failed.replace(false) {
@@ -564,11 +648,52 @@ fn main() {
             if changes.sources.replace(false) {
                 dirty |= reconcile(registry.0, &mut calendars, &changes, &deadline);
             }
-            let now = Zoned::now();
-            dirty |= (selected.is_none() && day.0 != now.date()) || &day.1 != now.time_zone();
-            if dirty {
-                day = refresh(&calendars, &deadline, &mut previous, selected);
+            if let Some(next) = wants.lock().unwrap().take()
+                && want.as_ref() != Some(&next)
+            {
+                want = Some(next);
+                dirty = true;
+            }
+            if dirty && let Some(want) = &want {
+                refresh(&calendars, &deadline, want, &mut previous);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_merge_when_they_touch_or_overlap() {
+        let day = |d| jiff::civil::date(2026, 11, d);
+        assert_eq!(
+            merge(&[
+                (day(26), day(30)),
+                (day(1), day(3)),
+                (day(28), day(29)),
+                (day(3), day(5))
+            ]),
+            [(day(1), day(5)), (day(26), day(30))]
+        );
+        // Empty and inverted ranges ask for nothing.
+        assert!(merge(&[(day(5), day(5)), (day(6), day(2))]).is_empty());
+    }
+
+    #[test]
+    fn wants_round_trip_as_the_bar_writes_them() {
+        let want: Want = serde_json::from_str(
+            r#"{"zone":"Europe/Berlin","ranges":[["2026-11-30","2026-12-02"]]}"#,
+        )
+        .unwrap();
+        assert_eq!(want.zone, "Europe/Berlin");
+        assert_eq!(
+            want.ranges,
+            [(
+                jiff::civil::date(2026, 11, 30),
+                jiff::civil::date(2026, 12, 2)
+            )]
+        );
     }
 }

@@ -16,6 +16,7 @@ mod hover;
 mod modules;
 mod persist;
 mod popup;
+mod progress;
 mod regions;
 mod reserve;
 mod slider;

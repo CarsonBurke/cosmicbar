@@ -108,7 +108,7 @@ Placing a module is what starts its subscription; leaving it out costs nothing.
 | `network` | link and addresses, profiles, wifi scan | NetworkManager |
 | `bluetooth` | connected count and battery, scan, connect | BlueZ |
 | `volume` | sink and source levels, device switching | libpulse |
-| `mpris` | what is playing, working transport | MPRIS2 signals |
+| `mpris` | what is playing with a progress line, album art, raise, working transport | MPRIS2 signals |
 | `notifications` | notifications grouped by app with arrival times, timed do-not-disturb, restore | mako's D-Bus interface |
 | `tray` | tray icons with real menus | StatusNotifierItem host |
 | `updates` | pending packages, upgrade in a terminal | `checkupdates` |
@@ -161,7 +161,9 @@ from the desktop.
 
 Do not disturb can run for an hour or until 8:00. The bar keeps the end time in
 `$XDG_STATE_HOME/cosmicbar/state.toml` and turns mako's mode off when it passes,
-including on the next start if it passed while the bar was not running.
+including on the next start if it passed while the bar was not running. Album
+art fetched over http(s) is cached, downscaled, in
+`$XDG_CACHE_HOME/cosmicbar/art`.
 
 Brightness discovers internal panels and external monitors together. Open its
 popup or reload to discover newly connected displays; background DDC reads stop

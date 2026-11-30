@@ -7,6 +7,9 @@
 //! made, never on a timer. A write lands in a sibling file first and is renamed
 //! over the old one, so a crash mid-write leaves the previous state, not half a
 //! file.
+//!
+//! Derived data that can be thrown away (fetched album art) goes under
+//! [`cache_dir`] instead.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -27,6 +30,11 @@ fn base(variable: &str, fallback: &str) -> PathBuf {
 /// Where the state file lives.
 pub fn state_path() -> PathBuf {
     base("XDG_STATE_HOME", ".local/state").join("state.toml")
+}
+
+/// Where disposable, re-derivable files go.
+pub fn cache_dir() -> PathBuf {
+    base("XDG_CACHE_HOME", ".cache")
 }
 
 /// One read-modify-write at a time: two owners saving at once would otherwise

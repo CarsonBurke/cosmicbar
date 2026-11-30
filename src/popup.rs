@@ -513,6 +513,28 @@ pub fn icon_chip<'a>(
     )
 }
 
+/// A chip with a glyph before its word: a verb that hands off somewhere else
+/// (`raise`) reads better with the icon that says so.
+pub fn glyph_chip<'a>(
+    glyph: impl Into<Cow<'a, str>> + 'a,
+    label: impl Into<Cow<'a, str>> + 'a,
+    style: Chip,
+    ctx: &Ctx,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    button(
+        widget::Row::new()
+            .push(crate::theme::icon_text(glyph).size(ctx.small()))
+            .push(crate::theme::text(label).size(ctx.small()))
+            .spacing(4.0)
+            .align_y(Alignment::Center)
+            .into(),
+        style,
+        ctx,
+        on_press,
+    )
+}
+
 /// Standard external-app action for popup headers: an unobtrusive
 /// open-in-new glyph, always plain rather than a primary call to action.
 pub fn popout<'a>(ctx: &Ctx, on_press: Option<Message>) -> Element<'a, Message> {

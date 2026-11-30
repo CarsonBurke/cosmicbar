@@ -188,6 +188,20 @@ Mod+Shift+N { spawn "cosmicbar" "brightness-mode" "night"; }
 to the running bar over a per-display socket, so the same binds work in a nested
 session.
 
+A popup opened this way takes the keyboard while it is up and gives it back to
+the window you were in when it closes. In any popup, however it was opened:
+
+| Key | Does |
+|---|---|
+| Esc | close the popup (or cancel an armed confirmation first) |
+| Tab, Shift+Tab | next and previous control, wrapping |
+| ↑ ↓ | the control in the line above or below |
+| ← → | step a focused slider, otherwise the control beside this one |
+| Home, End | first and last control, or a focused slider's ends |
+| Enter, Space | press the focused control |
+
+The focus ring only appears once you use the keyboard.
+
 ## Extensions
 
 Anything the bar does not ship can be another program: it prints one JSON frame

@@ -143,9 +143,6 @@ unsafe extern "C" fn source_service_lost(
 ) {
     fail();
 }
-unsafe extern "C" fn backend_error(_: *mut c_void, _: *mut c_void, data: *mut c_void) {
-    (*(data as *const Changes)).failed.set(true);
-}
 unsafe fn signal<T>(
     object: *mut T,
     name: &CStr,
@@ -320,15 +317,12 @@ unsafe fn reconcile(
                 >(backend_died),
                 changes,
             );
-            signal(
-                client.0,
-                c"backend-error",
-                std::mem::transmute::<
-                    unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void),
-                    unsafe extern "C" fn(),
-                >(backend_error),
-                changes,
-            );
+            // `backend-error` is deliberately not watched: it reports a failed
+            // operation (an offline CalDAV server, an expired token), not a
+            // dead connection, and the backend keeps serving its cache. With
+            // the chip on, treating it as fatal would restart the worker
+            // every time a remote calendar is unreachable. `backend-died` is
+            // the one that means the connection is gone.
             e_cal_client_view_start(view.0, &mut error);
             check(error);
             Calendar {

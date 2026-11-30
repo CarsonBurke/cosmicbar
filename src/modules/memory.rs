@@ -1,4 +1,11 @@
-//! Memory: used/total and percentage, with a breakdown popup.
+//! Memory: a meter and the GiB in use, with a breakdown popup.
+//!
+//! The cell is coloured by memory pressure (`/proc/pressure/memory`, read on
+//! the same tick as `/proc/meminfo`) rather than by percent used: a training
+//! run can hold 90% for hours without anything waiting on memory, and colour
+//! that never goes away stops meaning anything. Tasks stalling on reclaim is
+//! the warning that comes before the OOM killer. The popup charts both over
+//! the last three minutes.
 //!
 //! Replaces waybar's `memory` module, whose whole tooltip was one line of pango
 //! (`Memory Used: {used:0.1f} GB / {total:0.1f} GB`). `/proc/meminfo` has no
@@ -18,8 +25,11 @@ use cosmic::iced::{Color, Subscription};
 use cosmic::Element;
 
 use crate::bar::Message;
+use crate::history::{History, Ticks};
 use crate::modules::{Ctx, ModuleEvent};
+use crate::plot::{self, Plot};
 use crate::popup::{self, Card};
+use crate::pressure::Pressure;
 use crate::theme::{Island, Palette};
 
 /// waybar: `#memory` sits on `@cpu` = surface0.
@@ -27,14 +37,21 @@ pub const ISLAND: Island = Island::Start;
 
 const POLL: Duration = Duration::from_secs(2);
 
-/// waybar `memory.jsonc`: `states.warning` / `states.critical`.
+/// waybar `memory.jsonc`: `states.warning` / `states.critical`. Only used
+/// when the kernel has no PSI.
 const WARNING: f32 = 75.0;
 const CRITICAL: f32 = 90.0;
+/// `some avg10` of `/proc/pressure/memory`, in percent: the share of the last
+/// ten seconds in which a task waited on reclaim or swap-in. A healthy machine
+/// reads zero however full it is; two percent is reclaim starting to get in
+/// the way, ten is a machine thrashing towards an OOM kill.
+const PRESSURE_NOTICE: f32 = 2.0;
+const PRESSURE_ALERT: f32 = 10.0;
 
 /// md-chip: waybar's memory glyph.
 const ICON: &str = "\u{f061a}";
-/// md-alert_box: waybar's `format-warning`/`format-critical` for memory.
-const ICON_ALERT: &str = "\u{f0027}";
+/// md-timer_sand, for the pressure row.
+const ICON_STALL: &str = "\u{f051f}";
 /// md-swap_horizontal, for the swap row.
 const ICON_SWAP: &str = "\u{f04e1}";
 /// md-database, for the page-cache row.
@@ -65,6 +82,8 @@ pub struct Sample {
     cached_kib: u64,
     swap_total_kib: u64,
     swap_free_kib: u64,
+    /// `some avg10` of `/proc/pressure/memory`; `None` without PSI.
+    pressure: Option<f32>,
     /// Only gathered while the popup is on screen; empty otherwise.
     top: Vec<TopProcess>,
 }
@@ -88,19 +107,19 @@ impl Sample {
     }
 }
 
-/// What the bar cell draws: used and total as they are formatted (a tenth of a
-/// GiB, whole GiB), the whole-percent reading, and the colour tier. Two samples
-/// that agree here paint the same cell.
-type BarKey = (i64, i64, i32, u8);
+/// What the bar cell and the history keep of a sample: used memory to a tenth
+/// of a GiB, the total, pressure to a tenth of a percent, and the colour tier.
+/// A sample that agrees with the last one sent here is kept back, and the
+/// history repeats the last reading over the slots it would have filled.
+type BarKey = (i64, i64, Option<i32>, u8);
 
 impl Sample {
     fn bar_key(&self) -> BarKey {
-        let percent = self.percent();
         (
             (gib(self.used_kib()) * 10.0).round() as i64,
-            gib(self.total_kib).round() as i64,
-            percent.round() as i32,
-            tier(percent),
+            (gib(self.total_kib) * 10.0).round() as i64,
+            self.pressure.map(|stalled| (stalled * 10.0).round() as i32),
+            tier(self),
         )
     }
 }
@@ -115,10 +134,15 @@ struct TopProcess {
 #[derive(Debug, Default)]
 pub struct State {
     sample: Option<Arc<Sample>>,
-    /// The widest reading this machine can produce: its own total, in both
-    /// halves. A field measured from the data cannot drift. Kept here because
-    /// the total never changes, so it is formatted once, not on every view.
+    /// The widest reading this machine can produce: its own total. A field
+    /// measured from the data cannot drift. Kept here because the total never
+    /// changes, so it is formatted once, not on every view.
     widest: String,
+    ticks: Ticks,
+    /// Percent of memory in use, and pressure, one slot per poll.
+    used: History,
+    stalled: History,
+    chart: Plot,
 }
 
 /// `open` is part of the subscription's identity, so opening the popup
@@ -126,6 +150,7 @@ pub struct State {
 fn stream(open: &bool) -> impl Stream<Item = Message> + use<> {
     let detailed = *open;
     cosmic::iced::stream::channel(4, async move |mut sender| {
+        let mut pressure = Pressure::memory();
         // What the last sample sent to the bar drew, while the popup is shut.
         let mut drawn = None;
         loop {
@@ -136,6 +161,11 @@ fn stream(open: &bool) -> impl Stream<Item = Message> + use<> {
                     // Used memory holds still for minutes at a time on an idle
                     // desktop: a poll that reads back the same cell is not worth
                     // waking the bar for.
+                    // Pressure is one `pread` of a held file: no thread needed.
+                    let sample = Sample {
+                        pressure: pressure.some_avg10(),
+                        ..sample
+                    };
                     let key = sample.bar_key();
                     if detailed || drawn != Some(key) {
                         drawn = Some(key);
@@ -170,9 +200,13 @@ impl State {
         match event {
             Event::Sample(sample) => {
                 if self.sample.as_ref().is_none_or(|last| last.total_kib != sample.total_kib) {
-                    let total = gib(sample.total_kib);
-                    self.widest = format!("{total:.1}/{total:.0}G 100%");
+                    self.widest = format!("{:.0}G", gib(sample.total_kib));
                 }
+                let step = self.ticks.advance(std::time::Instant::now());
+                self.used.record(step, sample.percent());
+                self.stalled
+                    .record(step, sample.pressure.unwrap_or(f32::NAN));
+                self.chart.invalidate();
                 self.sample = Some(sample);
             }
         }
@@ -181,15 +215,25 @@ impl State {
 
     pub fn view(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         let sample = self.sample.as_ref()?;
-        let percent = sample.percent();
-        let (icon, color) = state(percent, &ctx.palette);
-        let total = gib(sample.total_kib);
-        Some(crate::theme::label_fixed(
-            icon,
-            format!("{:.1}/{total:.0}G {percent:.0}%", gib(sample.used_kib())),
-            self.widest.as_str(),
+        let palette = &ctx.palette;
+        let (meter_color, text_color) = match tier(sample) {
+            0 => (palette.mauve, palette.fg()),
+            1 => (palette.yellow, palette.yellow),
+            _ => (palette.red, palette.red),
+        };
+        Some(crate::theme::lead(
+            ICON,
             ctx.font_size,
-            cosmic::theme::Text::Color(color),
+            palette.muted(),
+            [
+                plot::cell_meter(sample.percent() / 100.0, meter_color, palette, ctx.font_size),
+                crate::theme::text_fixed(
+                    format!("{:.0}G", gib(sample.used_kib())),
+                    self.widest.as_str(),
+                    ctx.font_size,
+                    cosmic::theme::Text::Color(text_color),
+                ),
+            ],
         ))
     }
 
@@ -208,7 +252,7 @@ impl State {
         let sample = self.sample.as_ref()?;
         let palette = &ctx.palette;
         let percent = sample.percent();
-        let (_, color) = state(percent, palette);
+        let color = attention(sample, palette);
 
         let swap = if sample.swap_total_kib == 0 {
             "none".to_string()
@@ -244,8 +288,22 @@ impl State {
                             .class(cosmic::theme::Text::Color(color))
                             .into()],
                     ))
-                    .push(meter(percent / 100.0, palette, METER_HEIGHT)),
+                    .push(meter(sample, palette, METER_HEIGHT)),
             )
+            .block(plot::history(
+                &self.chart,
+                [
+                    (
+                        plot::Line::percent(self.used.all(), palette.mauve, plot::Style::Area),
+                        "used %",
+                    ),
+                    (
+                        plot::Line::percent(self.stalled.all(), palette.blue, plot::Style::Solid),
+                        "waiting %",
+                    ),
+                ],
+                ctx,
+            ))
             .block(
                 popup::column()
                     .push(popup::section("breakdown", ctx))
@@ -259,7 +317,16 @@ impl State {
                             .glyph(ICON_CACHE)
                             .color(palette.blue),
                     )
-                    .push(popup::detail_row("swap", swap, ctx).glyph(ICON_SWAP).color(swap_color)),
+                    .push(popup::detail_row("swap", swap, ctx).glyph(ICON_SWAP).color(swap_color))
+                    .push_maybe(sample.pressure.map(|stalled| {
+                        popup::detail_row(
+                            "waiting",
+                            format!("{stalled:.1}% of the last 10 s"),
+                            ctx,
+                        )
+                        .glyph(ICON_STALL)
+                        .color(color)
+                    })),
             );
 
         if !sample.top.is_empty() {
@@ -314,19 +381,26 @@ fn event_message(event: Event) -> Message {
     Message::Module(ModuleEvent::Memory(event))
 }
 
-/// Which of waybar's three memory states a reading is in: plain below 75%,
-/// warning glyph and colour from 75%, critical colour from 90%. Split out from
-/// the colour so a sample can be compared for "draws the same" without a
-/// palette in hand.
-fn tier(percent: f32) -> u8 {
-    (percent >= WARNING) as u8 + (percent >= CRITICAL) as u8
+/// How much trouble memory is in: 0 calm, 1 reclaim is getting in the way,
+/// 2 thrashing. From pressure where the kernel has it, and from waybar's
+/// percent-used states where it does not. Split out from the colour so a
+/// sample can be compared for "draws the same" without a palette in hand.
+fn tier(sample: &Sample) -> u8 {
+    match sample.pressure {
+        Some(stalled) => (stalled >= PRESSURE_NOTICE) as u8 + (stalled >= PRESSURE_ALERT) as u8,
+        None => {
+            let percent = sample.percent();
+            (percent >= WARNING) as u8 + (percent >= CRITICAL) as u8
+        }
+    }
 }
 
-fn state(percent: f32, palette: &Palette) -> (&'static str, Color) {
-    match tier(percent) {
-        0 => (ICON, palette.fg()),
-        1 => (ICON_ALERT, palette.yellow),
-        _ => (ICON_ALERT, palette.red),
+/// The colour of text that reports the tier: plain while calm.
+fn attention(sample: &Sample, palette: &Palette) -> Color {
+    match tier(sample) {
+        0 => palette.fg(),
+        1 => palette.yellow,
+        _ => palette.red,
     }
 }
 
@@ -334,15 +408,14 @@ fn gib(kib: u64) -> f64 {
     kib as f64 / (KIB * KIB)
 }
 
-/// The usage meter, coloured by the same thresholds as the bar text.
-fn meter<'a>(fraction: f32, palette: &Palette, height: f32) -> Element<'a, Message> {
-    let percent = fraction * 100.0;
-    let color = if percent >= CRITICAL {
-        palette.red
-    } else if percent >= WARNING {
-        palette.yellow
-    } else {
-        palette.mauve
+/// The usage meter, coloured by the tier the cell reports, in memory's own
+/// mauve while calm.
+fn meter<'a>(sample: &Sample, palette: &Palette, height: f32) -> Element<'a, Message> {
+    let fraction = sample.percent() / 100.0;
+    let color = match tier(sample) {
+        0 => palette.mauve,
+        1 => palette.yellow,
+        _ => palette.red,
     };
     popup::meter(fraction, color, palette, height)
 }
@@ -441,3 +514,48 @@ static UID: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
         .map(|meta| meta.uid())
         .unwrap_or(0)
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(used_percent: u64, pressure: Option<f32>) -> Sample {
+        Sample {
+            total_kib: 100 * 1024 * 1024,
+            available_kib: (100 - used_percent) * 1024 * 1024,
+            pressure,
+            ..Sample::default()
+        }
+    }
+
+    #[test]
+    fn full_memory_is_calm_until_tasks_stall_on_it() {
+        assert_eq!(tier(&sample(95, Some(0.0))), 0);
+        assert_eq!(tier(&sample(40, Some(2.5))), 1);
+        assert_eq!(tier(&sample(40, Some(12.0))), 2);
+        // Without PSI, percent used is all there is.
+        assert_eq!(tier(&sample(80, None)), 1);
+        assert_eq!(tier(&sample(95, None)), 2);
+    }
+
+    #[test]
+    fn a_change_in_pressure_alone_is_sent_for_the_history() {
+        assert_ne!(
+            sample(50, Some(0.0)).bar_key(),
+            sample(50, Some(0.5)).bar_key()
+        );
+        assert_eq!(
+            sample(50, Some(0.51)).bar_key(),
+            sample(50, Some(0.49)).bar_key()
+        );
+    }
+
+    #[test]
+    fn samples_feed_the_history_and_the_reserved_width() {
+        let mut state = State::default();
+        let _ = state.update(Event::Sample(Arc::new(sample(25, Some(1.0)))));
+        assert_eq!(state.widest, "100G");
+        assert_eq!(state.used.latest(), Some(25.0));
+        assert_eq!(state.stalled.latest(), Some(1.0));
+    }
+}

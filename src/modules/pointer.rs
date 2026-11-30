@@ -19,7 +19,7 @@ const PIXELS_PER_NOTCH: f32 = 50.0;
 
 pub struct Pointer<'a> {
     content: Element<'a, Message>,
-    on_wheel: Option<fn(f32) -> Message>,
+    on_wheel: Option<Box<dyn Fn(f32) -> Message + 'a>>,
     on_right: Option<Message>,
 }
 
@@ -32,9 +32,11 @@ impl<'a> Pointer<'a> {
         }
     }
 
-    /// Wheel notches, positive away from the user.
-    pub fn on_wheel(mut self, on_wheel: fn(f32) -> Message) -> Self {
-        self.on_wheel = Some(on_wheel);
+    /// Wheel notches, positive away from the user. A closure rather than a
+    /// plain function so a cell can say which instance it is (an extension's
+    /// name index) without a message type per instance.
+    pub fn on_wheel(mut self, on_wheel: impl Fn(f32) -> Message + 'a) -> Self {
+        self.on_wheel = Some(Box::new(on_wheel));
         self
     }
 
@@ -120,7 +122,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Pointer<'_> {
         }
         match event {
             IcedEvent::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                let Some(on_wheel) = self.on_wheel else {
+                let Some(on_wheel) = &self.on_wheel else {
                     return;
                 };
                 let notches = match delta {

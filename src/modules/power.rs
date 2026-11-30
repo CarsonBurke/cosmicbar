@@ -16,6 +16,22 @@
 //! logind exposes no signal for `CanPowerOff`/`CanHibernate`, so capabilities
 //! are queried while the popup is open (see [`State::subscription`]) and
 //! refreshed on a slow timer; a machine that gains or loses swap is rare.
+//!
+//! A reboot or power-off also ends whatever the ML queue is running, which a
+//! generic "save your work" does not cover. While one of those is armed, the
+//! confirmation reads mlq's running jobs straight from its daemon (see
+//! [`mlq`]) and names them, and offers to wait instead: "when the queue
+//! drains" stops mlq's intake so nothing new starts, waits for the running
+//! count to reach zero, then does the action. That wait outlives the popup,
+//! shows in the cell, and is cancelled from the action's row. Log out only
+//! ends the jobs when the user's service manager goes with the session, so it
+//! names them only when logind says the user does not linger.
+//!
+//! Intake stays paused after a drained reboot: mlq keeps the pause across
+//! restarts, and lifting it just before the reboot could start a job only for
+//! the reboot to kill it. The row says so before it is chosen.
+
+mod mlq;
 
 use std::time::Duration;
 
@@ -112,6 +128,18 @@ impl Action {
         }
     }
 
+    /// Lower case, for the middle of a sentence.
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Lock => "lock",
+            Self::LogOut => "log out",
+            Self::Suspend => "suspend",
+            Self::Hibernate => "hibernate",
+            Self::Reboot => "reboot",
+            Self::PowerOff => "power off",
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Lock => "Lock",
@@ -176,9 +204,29 @@ pub struct Capabilities {
     power_off: Capability,
 }
 
+/// A session-ending action waiting for the ML queue to empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Drain {
+    action: Action,
+    /// The bar stopped mlq's intake for this, rather than finding it stopped,
+    /// so cancelling should start it again.
+    paused_here: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     Capabilities(Capabilities),
+    /// mlq's queue, while something here needs to know; `None` while the
+    /// daemon cannot be reached.
+    Queue(Option<mlq::Queue>),
+    /// Whether the user's service manager outlives the session, for log out.
+    Lingering(bool),
+    /// The armed confirmation's "when the queue drains".
+    Drain(Action),
+    /// mlq answered the pause a drain starts with.
+    Paused(Result<(), String>),
+    /// The waiting row's cancel chip.
+    CancelDrain,
     /// A press on an action's row, or on its confirm chip once armed: for a
     /// session-ending action the first one arms and the second one fires.
     Fire(Action),
@@ -197,18 +245,32 @@ pub struct State {
     confirm: Confirm<Action>,
     /// The last action fired and how it went, shown in its row.
     outcome: Option<(Action, Outcome)>,
+    /// A drain whose action has been fired, so a failure can restart the
+    /// intake it stopped.
+    drained: Option<Drain>,
+    /// mlq's queue as of its last push, while it is being watched.
+    queue: Option<mlq::Queue>,
+    /// logind's `Linger` for this user, asked when log out is armed.
+    lingering: Option<bool>,
+    drain: Option<Drain>,
 }
 
 impl State {
     /// Capabilities are only interesting while the menu is visible, so the
-    /// query runs exactly then.
+    /// query runs exactly then. mlq's queue is watched while a confirmation is
+    /// armed, for its list, and while a drain waits, open or not.
     pub fn subscription(&self, open: bool) -> Subscription<Message> {
+        let queue = match self.drain.is_some() || (open && self.confirm.armed().is_some()) {
+            true => Subscription::run(mlq::watch).map(|queue| event_message(Event::Queue(queue))),
+            false => Subscription::none(),
+        };
         if !open {
-            return Subscription::none();
+            return queue;
         }
         Subscription::batch([
             Subscription::run(capabilities),
             self.confirm.escape(|| event_message(Event::Cancel)),
+            queue,
         ])
     }
 
@@ -225,12 +287,57 @@ impl State {
                 match self.confirm.press(action) {
                     Press::Armed(token) => {
                         self.outcome = None;
-                        confirm::expiry(token, |token| event_message(Event::Expire(token)))
+                        let expiry =
+                            confirm::expiry(token, |token| event_message(Event::Expire(token)));
+                        match action == Action::LogOut && self.lingering.is_none() {
+                            true => expiry.chain(Task::future(async {
+                                // Unknown reads as "it would": a list that
+                                // warns for nothing beats one that misses.
+                                let lingering = lingering().await.unwrap_or(false);
+                                cosmic::Action::App(event_message(Event::Lingering(lingering)))
+                            })),
+                            false => expiry,
+                        }
                     }
                     Press::Settling => Task::none(),
-                    Press::Confirmed => self.execute(action),
+                    // Doing it now is a newer answer than waiting for it.
+                    Press::Confirmed => {
+                        self.drain = None;
+                        self.execute(action)
+                    }
                 }
             }
+            Event::Drain(action) => match self.confirm.press(action) {
+                Press::Armed(token) => {
+                    confirm::expiry(token, |token| event_message(Event::Expire(token)))
+                }
+                Press::Settling => Task::none(),
+                Press::Confirmed => self.start_drain(action),
+            },
+            Event::Queue(queue) => {
+                self.queue = queue;
+                match (self.drain, &self.queue) {
+                    (Some(drain), Some(queue)) if queue.drained() => self.finish_drain(drain),
+                    _ => Task::none(),
+                }
+            }
+            Event::Lingering(lingering) => {
+                self.lingering = Some(lingering);
+                Task::none()
+            }
+            Event::Paused(Ok(())) => Task::none(),
+            Event::Paused(Err(error)) => {
+                // Without the pause the queue may never empty: the wait is
+                // off, and the row says why.
+                if let Some(drain) = self.drain.take() {
+                    self.outcome = Some((drain.action, Outcome::Failed(error)));
+                }
+                Task::none()
+            }
+            Event::CancelDrain => match self.drain.take() {
+                Some(drain) => resume_intake(drain),
+                None => Task::none(),
+            },
             Event::Fire(action) => {
                 self.confirm.cancel();
                 self.execute(action)
@@ -245,6 +352,11 @@ impl State {
             }
             Event::Dismiss => {
                 self.confirm.cancel();
+                // Asked again at the next arming: it is only a hint.
+                self.lingering = None;
+                if self.drain.is_none() {
+                    self.queue = None;
+                }
                 // A call still out keeps its row: its answer lands on the
                 // next opening if it is a refusal.
                 if !self.pending() {
@@ -254,14 +366,79 @@ impl State {
             }
             Event::Done(_, Ok(())) => {
                 self.outcome = None;
+                self.drained = None;
                 // It happened, and it took the user away from the desktop.
                 Task::done(cosmic::Action::App(Message::ClosePopupOf(ModuleId::Power)))
             }
             Event::Done(action, Err(error)) => {
                 log::warn!("power: {} failed: {error}", action.label());
                 self.outcome = Some((action, Outcome::Failed(error)));
-                Task::none()
+                // A drained action that then failed leaves the queue as it
+                // found it.
+                match self.drained.take() {
+                    Some(drain) if drain.action == action => resume_intake(drain),
+                    _ => Task::none(),
+                }
             }
+        }
+    }
+
+    /// The armed confirmation's "when the queue drains" was pressed.
+    fn start_drain(&mut self, action: Action) -> Task<Message> {
+        // A second drain over a waiting one (power off instead of reboot)
+        // inherits whose pause it is.
+        let paused_here = match self.drain {
+            Some(waiting) => waiting.paused_here,
+            None => !self.queue.as_ref().is_some_and(|queue| queue.paused),
+        };
+        let drain = Drain {
+            action,
+            paused_here,
+        };
+        self.outcome = None;
+        // Emptied between the press and now: nothing left to wait for.
+        if self.queue.as_ref().is_some_and(mlq::Queue::drained) {
+            return self.finish_drain(Drain {
+                paused_here: false,
+                ..drain
+            });
+        }
+        self.drain = Some(drain);
+        if self.queue.as_ref().is_some_and(|queue| queue.paused) {
+            return Task::none();
+        }
+        Task::future(async {
+            let paused = mlq::set_paused(true)
+                .await
+                .map_err(|error| format!("could not pause mlq: {error:#}"));
+            cosmic::Action::App(event_message(Event::Paused(paused)))
+        })
+    }
+
+    /// The queue is empty: do what was waiting for it.
+    fn finish_drain(&mut self, drain: Drain) -> Task<Message> {
+        self.drain = None;
+        let task = self.execute(drain.action);
+        match self.outcome {
+            // Refused before it was sent: nothing else will report back.
+            Some((_, Outcome::Failed(_))) => task.chain(resume_intake(drain)),
+            _ => {
+                self.drained = Some(drain);
+                task
+            }
+        }
+    }
+
+    /// Running jobs `action` would end, if any are known.
+    fn victims(&self, action: Action) -> &[mlq::Job] {
+        let ends_jobs = match action {
+            Action::Reboot | Action::PowerOff => true,
+            Action::LogOut => self.lingering == Some(false),
+            Action::Lock | Action::Suspend | Action::Hibernate => false,
+        };
+        match (ends_jobs, &self.queue) {
+            (true, Some(queue)) => &queue.running,
+            _ => &[],
         }
     }
 
@@ -292,6 +469,16 @@ impl State {
     }
 
     pub fn view(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
+        // Waiting on the queue: the cell says what will happen, so a reboot
+        // an hour from now is never a surprise.
+        if let Some(drain) = self.drain {
+            return Some(crate::theme::label(
+                ICON,
+                waiting(drain.action, self.queue.as_ref()),
+                ctx.font_size,
+                cosmic::theme::Text::Color(ctx.palette.peach),
+            ));
+        }
         let failed = matches!(self.outcome, Some((_, Outcome::Failed(_))));
         let color = if failed {
             ctx.palette.red
@@ -330,15 +517,24 @@ impl State {
             // The armed row is replaced in place, so the confirmation sits
             // exactly where the press that armed it was.
             if self.confirm.is_armed(&action) {
+                let confirmation = popup::confirm(
+                    format!("{}?", action.label()),
+                    action.verb(),
+                    event_message(Event::Fire(action)),
+                    event_message(Event::Cancel),
+                )
+                .glyph(action.glyph());
+                let victims = self.victims(action);
                 menu = menu.push(
-                    popup::confirm(
-                        format!("{}?", action.label()),
-                        action.verb(),
-                        event_message(Event::Fire(action)),
-                        event_message(Event::Cancel),
-                    )
-                    .glyph(action.glyph())
-                    .detail(action.warning())
+                    match victims.is_empty() {
+                        true => confirmation.detail(action.warning()),
+                        false => confirmation
+                            .body(victim_list(victims, ctx))
+                            .alternative(
+                                "when the queue drains",
+                                event_message(Event::Drain(action)),
+                            ),
+                    }
                     .view(ctx),
                 );
                 continue;
@@ -365,12 +561,29 @@ impl State {
                 .as_ref()
                 .filter(|(fired, _)| *fired == action)
                 .map(|(_, outcome)| outcome.view(ctx));
-            let content: Element<'_, Message> = match outcome {
-                Some(outcome) => popup::lines().push(label).push(outcome).into(),
+            let draining = self.drain.filter(|drain| drain.action == action);
+            let status = outcome.or_else(|| {
+                draining.map(|drain| {
+                    popup::detail(drain_status(drain, self.queue.as_ref()), ctx)
+                        .class(cosmic::theme::Text::Color(palette.peach))
+                })
+            });
+            let content: Element<'_, Message> = match status {
+                Some(status) => popup::lines().push(label).push(status).into(),
                 None => label,
             };
+            // The wait is undone from the row it shows in.
+            let side: Vec<Element<'_, Message>> = match draining {
+                Some(_) => vec![popup::chip(
+                    "cancel",
+                    popup::Chip::Plain,
+                    ctx,
+                    Some(event_message(Event::CancelDrain)),
+                )],
+                None => note.into_iter().collect(),
+            };
             menu = menu.push(popup::row(
-                popup::split(content, note),
+                popup::split(content, side),
                 palette,
                 (usable && !pending).then(|| event_message(Event::Fire(action))),
             ));
@@ -397,6 +610,125 @@ impl State {
 
 fn event_message(event: Event) -> Message {
     Message::Module(ModuleEvent::Power(event))
+}
+
+/// Jobs shown by name in a confirmation; the rest are counted.
+const VICTIMS_SHOWN: usize = 3;
+
+/// The confirmation's account of what the action would end: how many jobs,
+/// then each by name with how long it has run, and what waiting costs.
+fn victim_list<'a>(victims: &[mlq::Job], ctx: &Ctx) -> Element<'a, Message> {
+    let palette = ctx.palette;
+    let count = match victims.len() {
+        1 => "1 mlq job is running and would be killed".to_owned(),
+        count => format!("{count} mlq jobs are running and would be killed"),
+    };
+    let mut names: Vec<String> = victims
+        .iter()
+        .take(VICTIMS_SHOWN)
+        .map(|job| describe(job, ctx.now_ms))
+        .collect();
+    if victims.len() > VICTIMS_SHOWN {
+        names.push(format!("+{} more", victims.len() - VICTIMS_SHOWN));
+    }
+    let faint = |text: String| {
+        crate::theme::text(text)
+            .size(ctx.small())
+            .class(cosmic::theme::Text::Color(palette.faint()))
+    };
+    popup::lines()
+        .push(
+            crate::theme::text(count)
+                .size(ctx.small())
+                .class(cosmic::theme::Text::Color(palette.peach)),
+        )
+        .push(faint(names.join(" · ")))
+        .push(faint(
+            "Or wait: mlq starts nothing new, and stays paused afterwards.".to_owned(),
+        ))
+        .into()
+}
+
+/// `train-lm 6m of 1h`: a job and how far into its run it is.
+fn describe(job: &mlq::Job, now_ms: i64) -> String {
+    let mut text = popup::elide(&job.name, 28).into_owned();
+    if let Some(started) = job.started_ms {
+        text.push(' ');
+        text.push_str(&duration(now_ms - started));
+        if let Some(limit) = job.limit_ms {
+            text.push_str(" of ");
+            text.push_str(&duration(limit));
+        }
+    }
+    text
+}
+
+/// `45s`, `6m`, `1h`, `2h05m`.
+fn duration(ms: i64) -> String {
+    let seconds = ms.max(0) / 1000;
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+    match (seconds / 3600, seconds / 60 % 60) {
+        (0, minutes) => format!("{minutes}m"),
+        (hours, 0) => format!("{hours}h"),
+        (hours, minutes) => format!("{hours}h{minutes:02}m"),
+    }
+}
+
+/// The cell while a drain waits: `reboot after 2 jobs`.
+fn waiting(action: Action, queue: Option<&mlq::Queue>) -> String {
+    match queue.map(|queue| queue.running.len()) {
+        Some(0) => format!("{} soon", action.noun()),
+        Some(1) => format!("{} after 1 job", action.noun()),
+        Some(jobs) => format!("{} after {jobs} jobs", action.noun()),
+        None => format!("{} waits for mlq", action.noun()),
+    }
+}
+
+/// The waiting row's line: what it is waiting for, and that intake is held.
+fn drain_status(drain: Drain, queue: Option<&mlq::Queue>) -> String {
+    match queue {
+        None => "waiting for mlqd to answer".to_owned(),
+        Some(queue) => {
+            let jobs = match queue.running.len() {
+                0 => "the last job to exit".to_owned(),
+                1 => "1 mlq job".to_owned(),
+                jobs => format!("{jobs} mlq jobs"),
+            };
+            match (drain.paused_here, queue.paused) {
+                (_, true) => format!("waits for {jobs} · intake paused"),
+                (true, false) => format!("waits for {jobs} · pausing intake…"),
+                (false, false) => format!("waits for {jobs}"),
+            }
+        }
+    }
+}
+
+/// Start mlq's intake again if this drain is what stopped it.
+fn resume_intake(drain: Drain) -> Task<Message> {
+    if !drain.paused_here {
+        return Task::none();
+    }
+    cosmic::iced::Task::future(async {
+        if let Err(error) = mlq::set_paused(false).await {
+            log::warn!("power: could not unpause mlq: {error:#}");
+        }
+    })
+    .discard()
+}
+
+/// logind's `Linger` for this user: whether their service manager, and mlqd
+/// with it, keeps running after the session ends.
+async fn lingering() -> anyhow::Result<bool> {
+    let connection = zbus::Connection::system().await?;
+    let manager = Login1ManagerProxy::new(&connection).await?;
+    let path = manager.get_user_by_pid(std::process::id()).await?;
+    let user = Login1UserProxy::builder(&connection)
+        .path(path)?
+        .build()
+        .await?;
+    Ok(user.linger().await?)
 }
 
 fn capabilities() -> impl Stream<Item = Message> {
@@ -537,7 +869,10 @@ trait Login1Manager {
     fn reboot(&self, interactive: bool) -> zbus::Result<()>;
     fn power_off(&self, interactive: bool) -> zbus::Result<()>;
     fn lock_session(&self, session_id: &str) -> zbus::Result<()>;
+    #[zbus(name = "GetSessionByPID")]
     fn get_session_by_pid(&self, pid: u32) -> zbus::Result<zbus::zvariant::OwnedObjectPath>;
+    #[zbus(name = "GetUserByPID")]
+    fn get_user_by_pid(&self, pid: u32) -> zbus::Result<zbus::zvariant::OwnedObjectPath>;
     fn can_suspend(&self) -> zbus::Result<String>;
     fn can_hibernate(&self) -> zbus::Result<String>;
     fn can_reboot(&self) -> zbus::Result<String>;
@@ -554,6 +889,16 @@ trait Login1Session {
     fn id(&self) -> zbus::Result<String>;
     #[zbus(property)]
     fn locked_hint(&self) -> zbus::Result<bool>;
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.login1.User",
+    default_service = "org.freedesktop.login1",
+    gen_blocking = false
+)]
+trait Login1User {
+    #[zbus(property)]
+    fn linger(&self) -> zbus::Result<bool>;
 }
 
 #[cfg(test)]
@@ -610,6 +955,170 @@ mod regression_tests {
         );
         let _ = state.update(Event::Dismiss);
         assert!(state.outcome.is_none());
+    }
+
+    fn running(names: &[&str], paused: bool) -> mlq::Queue {
+        mlq::Queue {
+            running: names
+                .iter()
+                .enumerate()
+                .map(|(id, name)| mlq::Job {
+                    id: id as i64,
+                    name: (*name).into(),
+                    started_ms: Some(0),
+                    limit_ms: None,
+                })
+                .collect(),
+            paused,
+            leases: names.len() as u32,
+        }
+    }
+
+    #[test]
+    fn reboot_and_power_off_name_the_jobs_and_log_out_only_without_linger() {
+        let mut state = State {
+            queue: Some(running(&["train", "eval"], false)),
+            ..State::default()
+        };
+        assert_eq!(state.victims(Action::Reboot).len(), 2);
+        assert_eq!(state.victims(Action::PowerOff).len(), 2);
+        assert!(state.victims(Action::Suspend).is_empty());
+        // Unknown until logind answers, and a lingering user's jobs survive.
+        assert!(state.victims(Action::LogOut).is_empty());
+        let _ = state.update(Event::Lingering(true));
+        assert!(state.victims(Action::LogOut).is_empty());
+        let _ = state.update(Event::Lingering(false));
+        assert_eq!(state.victims(Action::LogOut).len(), 2);
+    }
+
+    #[test]
+    fn the_drain_chip_is_a_second_press_and_obeys_the_settle_window() {
+        let mut state = State {
+            queue: Some(running(&["train"], false)),
+            ..State::default()
+        };
+        let _ = state.update(Event::Fire(Action::Reboot));
+        // The same double click that armed it lands on the chip: nothing.
+        let _ = state.update(Event::Drain(Action::Reboot));
+        assert!(state.drain.is_none());
+        assert!(state.confirm.is_armed(&Action::Reboot));
+    }
+
+    #[test]
+    fn a_drain_waits_for_the_queue_then_fires_once() {
+        let mut state = State {
+            queue: Some(running(&["train", "eval"], false)),
+            ..State::default()
+        };
+        let _ = state.start_drain(Action::Reboot);
+        assert_eq!(
+            state.drain,
+            Some(Drain {
+                action: Action::Reboot,
+                paused_here: true
+            })
+        );
+        assert!(state.outcome.is_none(), "nothing fired yet");
+        assert_eq!(waiting(Action::Reboot, state.queue.as_ref()), "reboot after 2 jobs");
+
+        // The popup closing does not end the wait or blind it.
+        let _ = state.update(Event::Dismiss);
+        assert!(state.drain.is_some() && state.queue.is_some());
+
+        let _ = state.update(Event::Queue(Some(running(&["eval"], true))));
+        assert!(state.drain.is_some());
+        // A daemon that went quiet is not an empty queue.
+        let _ = state.update(Event::Queue(None));
+        assert!(state.drain.is_some());
+        // A finished job still holding its lease is not gone yet either.
+        let mut exiting = running(&[], true);
+        exiting.leases = 1;
+        let _ = state.update(Event::Queue(Some(exiting)));
+        assert!(state.drain.is_some());
+
+        let _ = state.update(Event::Queue(Some(running(&[], true))));
+        assert!(state.drain.is_none());
+        assert!(matches!(
+            state.outcome,
+            Some((Action::Reboot, Outcome::Pending(_)))
+        ));
+        assert!(state.drained.is_some());
+        // A refusal afterwards hands intake back and clears the record.
+        let _ = state.update(Event::Done(Action::Reboot, Err("denied".into())));
+        assert!(state.drained.is_none());
+    }
+
+    #[test]
+    fn a_drain_over_a_paused_queue_leaves_the_pause_to_its_owner() {
+        let mut state = State {
+            queue: Some(running(&["train"], true)),
+            ..State::default()
+        };
+        let _ = state.start_drain(Action::PowerOff);
+        assert_eq!(state.drain.map(|drain| drain.paused_here), Some(false));
+        // Switching the waiting action keeps whose pause it is.
+        let mut ours = State {
+            queue: Some(running(&["train"], false)),
+            ..State::default()
+        };
+        let _ = ours.start_drain(Action::Reboot);
+        ours.queue = Some(running(&["train"], true));
+        let _ = ours.start_drain(Action::PowerOff);
+        assert_eq!(
+            ours.drain,
+            Some(Drain {
+                action: Action::PowerOff,
+                paused_here: true
+            })
+        );
+    }
+
+    #[test]
+    fn a_failed_pause_or_a_cancel_ends_the_wait() {
+        let mut state = State {
+            queue: Some(running(&["train"], false)),
+            ..State::default()
+        };
+        let _ = state.start_drain(Action::Reboot);
+        let _ = state.update(Event::Paused(Err("mlqd: nope".into())));
+        assert!(state.drain.is_none());
+        assert!(matches!(
+            state.outcome,
+            Some((Action::Reboot, Outcome::Failed(_)))
+        ));
+
+        let _ = state.start_drain(Action::Reboot);
+        let _ = state.update(Event::CancelDrain);
+        assert!(state.drain.is_none());
+    }
+
+    #[test]
+    fn an_empty_queue_at_the_press_does_it_now() {
+        let mut state = State {
+            queue: Some(running(&[], false)),
+            ..State::default()
+        };
+        let _ = state.start_drain(Action::Reboot);
+        assert!(state.drain.is_none());
+        assert!(matches!(
+            state.outcome,
+            Some((Action::Reboot, Outcome::Pending(_)))
+        ));
+    }
+
+    #[test]
+    fn durations_read_like_the_mlq_extension() {
+        assert_eq!(duration(45_000), "45s");
+        assert_eq!(duration(6 * 60_000), "6m");
+        assert_eq!(duration(3_600_000), "1h");
+        assert_eq!(duration(3_600_000 + 5 * 60_000), "1h05m");
+        let job = mlq::Job {
+            id: 1,
+            name: "dense-axial".into(),
+            started_ms: Some(0),
+            limit_ms: Some(3_600_000),
+        };
+        assert_eq!(describe(&job, 6 * 60_000), "dense-axial 6m of 1h");
     }
 
     #[test]

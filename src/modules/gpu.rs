@@ -16,6 +16,13 @@
 //! because there is no longer a fork behind it. Reads can block for
 //! milliseconds, so they run on a blocking thread.
 //!
+//! The cell leads with VRAM, a meter and the GiB in use, because running out
+//! of it is what kills a job; utilization is pinned at 100% for the length of
+//! a training run and says nothing then, so it only appears once it drops
+//! below 90%. A temperature appears only within ten degrees of the limit the
+//! device publishes for that sensor (NVML's slowdown point, amdgpu's `_crit`).
+//! The popup charts utilization, VRAM and temperature over three minutes.
+//!
 //! A backend holds handles and resolved paths, so it is created inside the
 //! subscription task and never touches `State`: the module's state is only the
 //! last reading it was sent. A machine with no supported GPU therefore produces
@@ -34,7 +41,9 @@ use cosmic::iced::futures::{SinkExt, Stream};
 use cosmic::iced::{Color, Subscription};
 
 use crate::bar::Message;
+use crate::history::{History, Step, Ticks};
 use crate::modules::{Ctx, ModuleEvent};
+use crate::plot::{self, Plot};
 use crate::popup::{self, Card};
 use crate::theme::{Island, Palette};
 
@@ -77,6 +86,15 @@ const TEMP_CRITICAL: u32 = 90;
 const TEMP_WARNING_MARGIN: u32 = 10;
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
+/// VRAM use, in percent, from which the cell turns yellow and then red.
+const VRAM_NOTICE: f32 = 85.0;
+const VRAM_ALERT: f32 = 95.0;
+/// Utilization appears in the cell below this.
+const BUSY: f32 = 90.0;
+/// Polls utilization or a temperature stays in the cell after the reading
+/// that called for it, so a value hovering at its threshold does not make
+/// the cell grow and shrink every two seconds.
+const HOLD: usize = 5;
 /// GTT use below this is driver bookkeeping, not memory anything is using.
 const GTT_SHOWN: u64 = 256 * 1024 * 1024;
 /// The device name is elided rather than allowed to grow, because the
@@ -229,6 +247,20 @@ enum Shown {
 #[derive(Debug, Default)]
 pub struct State {
     shown: Option<Shown>,
+    ticks: Ticks,
+    /// Utilization and VRAM in percent, and the main temperature in °C, one
+    /// slot per poll. A slot the device slept through, or was gone for, is
+    /// empty.
+    util: History,
+    vram: History,
+    temp: History,
+    /// Degrees between the sensor closest to its limit and that limit: what
+    /// decides whether the cell shows a temperature. Not charted.
+    headroom: History,
+    chart: Plot,
+    /// The widest VRAM reading this device can show, its own total; formatted
+    /// when the total changes, not on every view.
+    widest: String,
 }
 
 /// How close to throttling a reading is.
@@ -241,23 +273,44 @@ enum Level {
 
 impl Sample {
     /// The worst of the reported temperature, the hotspot and the memory,
-    /// each against its own limit. A secondary sensor with no published limit
-    /// is left out: junction temperatures sit far above the generic fallback
-    /// in normal use.
+    /// each against its own limit.
     fn level(&self) -> Level {
-        let main = level(self.temp_c, self.device.slowdown_c.unwrap_or(TEMP_CRITICAL));
+        let (temp, limit) = self.hottest();
+        level(temp, limit)
+    }
+
+    /// The reading closest to its own limit, and that limit. A secondary
+    /// sensor with no published limit is left out: junction temperatures sit
+    /// far above the generic fallback in normal use.
+    fn hottest(&self) -> (u32, u32) {
+        let main = (
+            self.temp_c,
+            self.device.slowdown_c.unwrap_or(TEMP_CRITICAL),
+        );
         [self.hotspot, self.mem_temp]
             .into_iter()
             .flatten()
-            .filter_map(|temp| Some(level(temp.temp_c, temp.limit_c?)))
-            .fold(main, Level::max)
+            .filter_map(|temp| Some((temp.temp_c, temp.limit_c?)))
+            .fold(main, |worst, candidate| {
+                let headroom = |(temp, limit): (u32, u32)| i64::from(limit) - i64::from(temp);
+                match headroom(candidate) < headroom(worst) {
+                    true => candidate,
+                    false => worst,
+                }
+            })
+    }
+
+    fn vram_percent(&self) -> f32 {
+        fraction(self.vram_used, self.vram_total) * 100.0
     }
 }
 
-/// What the cell draws, so an unchanged frame is not sent.
+/// What the cell and the history keep of a reading: temperature, utilization,
+/// VRAM to a tenth of a GiB and the level. A reading that agrees with the last
+/// one sent is kept back, and the history repeats the last one over its slot.
 #[derive(PartialEq, Eq)]
 enum Drawn {
-    Active(u32, u32, Level),
+    Active(u32, u32, u64, Level),
     Asleep,
 }
 
@@ -322,7 +375,12 @@ async fn session(
 
         let (key, event) = match sampled {
             Ok(Reading::Active(sample)) => (
-                Drawn::Active(sample.temp_c, sample.gpu_percent, sample.level()),
+                Drawn::Active(
+                    sample.temp_c,
+                    sample.gpu_percent,
+                    sample.vram_used / (BYTES_PER_GIB as u64 / 10),
+                    sample.level(),
+                ),
                 Event::Sample(Arc::new(sample)),
             ),
             Ok(Reading::Asleep) => (Drawn::Asleep, Event::Asleep(backend.info().clone())),
@@ -356,6 +414,28 @@ impl State {
     }
 
     pub fn update(&mut self, event: Event) -> Task<Message> {
+        let step = self.ticks.advance(std::time::Instant::now());
+        match &event {
+            Event::Sample(sample) => {
+                let (temp, limit) = sample.hottest();
+                self.record(
+                    step,
+                    [
+                        sample.gpu_percent as f32,
+                        sample.vram_percent(),
+                        sample.temp_c as f32,
+                        limit as f32 - temp as f32,
+                    ],
+                );
+                let total = sample.vram_total as f64 / BYTES_PER_GIB;
+                if !matches!(&self.shown, Some(Shown::Active(last)) if last.vram_total == sample.vram_total)
+                {
+                    self.widest = format!("{total:.1}G");
+                }
+            }
+            // Nothing was read: a gap, not a zero.
+            Event::Asleep(_) | Event::Unavailable => self.record(step, [f32::NAN; 4]),
+        }
         self.shown = match event {
             Event::Sample(sample) => Some(Shown::Active(sample)),
             Event::Asleep(device) => Some(Shown::Asleep(device)),
@@ -364,28 +444,81 @@ impl State {
         Task::none()
     }
 
+    fn record(&mut self, step: Step, [util, vram, temp, headroom]: [f32; 4]) {
+        self.util.record(step, util);
+        self.vram.record(step, vram);
+        self.temp.record(step, temp);
+        self.headroom.record(step, headroom);
+        self.chart.invalidate();
+    }
+
     /// `None` hides the module: with no driver there is no GPU to report, and
     /// an empty island would be worse than no island.
     pub fn view(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
-        let (icon, text, color) = match self.shown.as_ref()? {
-            Shown::Active(sample) => {
-                let (icon, color) = level_style(sample.level(), &ctx.palette);
-                (
-                    icon,
-                    format!("{}°C {}%", sample.temp_c, sample.gpu_percent),
-                    color,
-                )
+        let palette = &ctx.palette;
+        let sample = match self.shown.as_ref()? {
+            Shown::Active(sample) => sample,
+            Shown::Asleep(_) => {
+                return Some(crate::theme::lead(
+                    ICON_SLEEP,
+                    ctx.font_size,
+                    palette.muted(),
+                    [crate::theme::text_fixed(
+                        "off",
+                        // A device asleep since startup has not said its size.
+                        match self.widest.is_empty() {
+                            true => "00.0G",
+                            false => self.widest.as_str(),
+                        },
+                        ctx.font_size,
+                        cosmic::theme::Text::Color(palette.muted()),
+                    )],
+                ));
             }
-            Shown::Asleep(_) => (ICON_SLEEP, "off".to_string(), ctx.palette.muted()),
         };
-        Some(crate::theme::label_fixed(
-            icon,
-            text,
-            // Both readings at three digits: an AMD junction can pass 100°C,
-            // and `off` while the device sleeps keeps the same width.
-            "100°C 100%",
+        let vram = sample.vram_percent();
+        let (meter_color, text_color) = match vram {
+            vram if vram >= VRAM_ALERT => (palette.red, palette.red),
+            vram if vram >= VRAM_NOTICE => (palette.yellow, palette.yellow),
+            _ => (palette.mauve, palette.fg()),
+        };
+        let vram = [
+            plot::cell_meter(vram / 100.0, meter_color, palette, ctx.font_size),
+            crate::theme::text_fixed(
+                format!("{:.1}G", sample.vram_used as f64 / BYTES_PER_GIB),
+                self.widest.as_str(),
+                ctx.font_size,
+                cosmic::theme::Text::Color(text_color),
+            ),
+        ];
+        let util = self.util.any_recent(HOLD, |util| util < BUSY).then(|| {
+            crate::theme::text_fixed(
+                format!("{}%", sample.gpu_percent),
+                "100%",
+                ctx.font_size,
+                cosmic::theme::Text::Color(palette.muted()),
+            )
+        });
+        let near = |headroom: f32| headroom <= TEMP_WARNING_MARGIN as f32;
+        let temp = self.headroom.any_recent(HOLD, near).then(|| {
+            let (temp, limit) = sample.hottest();
+            let color = match level(temp, limit) {
+                Level::Normal => palette.fg(),
+                Level::Warning => palette.yellow,
+                Level::Critical => palette.red,
+            };
+            crate::theme::text_fixed(
+                format!("{temp}°"),
+                "100°",
+                ctx.font_size,
+                cosmic::theme::Text::Color(color),
+            )
+        });
+        Some(crate::theme::lead(
+            ICON,
             ctx.font_size,
-            cosmic::theme::Text::Color(color),
+            palette.muted(),
+            vram.into_iter().chain(util).chain(temp),
         ))
     }
 
@@ -494,6 +627,24 @@ impl State {
                         .class(cosmic::theme::Text::Color(temp_color))
                         .into(),
                 ],
+            ))
+            .block(plot::history(
+                &self.chart,
+                [
+                    (
+                        plot::Line::percent(self.util.all(), palette.green, plot::Style::Area),
+                        "utilization %",
+                    ),
+                    (
+                        plot::Line::percent(self.vram.all(), palette.mauve, plot::Style::Solid),
+                        "vram %",
+                    ),
+                    (
+                        plot::Line::percent(self.temp.all(), palette.peach, plot::Style::Dashed),
+                        "temperature °C",
+                    ),
+                ],
+                ctx,
             ))
             .block(usage);
 
@@ -692,6 +843,37 @@ mod regression_tests {
             vram_total: 2,
             detail: None,
         }
+    }
+
+    #[test]
+    fn the_hottest_reading_is_the_one_closest_to_its_own_limit() {
+        let hotspot = |temp_c| Temp {
+            temp_c,
+            limit_c: Some(110),
+        };
+        assert_eq!(sample(70, Some(100), Some(hotspot(80))).hottest(), (70, 100));
+        assert_eq!(sample(70, Some(100), Some(hotspot(104))).hottest(), (104, 110));
+        // A sensor without a limit is never the one shown.
+        let unlimited = Temp {
+            temp_c: 120,
+            limit_c: None,
+        };
+        assert_eq!(sample(50, None, Some(unlimited)).hottest(), (50, TEMP_CRITICAL));
+    }
+
+    #[test]
+    fn a_sleeping_or_lost_device_leaves_a_gap_in_the_history() {
+        let mut state = State::default();
+        let _ = state.update(Event::Sample(Arc::new(sample(70, Some(90), None))));
+        assert_eq!(state.util.latest(), Some(90.0));
+        assert_eq!(state.vram.latest(), Some(50.0));
+        assert_eq!(state.headroom.latest(), Some(20.0));
+        assert_eq!(state.widest, "0.0G");
+        let device = sample(70, None, None).device;
+        let _ = state.update(Event::Asleep(device));
+        assert!(state.util.latest().unwrap().is_nan());
+        let _ = state.update(Event::Unavailable);
+        assert!(state.temp.latest().unwrap().is_nan());
     }
 
     #[test]

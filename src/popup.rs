@@ -513,6 +513,28 @@ pub fn icon_chip<'a>(
     )
 }
 
+/// A chip with a glyph before its word: a verb that hands off somewhere else
+/// (`raise`) reads better with the icon that says so.
+pub fn glyph_chip<'a>(
+    glyph: impl Into<Cow<'a, str>> + 'a,
+    label: impl Into<Cow<'a, str>> + 'a,
+    style: Chip,
+    ctx: &Ctx,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    button(
+        widget::Row::new()
+            .push(crate::theme::icon_text(glyph).size(ctx.small()))
+            .push(crate::theme::text(label).size(ctx.small()))
+            .spacing(4.0)
+            .align_y(Alignment::Center)
+            .into(),
+        style,
+        ctx,
+        on_press,
+    )
+}
+
 /// Standard external-app action for popup headers: an unobtrusive
 /// open-in-new glyph, always plain rather than a primary call to action.
 pub fn popout<'a>(ctx: &Ctx, on_press: Option<Message>) -> Element<'a, Message> {
@@ -646,6 +668,11 @@ pub struct Confirmation<'a> {
     verb: Cow<'a, str>,
     on_confirm: Message,
     on_cancel: Message,
+    /// Under the detail: anything a line of text cannot say (the jobs a
+    /// reboot would kill).
+    body: Option<Element<'a, Message>>,
+    /// A gentler way to the same end, offered above the two ways out.
+    alternative: Option<(Cow<'a, str>, Message)>,
 }
 
 /// A confirmation titled `title` (`Reboot?`), confirmed by a chip reading
@@ -663,6 +690,8 @@ pub fn confirm<'a>(
         verb: verb.into(),
         on_confirm,
         on_cancel,
+        body: None,
+        alternative: None,
     }
 }
 
@@ -676,6 +705,21 @@ impl<'a> Confirmation<'a> {
     /// What the action will cost: unsaved work, the notifications it clears.
     pub fn detail(mut self, detail: impl Into<Cow<'a, str>>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    /// More than a line of detail can carry, drawn under it.
+    pub fn body(mut self, body: impl Into<Element<'a, Message>>) -> Self {
+        self.body = Some(body.into());
+        self
+    }
+
+    /// A second way to do it that costs less (`when the queue drains`): an
+    /// accented chip the full width of the block, above cancel and the verb.
+    /// It is a press on the armed block like the verb is, so it goes through
+    /// the same settle rule in the module that owns the `Confirm`.
+    pub fn alternative(mut self, label: impl Into<Cow<'a, str>>, on_press: Message) -> Self {
+        self.alternative = Some((label.into(), on_press));
         self
     }
 
@@ -716,6 +760,9 @@ impl<'a> Confirmation<'a> {
             .spacing(GAP)
             .push(wide("cancel".into(), Chip::Plain, self.on_cancel))
             .push(wide(self.verb, Chip::Danger, self.on_confirm));
+        let alternative = self
+            .alternative
+            .map(|(label, message)| wide(label, Chip::Accent, message));
         widget::Column::new()
             .spacing(GAP)
             .push(head)
@@ -724,6 +771,8 @@ impl<'a> Confirmation<'a> {
                     .size(ctx.small())
                     .class(cosmic::theme::Text::Color(palette.faint()))
             }))
+            .push_maybe(self.body)
+            .push_maybe(alternative)
             .push(choices)
             .apply(widget::container)
             .padding([PAD_Y, ROW_GAP + 2.0])

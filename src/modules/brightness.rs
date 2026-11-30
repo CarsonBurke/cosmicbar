@@ -1270,9 +1270,10 @@ async fn ddc_set(bus: u32, value: u32) -> anyhow::Result<()> {
 /// DDC/CI implementation available here; it is never run from a view, and a
 /// hung i2c transaction is bounded by [`DDC_TIMEOUT`].
 async fn ddcutil(args: &[&str]) -> anyhow::Result<String> {
+    let mut command = tokio::process::Command::new("ddcutil");
     let output = tokio::time::timeout(
         DDC_TIMEOUT,
-        tokio::process::Command::new("ddcutil")
+        crate::session::die_with_bar(&mut command)
             .args(args)
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)

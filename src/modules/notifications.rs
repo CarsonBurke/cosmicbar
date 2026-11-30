@@ -9,9 +9,18 @@
 //! list` on a five-second interval and counted lines with grep.
 //!
 //! The waybar module could only count, toggle do-not-disturb and dismiss
-//! everything. Here the popup is the notification list itself: per-entry
-//! dismiss, per-entry default action, restore from history, mode toggle.
+//! everything. Here the popup is the notification list itself, grouped by app
+//! with the newest first: per-entry dismiss, per-entry default action, restore
+//! from history, and do-not-disturb for a while or until morning.
+//!
+//! mako keeps no timestamps, so the bar stamps each notification the first
+//! time it sees it. One that was already waiting when the bar started has no
+//! known arrival and shows none, rather than a time the bar made up. And mako
+//! has no timed modes, so a timed do-not-disturb is the bar's: it owns the
+//! deadline, writes it to its state file (see [`crate::persist`]) so a restart
+//! keeps it, and lifts the mode when the deadline passes, at startup included.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -21,10 +30,10 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime};
 
-use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::futures::{SinkExt, Stream, StreamExt};
 use cosmic::iced::{ContentFit, Length, Subscription};
+use cosmic::{Apply, Element};
 use cosmic::widget;
 use zbus::zvariant::Value;
 
@@ -68,6 +77,13 @@ const IMAGE_WIDTH: u32 = 384;
 const IMAGE_HEIGHT: u32 = 180;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_IMAGE_ALLOC: u64 = 192 * 1024 * 1024;
+
+/// A timed do-not-disturb that runs to the morning ends at this hour.
+const MORNING_HOUR: i8 = 8;
+/// The short one.
+const HOUR_MS: i64 = 60 * 60 * 1000;
+/// Owner key in the bar's state file.
+const PERSIST_KEY: &str = "notifications";
 
 /// Reconnect ladder for a session bus that is down or restarting.
 const RECONNECT_BACKOFF_SECS: [u64; 5] = [1, 2, 5, 10, 30];
@@ -161,6 +177,35 @@ impl std::fmt::Debug for Bus {
     }
 }
 
+/// What the popup's do-not-disturb chips ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Silence {
+    /// Let notifications through again.
+    Off,
+    /// Until it is turned off.
+    On,
+    /// For [`HOUR_MS`].
+    Hour,
+    /// Until the next [`MORNING_HOUR`] o'clock.
+    Morning,
+}
+
+/// A do-not-disturb the bar will lift on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Timed {
+    until_ms: i64,
+    /// mako has been seen in do-not-disturb since this was set. Until then, a
+    /// snapshot without the mode is one read before the mode was set, not the
+    /// user turning it off somewhere else.
+    confirmed: bool,
+}
+
+/// The state file's entry for this module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Persisted {
+    dnd_until_ms: i64,
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     /// mako answered. Carries the bus so `update` can call it back.
@@ -190,7 +235,15 @@ pub enum Event {
     Closed,
     Invoke { id: u32, action: String },
     Restore,
-    ToggleDnd,
+    /// A do-not-disturb chip.
+    Silence(Silence),
+    /// The state file's deadline, read once at startup: `None` when there was
+    /// none.
+    Restored(Option<i64>),
+    /// The timed do-not-disturb's deadline came.
+    Expired,
+    /// Show or fold the older notifications of the app with this name.
+    Expand(String),
     /// Result of a mutation, so a failure is visible instead of silent.
     Mutated(Result<(), String>),
 }
@@ -204,6 +257,18 @@ pub struct State {
     error: Option<String>,
     /// Armed by the popup's `dismiss all`.
     clear: Confirm<()>,
+    /// The waiting list as groups of indices into it, one per app, newest
+    /// group first and newest first within each. Worked out once per
+    /// snapshot, not once per frame.
+    groups: Vec<Vec<usize>>,
+    /// When the bar first saw each notification, waiting or in history, in
+    /// wall-clock milliseconds. `None` until the first snapshot; inside, `None`
+    /// for one that was already there when the bar started.
+    arrivals: Option<HashMap<u32, Option<i64>>>,
+    /// Apps whose older notifications are unfolded in the popup.
+    expanded: Vec<String>,
+    /// The deadline of a timed do-not-disturb.
+    timed: Option<Timed>,
 }
 
 impl State {
@@ -226,15 +291,24 @@ impl State {
             Subscription::run(clear_images).map(event_message)
         };
         let escape = self.clear.escape(|| event_message(Event::CancelClear));
-        Subscription::batch([live, images, escape])
+        // The deadline only needs watching while mako is actually holding
+        // notifications back; a deadline already past fires at once, which is
+        // how one that ran out while the bar was not running gets lifted.
+        let deadline = match self.timed {
+            Some(timed) if self.snapshot.as_deref().is_some_and(Snapshot::dnd) => {
+                Subscription::run_with(timed.until_ms, |until| deadline(*until)).map(event_message)
+            }
+            _ => Subscription::none(),
+        };
+        Subscription::batch([live, images, escape, deadline])
     }
+
     fn image_paths(&self) -> Vec<PathBuf> {
         self.snapshot
             .as_deref()
             .map(image_paths)
             .unwrap_or_default()
     }
-
 
     pub fn update(&mut self, event: Event) -> Task<Message> {
         match event {
@@ -253,8 +327,13 @@ impl State {
                 if snapshot.waiting.is_empty() {
                     self.clear.cancel();
                 }
+                self.stamp(&snapshot, now_ms());
+                self.groups = groups(&snapshot.waiting);
+                self.expanded
+                    .retain(|app| snapshot.waiting.iter().any(|entry| &entry.app_name == app));
+                let dnd = snapshot.dnd();
                 self.snapshot = Some(snapshot);
-                Task::none()
+                self.reconcile(dnd)
             }
             Event::ImagesLoaded {
                 revision,
@@ -271,16 +350,12 @@ impl State {
                 Task::none()
             }
             Event::Absent => {
-                self.snapshot = None;
-                self.clear.cancel();
-                self.images.entries.clear();
+                self.forget();
                 Task::none()
             }
             Event::Disconnected => {
                 self.connection = None;
-                self.snapshot = None;
-                self.clear.cancel();
-                self.images.entries.clear();
+                self.forget();
                 Task::none()
             }
             Event::Dismiss(id) => self.call(move |mako| async move {
@@ -301,8 +376,22 @@ impl State {
                 Press::Settling => Task::none(),
                 Press::Confirmed => self.update(Event::DismissAll),
             },
-            Event::CancelClear | Event::Closed => {
+            Event::CancelClear => {
                 self.clear.cancel();
+                Task::none()
+            }
+            Event::Closed => {
+                self.clear.cancel();
+                self.expanded.clear();
+                Task::none()
+            }
+            Event::Expand(app) => {
+                match self.expanded.iter().position(|open| *open == app) {
+                    Some(index) => {
+                        self.expanded.remove(index);
+                    }
+                    None => self.expanded.push(app),
+                }
                 Task::none()
             }
             Event::ClearExpired(token) => {
@@ -315,12 +404,38 @@ impl State {
                 // front of whatever the user just asked for.
                 .chain(Task::done(cosmic::Action::App(Message::ClosePopup))),
             Event::Restore => self.call(|mako| async move { mako.restore_notification().await }),
-            Event::ToggleDnd => {
-                let modes = self.modes_after_dnd_toggle();
-                self.call(move |mako| async move {
-                    let modes: Vec<&str> = modes.iter().map(String::as_str).collect();
-                    mako.set_modes(&modes).await
-                })
+            Event::Silence(silence) => {
+                let until = silence.until(&jiff::Zoned::now());
+                let timed = until.map(|until_ms| Timed {
+                    until_ms,
+                    confirmed: false,
+                });
+                let save = self.set_timed(timed);
+                self.set_dnd(silence != Silence::Off).chain(save)
+            }
+            Event::Restored(until) => {
+                // Anything set in this run already is newer than the file.
+                if self.timed.is_some() {
+                    return Task::none();
+                }
+                self.timed = until.map(|until_ms| Timed {
+                    until_ms,
+                    // Written once mako had the mode, and the first snapshot
+                    // is the truth about whether it still does.
+                    confirmed: true,
+                });
+                match self.snapshot.as_deref().map(Snapshot::dnd) {
+                    Some(dnd) => self.reconcile(dnd),
+                    None => Task::none(),
+                }
+            }
+            Event::Expired => {
+                // A deadline moved by a newer choice is not this one.
+                if self.timed.is_none_or(|timed| timed.until_ms > now_ms()) {
+                    return Task::none();
+                }
+                let save = self.set_timed(None);
+                self.set_dnd(false).chain(save)
             }
             Event::Mutated(result) => {
                 self.error = result.err();
@@ -388,35 +503,70 @@ impl State {
         let waiting = snapshot.waiting.len();
         let dnd = snapshot.dnd();
 
-        // The popup hangs under the bell glyph, so the header only owes the
-        // count it is listing and whether mako is holding them back.
-        let mut heading = popup::lines().push(
-            popup::title(format!("{waiting} waiting"), ctx).class(cosmic::theme::Text::Color(
-                if waiting == 0 || dnd {
-                    palette.muted()
-                } else if snapshot.critical() {
-                    palette.red
-                } else {
-                    palette.accent()
+        // The popup hangs under the bell glyph, so the header owes the count it
+        // is listing and whether mako is holding them back - and the way to
+        // hold them back, since that is the verb that applies to all of them.
+        let heading = popup::lines()
+            .push(
+                popup::title(format!("{waiting} waiting"), ctx).class(cosmic::theme::Text::Color(
+                    if waiting == 0 || dnd {
+                        palette.muted()
+                    } else if snapshot.critical() {
+                        palette.red
+                    } else {
+                        palette.accent()
+                    },
+                )),
+            )
+            .push(popup::detail(
+                match (dnd, self.timed) {
+                    (true, Some(timed)) => {
+                        Cow::Owned(format!("do not disturb · until {}", clock(timed.until_ms)))
+                    }
+                    (true, None) => Cow::Borrowed("do not disturb"),
+                    // Names the chips beside it.
+                    (false, _) => Cow::Borrowed("do not disturb:"),
                 },
-            )),
-        );
-        if dnd {
-            heading = heading.push(popup::detail("do not disturb", ctx));
-        }
-        let mut card = Card::new().block(popup::split(heading, []));
+                ctx,
+            ));
+        let silence: Vec<Element<'_, Message>> = match dnd {
+            true => vec![popup::chip(
+                "allow",
+                Chip::Plain,
+                ctx,
+                Some(event_message(Event::Silence(Silence::Off))),
+            )],
+            false => [
+                (Silence::Hour, "1h"),
+                (Silence::Morning, MORNING_LABEL),
+                (Silence::On, "on"),
+            ]
+            .into_iter()
+            .map(|(silence, label)| {
+                popup::chip(
+                    label,
+                    Chip::Plain,
+                    ctx,
+                    Some(event_message(Event::Silence(silence))),
+                )
+            })
+            .collect(),
+        };
+        let mut card = Card::new().block(popup::split(heading, silence));
 
         let history: Vec<&Notification> = snapshot.history.iter().take(HISTORY_LIMIT).collect();
         if waiting > 0 || !history.is_empty() {
             let mut list = popup::column();
-            for notification in &snapshot.waiting {
-                list = list.push(self.entry(notification, ctx));
+            for group in &self.groups {
+                list = list.push(self.group(&snapshot.waiting, group, ctx));
             }
             if !history.is_empty() {
                 list = list.push(popup::split(
-                    popup::section("history", ctx),
+                    popup::section("dismissed", ctx),
+                    // mako restores the most recent dismissal and nothing
+                    // else, so the chip says which one it will bring back.
                     [popup::chip(
-                        "restore",
+                        "restore latest",
                         Chip::Plain,
                         ctx,
                         Some(event_message(Event::Restore)),
@@ -425,13 +575,17 @@ impl State {
                 // A dismissed notification has no actions left to offer, so
                 // its line is just enough to recognise what was restored.
                 for notification in &history {
-                    list = list.push(popup::detail(
-                        format!(
-                            "{} · {}",
-                            notification.app_name,
-                            popup::elide(&notification.summary, SUMMARY_LIMIT)
+                    list = list.push(popup::split(
+                        popup::detail(
+                            format!(
+                                "{} · {}",
+                                notification.app_name,
+                                popup::elide(&notification.summary, SUMMARY_LIMIT)
+                            ),
+                            ctx,
                         ),
-                        ctx,
+                        self.ago(notification.id, ctx)
+                            .map(|ago| popup::detail(ago, ctx).into()),
                     ));
                 }
             }
@@ -441,7 +595,7 @@ impl State {
         let modes = snapshot
             .modes
             .iter()
-            .filter(|mode| *mode != DEFAULT_MODE)
+            .filter(|mode| *mode != DEFAULT_MODE && *mode != DND)
             .cloned()
             .collect::<Vec<_>>()
             .join(", ");
@@ -469,20 +623,12 @@ impl State {
                     },
                     ctx,
                 ),
-                [
-                    popup::chip(
-                        if dnd { "allow" } else { "do not disturb" },
-                        Chip::Plain,
-                        ctx,
-                        Some(event_message(Event::ToggleDnd)),
-                    ),
-                    popup::chip(
-                        "dismiss all",
-                        Chip::Danger,
-                        ctx,
-                        (waiting > 0).then(|| event_message(Event::ClearAll)),
-                    ),
-                ],
+                [popup::chip(
+                    "dismiss all",
+                    Chip::Danger,
+                    ctx,
+                    (waiting > 0).then(|| event_message(Event::ClearAll)),
+                )],
             )
             .into()
         };
@@ -496,36 +642,119 @@ impl State {
         )
     }
 
-    /// Nothing here changes per second.
+    /// Nothing here changes per second. The relative arrival times change by
+    /// the minute, which is the bar's own slow clock.
     pub fn fast_tick(&self, _open: bool) -> bool {
         false
     }
 
+    /// When the bar first saw `id`, said relative to this frame: `4m`.
+    fn ago(&self, id: u32, ctx: &Ctx) -> Option<String> {
+        let at = self.arrivals.as_ref()?.get(&id).copied().flatten()?;
+        Some(ago(ctx.now_ms, at))
+    }
+
+    /// One app's notifications: a line naming the app, how many it has
+    /// waiting and when the newest came, then the newest in full. The older
+    /// ones fold behind one line that unfolds them. A group holding a critical
+    /// notification sits on the same red tint an armed confirmation does.
+    fn group<'a>(
+        &'a self,
+        waiting: &'a [Notification],
+        group: &[usize],
+        ctx: &Ctx,
+    ) -> Element<'a, Message> {
+        let palette = ctx.palette;
+        let Some(newest) = group.first().map(|index| &waiting[*index]) else {
+            return popup::lines().into();
+        };
+        let app = newest.app_name.as_str();
+        let critical = group.iter().any(|index| waiting[*index].urgency >= 2);
+        let low = group.iter().all(|index| waiting[*index].urgency == 0);
+        let mut name = String::from(match app.is_empty() {
+            true => "unknown app",
+            false => app,
+        });
+        if group.len() > 1 {
+            name.push_str(&format!(" · {}", group.len()));
+        }
+        if critical {
+            name.push_str(" · critical");
+        }
+        let heading = popup::detail(name, ctx).class(cosmic::theme::Text::Color(match () {
+            _ if critical => palette.red,
+            _ if low => palette.overlay0,
+            _ => palette.muted(),
+        }));
+        let mut lines = popup::lines().push(popup::split(
+            heading,
+            self.ago(newest.id, ctx)
+                .map(|ago| popup::detail(ago, ctx).into()),
+        ));
+
+        let expanded = self.expanded.iter().any(|open| open == app);
+        let shown = if expanded { group.len() } else { 1 };
+        for (position, index) in group.iter().take(shown).enumerate() {
+            let notification = &waiting[*index];
+            // The group's line already dates the newest; an unfolded older one
+            // says its own time.
+            let when = (position > 0)
+                .then(|| self.ago(notification.id, ctx))
+                .flatten();
+            lines = lines.push(self.entry(notification, when, ctx));
+        }
+        if group.len() > 1 {
+            let fold = match expanded {
+                true => Cow::Borrowed("show fewer"),
+                false => {
+                    let next = &waiting[group[1]];
+                    let mut text = format!("+{} earlier", group.len() - 1);
+                    if let Some(ago) = self.ago(next.id, ctx) {
+                        text.push_str(" · ");
+                        text.push_str(&ago);
+                    }
+                    Cow::Owned(text)
+                }
+            };
+            lines = lines.push(popup::row(
+                popup::detail(fold, ctx),
+                palette,
+                Some(event_message(Event::Expand(app.to_owned()))),
+            ));
+        }
+        match critical {
+            true => lines
+                .apply(widget::container)
+                .padding([popup::GAP, popup::ROW_GAP])
+                .width(Length::Fill)
+                .class(crate::theme::confirm(palette))
+                .into(),
+            false => lines.into(),
+        }
+    }
+
     /// One notification: clicking its text or image invokes the default
     /// action, the glyph chip dismisses it, and any further actions get a chip
-    /// of their own.
-    fn entry<'a>(&'a self, notification: &'a Notification, ctx: &Ctx) -> Element<'a, Message> {
+    /// of their own. `when` heads it for an older one shown unfolded.
+    fn entry<'a>(
+        &'a self,
+        notification: &'a Notification,
+        when: Option<String>,
+        ctx: &Ctx,
+    ) -> Element<'a, Message> {
         let palette = ctx.palette;
-        let mut lines = popup::lines().push(
-            popup::detail(
-                format!(
-                    "{}{}",
-                    notification.app_name,
-                    match notification.urgency {
-                        2 => " · critical",
-                        0 => " · low",
-                        _ => "",
-                    }
-                ),
-                ctx,
-            )
-            .class(cosmic::theme::Text::Color(match notification.urgency {
-                2 => palette.red,
-                0 => palette.overlay0,
-                _ => palette.muted(),
-            })),
+        let mut lines = popup::lines();
+        if let Some(when) = when {
+            lines = lines.push(popup::detail(when, ctx));
+        }
+        lines = lines.push(
+            popup::item(popup::elide(&notification.summary, SUMMARY_LIMIT), ctx).class(
+                cosmic::theme::Text::Color(match notification.urgency {
+                    2 => palette.red,
+                    _ => palette.fg(),
+                }),
+            ),
         );
-        lines = lines.push(popup::item(popup::elide(&notification.summary, SUMMARY_LIMIT), ctx));
         if !notification.body.is_empty() {
             lines = lines.push(popup::detail(popup::elide(&notification.body, BODY_LIMIT), ctx));
         }
@@ -593,25 +822,89 @@ impl State {
         entry.into()
     }
 
-    /// The mode list mako should end up with when do-not-disturb is toggled.
-    fn modes_after_dnd_toggle(&self) -> Vec<String> {
+    /// Stamp the notifications this snapshot brings that the bar has not seen
+    /// before, and forget the ones it no longer lists.
+    fn stamp(&mut self, snapshot: &Snapshot, now: i64) {
+        let ids = snapshot
+            .waiting
+            .iter()
+            .chain(&snapshot.history)
+            .map(|notification| notification.id);
+        self.arrivals = Some(match &self.arrivals {
+            // The first look: whatever is there already came at a time
+            // nobody recorded.
+            None => ids.map(|id| (id, None)).collect(),
+            Some(known) => ids
+                .map(|id| (id, known.get(&id).copied().unwrap_or(Some(now))))
+                .collect(),
+        });
+    }
+
+    /// mako went away: whatever it listed is gone with it, and its ids will
+    /// start over.
+    fn forget(&mut self) {
+        self.snapshot = None;
+        self.clear.cancel();
+        self.images.entries.clear();
+        self.groups.clear();
+        self.arrivals = None;
+        self.expanded.clear();
+    }
+
+    /// Hold the timed do-not-disturb to what mako says: seen in the mode, the
+    /// deadline is confirmed; seen out of it after that, someone lifted it
+    /// another way (`makoctl`, a mako restart), and the deadline goes too.
+    fn reconcile(&mut self, dnd: bool) -> Task<Message> {
+        match self.timed {
+            Some(timed) if dnd => {
+                self.timed = Some(Timed {
+                    confirmed: true,
+                    ..timed
+                });
+                Task::none()
+            }
+            Some(timed) if timed.confirmed => self.set_timed(None),
+            _ => Task::none(),
+        }
+    }
+
+    /// Replace the deadline, and write it to the state file when it moved.
+    fn set_timed(&mut self, timed: Option<Timed>) -> Task<Message> {
+        let before = self.timed.map(|timed| timed.until_ms);
+        self.timed = timed;
+        let after = timed.map(|timed| timed.until_ms);
+        if before == after {
+            return Task::none();
+        }
+        cosmic::iced::Task::future(async move {
+            let saved = tokio::task::spawn_blocking(move || {
+                crate::persist::store(
+                    PERSIST_KEY,
+                    after
+                        .map(|dnd_until_ms| Persisted { dnd_until_ms })
+                        .as_ref(),
+                )
+            })
+            .await;
+            if let Err(error) = saved.map_err(anyhow::Error::from).and_then(|saved| saved) {
+                log::warn!("could not save the do-not-disturb deadline: {error:#}");
+            }
+        })
+        .discard()
+    }
+
+    /// Put mako in or out of do-not-disturb, keeping every other mode.
+    fn set_dnd(&self, on: bool) -> Task<Message> {
         let current = self
             .snapshot
             .as_ref()
-            .map(|snapshot| snapshot.modes.clone())
+            .map(|snapshot| snapshot.modes.as_slice())
             .unwrap_or_default();
-        let mut modes: Vec<String> = current
-            .iter()
-            .filter(|mode| *mode != DND)
-            .cloned()
-            .collect();
-        if modes.is_empty() {
-            modes.push(DEFAULT_MODE.to_owned());
-        }
-        if current.iter().all(|mode| mode != DND) {
-            modes.push(DND.to_owned());
-        }
-        modes
+        let modes = modes_with_dnd(current, on);
+        self.call(move |mako| async move {
+            let modes: Vec<&str> = modes.iter().map(String::as_str).collect();
+            mako.set_modes(&modes).await
+        })
     }
 
     /// Run one mako method on the session bus. mako answers every mutation
@@ -675,6 +968,125 @@ fn event_message(event: Event) -> Message {
     Message::Module(ModuleEvent::Notifications(event))
 }
 
+/// The chip for [`Silence::Morning`], kept in step with [`MORNING_HOUR`].
+const MORNING_LABEL: &str = "until 8:00";
+
+impl Silence {
+    /// The deadline this choice sets, in wall-clock milliseconds: `None` for
+    /// one with no end, or for turning it off.
+    fn until(self, now: &jiff::Zoned) -> Option<i64> {
+        let now_ms = now.timestamp().as_millisecond();
+        match self {
+            Self::Off | Self::On => None,
+            Self::Hour => Some(now_ms + HOUR_MS),
+            // The next morning: today's, when it is still ahead.
+            Self::Morning => {
+                let today = now.date().at(MORNING_HOUR, 0, 0, 0);
+                let mut at = today.to_zoned(now.time_zone().clone()).ok()?;
+                if at.timestamp() <= now.timestamp() {
+                    at = today
+                        .date()
+                        .tomorrow()
+                        .ok()?
+                        .at(MORNING_HOUR, 0, 0, 0)
+                        .to_zoned(now.time_zone().clone())
+                        .ok()?;
+                }
+                Some(at.timestamp().as_millisecond())
+            }
+        }
+    }
+}
+
+/// mako's mode list with do-not-disturb added or taken out, every other mode
+/// kept. The base mode stays when nothing else is left: mako's config matches
+/// on it.
+fn modes_with_dnd(current: &[String], on: bool) -> Vec<String> {
+    let mut modes: Vec<String> = current
+        .iter()
+        .filter(|mode| *mode != DND)
+        .cloned()
+        .collect();
+    if modes.is_empty() {
+        modes.push(DEFAULT_MODE.to_owned());
+    }
+    if on {
+        modes.push(DND.to_owned());
+    }
+    modes
+}
+
+/// The waiting list grouped by app: indices into `waiting`, newest first in
+/// each group, and the group with the newest notification first. mako numbers
+/// notifications in the order they arrive, so the id is the arrival order even
+/// for the ones the bar has no time for.
+fn groups(waiting: &[Notification]) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..waiting.len()).collect();
+    order.sort_unstable_by_key(|index| std::cmp::Reverse(waiting[*index].id));
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for index in order {
+        let app = &waiting[index].app_name;
+        match groups
+            .iter_mut()
+            .find(|group| &waiting[group[0]].app_name == app)
+        {
+            Some(group) => group.push(index),
+            None => groups.push(vec![index]),
+        }
+    }
+    groups
+}
+
+/// How long ago, as briefly as a glance needs: `now`, `4m`, `2h`, `3d`.
+fn ago(now_ms: i64, at_ms: i64) -> String {
+    let minutes = (now_ms - at_ms).max(0) / 60_000;
+    match minutes {
+        0 => "now".to_owned(),
+        1..60 => format!("{minutes}m"),
+        60..1440 => format!("{}h", minutes / 60),
+        _ => format!("{}d", minutes / 1440),
+    }
+}
+
+/// `18:00`: a deadline is never more than a day out.
+fn clock(at_ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(at_ms)
+        .map(|at| {
+            at.to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
+/// Fires [`Event::Expired`] once the wall clock reaches `until_ms`.
+///
+/// It sleeps to the deadline or to the next whole minute, whichever is
+/// sooner, and looks at the wall clock again each time. Tokio's sleep runs on
+/// the monotonic clock, which stops while the machine is suspended: one long
+/// sleep would lift a one-hour do-not-disturb an hour after the machine woke
+/// up instead of at the hour. The minute boundary is when the bar's own clock
+/// wakes anyway, so the checks ride that wakeup instead of adding one.
+fn deadline(until_ms: i64) -> impl Stream<Item = Event> {
+    cosmic::iced::stream::channel(1, async move |mut sender| {
+        loop {
+            let now = now_ms();
+            if now >= until_ms {
+                let _ = sender.send(Event::Expired).await;
+                // Done: the subscription goes when the deadline does.
+                return std::future::pending().await;
+            }
+            let to_minute = 60_000 - now.rem_euclid(60_000);
+            let wait = (until_ms - now).min(to_minute).max(1);
+            tokio::time::sleep(Duration::from_millis(wait as u64)).await;
+        }
+    })
+}
+
 fn clear_images() -> impl Stream<Item = Event> {
     cosmic::iced::futures::stream::once(async { Event::ImagesCleared })
 }
@@ -701,6 +1113,17 @@ fn image_stream(request: &ImageRequest) -> impl Stream<Item = Event> + use<> {
 
 fn stream() -> impl Stream<Item = Event> {
     cosmic::iced::stream::channel(8, async move |mut sender| {
+        // A timed do-not-disturb set by an earlier run. Read before mako's
+        // first snapshot is, so one that ran out meanwhile is lifted as soon as
+        // the bar sees the mode.
+        let restored = tokio::task::spawn_blocking(|| {
+            crate::persist::load::<Persisted>(PERSIST_KEY).map(|saved| saved.dnd_until_ms)
+        })
+        .await
+        .unwrap_or_default();
+        if sender.send(Event::Restored(restored)).await.is_err() {
+            return;
+        }
         let mut attempt = 0usize;
         loop {
             let started = Instant::now();
@@ -961,8 +1384,176 @@ fn actions(value: &zbus::zvariant::OwnedValue) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Event, IMAGE_HEIGHT, IMAGE_WIDTH, ImageCache, State, load_images, local_image_path,
+        Event, HOUR_MS, IMAGE_HEIGHT, IMAGE_WIDTH, ImageCache, Notification, Silence, Snapshot,
+        State, Timed, ago, groups, load_images, local_image_path, modes_with_dnd,
     };
+
+    fn note(id: u32, app: &str, urgency: u8) -> Notification {
+        Notification {
+            id,
+            app_name: app.into(),
+            summary: format!("#{id}"),
+            body: String::new(),
+            image_path: None,
+            urgency,
+            actions: Vec::new(),
+        }
+    }
+
+    fn snapshot(waiting: Vec<Notification>, dnd: bool) -> Arc<Snapshot> {
+        Arc::new(Snapshot {
+            waiting,
+            history: Vec::new(),
+            modes: match dnd {
+                true => vec!["default".into(), "do-not-disturb".into()],
+                false => vec!["default".into()],
+            },
+        })
+    }
+
+    #[test]
+    fn groups_are_by_app_newest_first_inside_and_out() {
+        let waiting = vec![
+            note(3, "discord", 1),
+            note(7, "mlq", 1),
+            note(5, "discord", 1),
+            note(1, "mlq", 2),
+        ];
+        let ids: Vec<Vec<u32>> = groups(&waiting)
+            .iter()
+            .map(|group| group.iter().map(|index| waiting[*index].id).collect())
+            .collect();
+        assert_eq!(ids, [vec![7, 1], vec![5, 3]]);
+        assert!(groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn arrival_is_stamped_on_first_sight_and_unknown_for_what_was_there() {
+        let mut state = State::default();
+        let _ = state.update(Event::Snapshot(snapshot(vec![note(1, "a", 1)], false)));
+        let arrivals = state.arrivals.as_ref().unwrap();
+        assert_eq!(arrivals.get(&1), Some(&None), "no made-up time");
+
+        let _ = state.update(Event::Snapshot(snapshot(
+            vec![note(1, "a", 1), note(2, "a", 1)],
+            false,
+        )));
+        let arrivals = state.arrivals.as_ref().unwrap();
+        assert_eq!(arrivals.get(&1), Some(&None));
+        assert!(matches!(arrivals.get(&2), Some(Some(_))));
+        let stamped = arrivals[&2];
+
+        // A later snapshot keeps the first stamp and forgets what is gone.
+        let _ = state.update(Event::Snapshot(snapshot(vec![note(2, "a", 1)], false)));
+        let arrivals = state.arrivals.as_ref().unwrap();
+        assert_eq!(arrivals.get(&2), Some(&stamped));
+        assert!(!arrivals.contains_key(&1));
+
+        // mako restarting starts the numbering, and the stamps, over.
+        let _ = state.update(Event::Absent);
+        assert!(state.arrivals.is_none());
+    }
+
+    #[test]
+    fn relative_times_are_short() {
+        assert_eq!(ago(59_000, 0), "now");
+        assert_eq!(ago(4 * 60_000, 0), "4m");
+        assert_eq!(ago(2 * 3_600_000 + 5, 0), "2h");
+        assert_eq!(ago(3 * 86_400_000, 0), "3d");
+        assert_eq!(ago(0, 10_000), "now", "a clock step back is not negative");
+    }
+
+    #[test]
+    fn morning_is_the_next_eight_oclock() {
+        let zone = jiff::tz::TimeZone::UTC;
+        let at = |hour: i8, minute: i8| {
+            jiff::civil::date(2026, 11, 30)
+                .at(hour, minute, 0, 0)
+                .to_zoned(zone.clone())
+                .unwrap()
+        };
+        let ms = |zoned: jiff::Zoned| zoned.timestamp().as_millisecond();
+        // After eight: tomorrow's.
+        assert_eq!(
+            Silence::Morning.until(&at(22, 15)),
+            Some(ms(at(8, 0)) + 86_400_000)
+        );
+        // Before eight: this morning's.
+        assert_eq!(Silence::Morning.until(&at(2, 0)), Some(ms(at(8, 0))));
+        assert_eq!(Silence::Hour.until(&at(9, 0)), Some(ms(at(9, 0)) + HOUR_MS));
+        assert_eq!(Silence::On.until(&at(9, 0)), None);
+    }
+
+    #[test]
+    fn do_not_disturb_keeps_every_other_mode() {
+        let modes = vec!["default".to_owned(), "work".to_owned()];
+        assert_eq!(modes_with_dnd(&modes, true), ["default", "work", "do-not-disturb"]);
+        let on = modes_with_dnd(&modes, true);
+        assert_eq!(modes_with_dnd(&on, false), ["default", "work"]);
+        assert_eq!(modes_with_dnd(&[], false), ["default"]);
+    }
+
+    #[test]
+    fn a_timed_silence_survives_a_stale_read_but_not_a_lift_elsewhere() {
+        let mut state = State::default();
+        let _ = state.update(Event::Snapshot(snapshot(Vec::new(), false)));
+        let _ = state.update(Event::Silence(Silence::Hour));
+        assert!(matches!(state.timed, Some(Timed { confirmed: false, .. })));
+        // A read from before mako took the mode.
+        let _ = state.update(Event::Snapshot(snapshot(Vec::new(), false)));
+        assert!(state.timed.is_some());
+        let _ = state.update(Event::Snapshot(snapshot(Vec::new(), true)));
+        assert!(matches!(state.timed, Some(Timed { confirmed: true, .. })));
+        // `makoctl mode -r do-not-disturb`, or mako restarting.
+        let _ = state.update(Event::Snapshot(snapshot(Vec::new(), false)));
+        assert!(state.timed.is_none());
+    }
+
+    #[test]
+    fn a_saved_deadline_is_restored_and_checked_against_mako() {
+        let mut state = State::default();
+        let _ = state.update(Event::Restored(Some(i64::MAX)));
+        assert!(state.timed.is_some());
+        // mako came up without the mode: the deadline has nothing to end.
+        let _ = state.update(Event::Snapshot(snapshot(Vec::new(), false)));
+        assert!(state.timed.is_none());
+
+        let mut state = State::default();
+        let _ = state.update(Event::Restored(Some(i64::MAX)));
+        let _ = state.update(Event::Snapshot(snapshot(Vec::new(), true)));
+        assert!(state.timed.is_some());
+        // A deadline still ahead does not expire.
+        let _ = state.update(Event::Expired);
+        assert!(state.timed.is_some());
+        // Choosing "on" makes it open-ended.
+        let _ = state.update(Event::Silence(Silence::On));
+        assert!(state.timed.is_none());
+    }
+
+    #[test]
+    fn a_passed_deadline_lifts_the_mode() {
+        let mut state = State::default();
+        let _ = state.update(Event::Restored(Some(0)));
+        let _ = state.update(Event::Snapshot(snapshot(Vec::new(), true)));
+        let _ = state.update(Event::Expired);
+        assert!(state.timed.is_none());
+    }
+
+    #[test]
+    fn folding_follows_the_app_and_resets_on_close() {
+        let mut state = State::default();
+        let _ = state.update(Event::Snapshot(snapshot(
+            vec![note(1, "a", 1), note(2, "a", 1)],
+            false,
+        )));
+        let _ = state.update(Event::Expand("a".into()));
+        assert_eq!(state.expanded, ["a"]);
+        let _ = state.update(Event::Expand("a".into()));
+        assert!(state.expanded.is_empty());
+        let _ = state.update(Event::Expand("a".into()));
+        let _ = state.update(Event::Closed);
+        assert!(state.expanded.is_empty());
+    }
 
     #[test]
     fn dismiss_all_in_the_popup_arms_first_and_closing_disarms() {

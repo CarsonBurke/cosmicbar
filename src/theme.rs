@@ -700,6 +700,70 @@ pub fn glyph_only<'a>(
     )
 }
 
+/// Gap between the readings of one cell: a sparkline and its number, a meter
+/// and its size. Tighter than [`GLYPH_GAP`], so the parts read as one reading.
+pub const READING_GAP: f32 = 4.0;
+
+/// A cell drawn as a glyph and then shapes and numbers (a sparkline, a meter):
+/// the glyph in `glyph_color`, its ink [`GLYPH_GAP`] from the first reading
+/// as in [`label`], and the readings [`READING_GAP`] apart.
+pub fn lead<'a>(
+    glyph: &'a str,
+    size: f32,
+    glyph_color: Color,
+    readings: impl IntoIterator<Item = cosmic::Element<'a, crate::bar::Message>>,
+) -> cosmic::Element<'a, crate::bar::Message> {
+    let bearing = crate::glyph::right_bearing(glyph) * size * GLYPH_SCALE;
+    let readings = readings.into_iter().fold(
+        cosmic::widget::Row::new()
+            .spacing(READING_GAP)
+            .align_y(cosmic::iced::Alignment::Center),
+        cosmic::widget::Row::push,
+    );
+    cosmic::widget::Row::new()
+        .push(glyph_text(glyph, size).class(cosmic::theme::Text::Color(glyph_color)))
+        .push(readings)
+        .spacing((GLYPH_GAP - bearing).max(0.0))
+        .align_y(cosmic::iced::Alignment::Center)
+        .into()
+}
+
+/// A count on a pill beside a glyph: pending updates, unread notifications.
+/// The pill is as tall as the bold digits plus a hair and at least as wide as
+/// it is tall, so a single digit sits in a circle.
+pub fn badge<'a>(
+    count: impl Into<std::borrow::Cow<'a, str>> + 'a,
+    size: f32,
+    background: Color,
+    foreground: Color,
+) -> cosmic::Element<'a, crate::bar::Message> {
+    let size = (size * 0.78).round();
+    let height = size + 3.0;
+    let label = text(count)
+        .size(size)
+        .font(font(true))
+        .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
+            cosmic::iced::Pixels(height),
+        ))
+        .class(cosmic::theme::Text::Color(foreground));
+    cosmic::widget::container(label)
+        .padding([0.0, 4.0])
+        .height(cosmic::iced::Length::Fixed(height))
+        .align_y(cosmic::iced::alignment::Vertical::Center)
+        .center_x(cosmic::iced::Length::Shrink)
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: Some(Background::Color(background)),
+                border: Border {
+                    radius: (height / 2.0).into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            }
+        }))
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

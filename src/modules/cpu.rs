@@ -18,7 +18,7 @@
 //! (`spd5118`) and waybar has been showing RAM temperature as CPU temperature.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +29,7 @@ use cosmic::widget;
 use cosmic::{Apply, Element};
 
 use crate::bar::Message;
+use crate::modules::gpu::sysfs::{Attr, Text};
 use crate::modules::{Ctx, ModuleEvent};
 use crate::popup::{self, Card};
 use crate::theme::{Island, Palette};
@@ -147,18 +148,28 @@ fn stream(open: &bool) -> impl Stream<Item = Message> + use<> {
     let detailed = *open;
     cosmic::iced::stream::channel(4, async move |mut sender| {
         let mut sampler = Sampler::default();
-        let mut delay = PRIME;
+        let mut delay = Some(PRIME);
         // What the last sample sent to the bar drew, while the popup is shut.
         let mut drawn = None;
         loop {
-            // Blocking file reads, up to ~2k `/proc/<pid>/stat` opens while the
-            // popup is open: not work for the executor driving the surface.
-            let sampled = tokio::task::spawn_blocking(move || {
-                let mut sampler = sampler;
-                let sample = sampler.sample(detailed);
-                (sampler, sample)
-            })
-            .await;
+            // Up to ~2k `/proc/<pid>/stat` opens while the popup is open: not
+            // work for the runtime's one worker. With it shut a poll is one
+            // `pread` of `/proc/stat` and one per sensor, which costs less
+            // than handing it to a blocking thread and waking that thread.
+            let sampled = match detailed {
+                true => {
+                    tokio::task::spawn_blocking(move || {
+                        let mut sampler = sampler;
+                        let sample = sampler.sample(detailed);
+                        (sampler, sample)
+                    })
+                    .await
+                }
+                false => {
+                    let sample = sampler.sample(false);
+                    Ok((sampler, sample))
+                }
+            };
             match sampled {
                 Ok((next, sample)) => {
                     sampler = next;
@@ -188,8 +199,10 @@ fn stream(open: &bool) -> impl Stream<Item = Message> + use<> {
                     sampler = Sampler::default();
                 }
             }
-            tokio::time::sleep(delay).await;
-            delay = POLL;
+            match delay.take() {
+                Some(delay) => tokio::time::sleep(delay).await,
+                None => tokio::time::sleep_until(crate::bar::beat(POLL)).await,
+            }
         }
     })
 }
@@ -449,7 +462,10 @@ struct Times {
 struct Sampler {
     /// `None` until the first poll; then the resolved `k10temp` sensors, which
     /// is empty when the device is absent so the lookup is not retried.
-    sensors: Option<Vec<(String, PathBuf)>>,
+    sensors: Option<Vec<(String, Attr)>>,
+    /// `/proc/stat`, held open; `None` until the first poll, and again after a
+    /// failed read so the next poll reopens it.
+    stat: Option<Text>,
     /// Aggregate line first, then one entry per thread.
     prev: Vec<Times>,
     /// pid -> utime+stime jiffies at the previous poll.
@@ -465,12 +481,20 @@ impl Sampler {
     /// there is something to subtract it from. `detailed` adds the popup-only
     /// reads, which are the expensive ones.
     fn sample(&mut self, detailed: bool) -> Option<Sample> {
-        let stat = std::fs::read_to_string("/proc/stat").ok()?;
-        let now: Vec<Times> = stat
-            .lines()
-            .take_while(|line| line.starts_with("cpu"))
-            .filter_map(times)
-            .collect();
+        if self.stat.is_none() {
+            self.stat = Text::open(Path::new("/proc/stat")).ok();
+        }
+        let now: Vec<Times> = match self.stat.as_mut()?.read() {
+            Ok(stat) => stat
+                .lines()
+                .take_while(|line| line.starts_with("cpu"))
+                .filter_map(times)
+                .collect(),
+            Err(_) => {
+                self.stat = None;
+                return None;
+            }
+        };
         if now.is_empty() {
             return None;
         }
@@ -540,10 +564,9 @@ impl Sampler {
         let sensors = self.sensors.get_or_insert_with(resolve_sensors);
         sensors
             .iter()
-            .filter_map(|(label, path)| {
-                let raw = std::fs::read_to_string(path).ok()?;
-                let milli: f32 = raw.trim().parse().ok()?;
-                Some((label.clone(), milli / 1000.0))
+            .filter_map(|(label, input)| {
+                let milli = input.i64().ok()?;
+                Some((label.clone(), milli as f32 / 1000.0))
             })
             .collect()
     }
@@ -617,7 +640,7 @@ fn percent(now: Times, before: Times) -> f32 {
 
 /// Every `k10temp` sensor that carries a label, `Tctl` (the package control
 /// temperature the firmware fan curve uses) first, then the per-CCD dies.
-fn resolve_sensors() -> Vec<(String, PathBuf)> {
+fn resolve_sensors() -> Vec<(String, Attr)> {
     let Ok(entries) = std::fs::read_dir("/sys/class/hwmon") else {
         return Vec::new();
     };
@@ -630,14 +653,14 @@ fn resolve_sensors() -> Vec<(String, PathBuf)> {
         let Ok(files) = std::fs::read_dir(&device) else {
             continue;
         };
-        let mut sensors: Vec<(String, PathBuf)> = files
+        let mut sensors: Vec<(String, Attr)> = files
             .flatten()
             .filter_map(|file| {
                 let path = file.path();
                 let stem = path.file_name()?.to_str()?.strip_suffix("_label")?;
                 let label = std::fs::read_to_string(&path).ok()?.trim().to_string();
-                let input = device.join(format!("{stem}_input"));
-                input.exists().then_some((label, input))
+                let input = Attr::open(&device.join(format!("{stem}_input"))).ok()?;
+                Some((label, input))
             })
             .collect();
         sensors.sort_by(|a, b| (a.0 != "Tctl", &a.0).cmp(&(b.0 != "Tctl", &b.0)));

@@ -882,6 +882,30 @@ fn popup_positioner(anchor: Rectangle, size: (u32, u32), module: ModuleId) -> Sc
     }
 }
 
+/// The next beat of `period` on the bar's shared sampling grid.
+///
+/// Every periodic reader in the bar (cpu, memory, gpu, the network popup's
+/// rates) sleeps until a multiple of its period counted from one process-wide
+/// origin, instead of `period` after its own last read. Deadlines that land on
+/// the same instant land in the same timer-wheel slot, so the runtime wakes
+/// once per beat for all of them rather than once per reader at three
+/// unrelated phases, and their messages reach the bar together and share one
+/// frame.
+///
+/// At least half a period away, so every window a reader measures is at least
+/// that long: a reader that has just taken its first reading, at any phase of
+/// the grid, does not take its second a few milliseconds later and divide a
+/// tick of `/proc/stat` by nothing. A reader that wakes on a beat and reads
+/// in less than half a period meets the very next one.
+pub fn beat(period: std::time::Duration) -> tokio::time::Instant {
+    static ORIGIN: std::sync::LazyLock<tokio::time::Instant> =
+        std::sync::LazyLock::new(tokio::time::Instant::now);
+    let elapsed = ORIGIN.elapsed().as_nanos();
+    let period_ns = period.as_nanos().max(1);
+    let beats = (elapsed + period_ns / 2) / period_ns + 1;
+    *ORIGIN + std::time::Duration::from_nanos((beats * period_ns) as u64)
+}
+
 /// Both tasks, without a batch when either is empty. `Task::batch` always
 /// builds and spawns a stream, even around two empty tasks, and this runs after
 /// every message the bar handles.
@@ -935,4 +959,36 @@ fn tick(fast: bool) -> Subscription<Message> {
             }
         })
     })
+}
+
+#[cfg(test)]
+mod beat_tests {
+    use std::time::Duration;
+
+    #[test]
+    fn readers_of_one_period_share_a_deadline() {
+        let period = Duration::from_millis(50);
+        let first = super::beat(period);
+        std::thread::sleep(Duration::from_millis(3));
+        let second = super::beat(period);
+        // Unless the 3 ms straddled a beat, both name the same instant.
+        assert!(first == second || second - first == period);
+        // A reader of a multiple of the period meets the faster one's beats.
+        let slow = super::beat(period * 4);
+        let fast = super::beat(period);
+        assert!(slow >= fast);
+        assert_eq!((slow - fast).as_nanos() % period.as_nanos(), 0);
+    }
+
+    #[test]
+    fn a_beat_is_never_less_than_half_a_period_away() {
+        let period = Duration::from_millis(40);
+        for _ in 0..20 {
+            let now = tokio::time::Instant::now();
+            let next = super::beat(period);
+            assert!(next - now >= period / 2, "{:?}", next - now);
+            assert!(next - now <= period * 3 / 2 + Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(7));
+        }
+    }
 }

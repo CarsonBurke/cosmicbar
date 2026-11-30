@@ -56,6 +56,9 @@ pub enum Message {
     /// compositor's fractional-scale protocol reported it.
     Scaled(SurfaceId, f32),
     ClosePopup,
+    /// Close the popup if it is this module's. An answer that arrives after
+    /// the user has moved on to another popup must not close that one.
+    ClosePopupOf(ModuleId),
     Control(crate::control::Command),
     /// Popup lifecycle straight from the compositor.
     PopupEvent(cosmic::iced::event::wayland::PopupEvent, SurfaceId),
@@ -101,6 +104,7 @@ impl Message {
             }
             Self::Toggle(_, id) => format!("Toggle({})", id.name()),
             Self::ClosePopup => "ClosePopup".into(),
+            Self::ClosePopupOf(id) => format!("ClosePopupOf({})", id.name()),
             Self::Control(command) => format!("Control({command:?})"),
             Self::PopupEvent(event, id) => format!("PopupEvent({event:?}, {id:?})"),
             Self::Module(event) => format!("Module({})", event.label()),
@@ -243,6 +247,10 @@ impl cosmic::Application for Bar {
                 })
             }
             Message::ClosePopup => self.close_popup(),
+            Message::ClosePopupOf(module) => match &self.popup {
+                Some(popup) if popup.module == module => self.close_popup(),
+                _ => Task::none(),
+            },
             Message::PopupEvent(cosmic::iced::event::wayland::PopupEvent::Done, id) => {
                 // The compositor already destroyed it; only our state is stale.
                 if self.popup.as_ref().is_some_and(|popup| popup.id == id) {

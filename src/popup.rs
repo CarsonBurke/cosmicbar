@@ -627,6 +627,139 @@ pub fn slider<'a>(
     crate::slider::Slider::new(range, value, ctx.palette).on_change(on_change)
 }
 
+/// What an armed [`crate::confirm::Confirm`] draws in place of the row it
+/// guards: a red-tinted block naming the action, why it needs a second press,
+/// and the two ways out of it. The confirm chip carries the verb itself
+/// (`reboot now`), so the decision is made on the words, not on a position.
+///
+/// Rendering only: which key is armed, and what Esc, the chips and the expiry
+/// do, belong to the module that owns the `Confirm`.
+pub struct Confirmation<'a> {
+    glyph: Option<&'a str>,
+    title: Cow<'a, str>,
+    detail: Option<Cow<'a, str>>,
+    verb: Cow<'a, str>,
+    on_confirm: Message,
+    on_cancel: Message,
+}
+
+/// A confirmation titled `title` (`Reboot?`), confirmed by a chip reading
+/// `verb`.
+pub fn confirm<'a>(
+    title: impl Into<Cow<'a, str>>,
+    verb: impl Into<Cow<'a, str>>,
+    on_confirm: Message,
+    on_cancel: Message,
+) -> Confirmation<'a> {
+    Confirmation {
+        glyph: None,
+        title: title.into(),
+        detail: None,
+        verb: verb.into(),
+        on_confirm,
+        on_cancel,
+    }
+}
+
+impl<'a> Confirmation<'a> {
+    /// The guarded row's own glyph, so the block still says which row it is.
+    pub fn glyph(mut self, glyph: &'a str) -> Self {
+        self.glyph = Some(glyph);
+        self
+    }
+
+    /// What the action will cost: unsaved work, the notifications it clears.
+    pub fn detail(mut self, detail: impl Into<Cow<'a, str>>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn view(self, ctx: &Ctx) -> Element<'a, Message> {
+        let palette = ctx.palette;
+        let mut head = widget::Row::new()
+            .spacing(ROW_GAP)
+            .align_y(Alignment::Center);
+        if let Some(glyph) = self.glyph {
+            head = head.push(crate::theme::glyph_text(glyph, ctx.body()));
+        }
+        let head = head.push(item(self.title, ctx).width(Length::Fill)).push(
+            crate::theme::text("Esc")
+                .size(ctx.small() - 1.0)
+                .class(cosmic::theme::Text::Color(palette.muted()))
+                .apply(widget::container)
+                .padding([0.0, 4.0])
+                .class(crate::theme::keycap(palette)),
+        );
+        // Both ways out are the same size, side by side: neither is the
+        // default, and the one that ends something is the red one.
+        let wide = |label: Cow<'a, str>, style: Chip, message: Message| -> Element<'a, Message> {
+            widget::button::custom(
+                // Centred by the text itself: a container in between would
+                // reset the colour the chip's style gives its label.
+                crate::theme::text(label)
+                    .size(ctx.small())
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .class(style.class(palette))
+            .padding([CHIP_PAD, ROW_GAP])
+            .on_press(message)
+            .into()
+        };
+        let choices = widget::Row::new()
+            .spacing(GAP)
+            .push(wide("cancel".into(), Chip::Plain, self.on_cancel))
+            .push(wide(self.verb, Chip::Danger, self.on_confirm));
+        widget::Column::new()
+            .spacing(GAP)
+            .push(head)
+            .push_maybe(self.detail.map(|text| {
+                crate::theme::text(text)
+                    .size(ctx.small())
+                    .class(cosmic::theme::Text::Color(palette.faint()))
+            }))
+            .push(choices)
+            .apply(widget::container)
+            .padding([PAD_Y, ROW_GAP + 2.0])
+            .width(Length::Fill)
+            .class(crate::theme::confirm(palette))
+            .into()
+    }
+}
+
+/// Where an action started from a popup row has got to. The row that started
+/// it shows this under its own text, so the answer lands where the question
+/// was asked instead of the popup closing on a call that may still fail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Sent, no answer yet: `connecting…`.
+    Pending(&'static str),
+    /// Done: `connected`.
+    Succeeded(&'static str),
+    /// Refused or failed, with the reason as the service gave it.
+    Failed(String),
+}
+
+impl Outcome {
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending(_))
+    }
+
+    /// The line a row shows for it: pending in the in-progress colour the bar
+    /// uses for "connecting", success green, failure red.
+    pub fn view<'a>(&'a self, ctx: &Ctx) -> Text<'a> {
+        let (text, color) = match self {
+            Self::Pending(text) => (*text, ctx.palette.peach),
+            Self::Succeeded(text) => (*text, ctx.palette.green),
+            Self::Failed(error) => (error.as_str(), ctx.palette.red),
+        };
+        crate::theme::text(text)
+            .size(ctx.small())
+            .class(cosmic::theme::Text::Color(color))
+    }
+}
+
 /// Padding inside a row that lights up: enough that the highlight has a border
 /// around its text instead of a seam against it, and no more, because the
 /// difference is also how far that row's text sits in from the text of a block

@@ -6,6 +6,7 @@
 
 mod bar;
 mod config;
+mod confirm;
 mod control;
 mod extension;
 mod fill;

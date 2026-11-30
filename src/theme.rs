@@ -351,6 +351,44 @@ pub fn chip_danger(palette: Palette) -> cosmic::theme::Button {
     )
 }
 
+/// Corner of an armed confirmation block: between a row's and the card's, so
+/// it reads as the row grown into a panel rather than as a card of its own.
+const CONFIRM_RADIUS: f32 = 10.0;
+
+/// An armed confirmation ([`crate::popup::confirm`]): the card's own colour
+/// with a tenth of red in it. Enough to say "this one is different" around the
+/// red confirm chip, not so much that the text on it loses contrast.
+pub fn confirm(palette: Palette) -> cosmic::theme::Container<'static> {
+    let mix = |from: f32, to: f32| from + (to - from) * 0.10;
+    let tint = Color {
+        r: mix(palette.base.r, palette.red.r),
+        g: mix(palette.base.g, palette.red.g),
+        b: mix(palette.base.b, palette.red.b),
+        a: 1.0,
+    };
+    cosmic::theme::Container::custom(move |_theme| container::Style {
+        text_color: Some(palette.fg()),
+        background: Some(Background::Color(tint)),
+        border: Border {
+            radius: CONFIRM_RADIUS.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+/// A key named in the interface (`Esc`): outlined like a keycap, no fill.
+pub fn keycap(palette: Palette) -> cosmic::theme::Container<'static> {
+    cosmic::theme::Container::custom(move |_theme| container::Style {
+        border: Border {
+            radius: 4.0.into(),
+            width: 1.0,
+            color: palette.surface1,
+        },
+        ..Default::default()
+    })
+}
+
 /// The insertion point in a [`crate::popup::field`].
 pub fn caret(palette: Palette) -> cosmic::theme::Container<'static> {
     cosmic::theme::Container::custom(move |_theme| container::Style {

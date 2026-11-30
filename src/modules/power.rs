@@ -528,6 +528,7 @@ trait Login1Manager {
     fn reboot(&self, interactive: bool) -> zbus::Result<()>;
     fn power_off(&self, interactive: bool) -> zbus::Result<()>;
     fn lock_session(&self, session_id: &str) -> zbus::Result<()>;
+    #[zbus(name = "GetSessionByPID")]
     fn get_session_by_pid(&self, pid: u32) -> zbus::Result<zbus::zvariant::OwnedObjectPath>;
     fn can_suspend(&self) -> zbus::Result<String>;
     fn can_hibernate(&self) -> zbus::Result<String>;

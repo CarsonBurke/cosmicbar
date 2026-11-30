@@ -321,6 +321,7 @@ macro_rules! modules {
                 if open != Some(ModuleId::Mpris) {
                     let _ = self.mpris.update(mpris::Event::Dismiss);
                 }
+                self.date.set_open(open == Some(ModuleId::Date));
                 for (index, state) in &mut self.extensions {
                     state.set_open(open == Some(ModuleId::Extension(*index)));
                 }
@@ -408,6 +409,16 @@ modules! {
 }
 
 impl Modules {
+    /// A cell a module adds at the end of its island, after its neighbours:
+    /// the date's next-event chip follows the time it is joined to. Clicking
+    /// it opens the module's own popup.
+    pub fn accessory(&self, id: ModuleId, ctx: &Ctx) -> Option<Element<'_, Message>> {
+        match id {
+            ModuleId::Date => self.date.accessory(ctx),
+            _ => None,
+        }
+    }
+
     /// Right-click actions. Cross-module policy, so it lives with the registry
     /// rather than in nineteen module files: a right-click does the module's one
     /// obvious verb without opening anything, mirroring the `on-click-right`

@@ -141,6 +141,7 @@ impl cosmic::Application for Bar {
     fn init(core: Core, config: Config) -> (Self, Task<Message>) {
         let mut modules = Modules::default();
         modules.sync_extensions(&config);
+        modules.date.set_next_event(config.next_event);
         (
             Self {
                 core,
@@ -224,7 +225,7 @@ impl cosmic::Application for Bar {
             Message::Module(event) => self.modules.update(event),
             Message::Tick => {
                 self.now = jiff::Zoned::now();
-                self.modules.date.sync_today(self.now.date());
+                self.modules.date.sync_today(&self.now);
                 Task::none()
             }
             // Nothing to change: the point is the frame this message causes.
@@ -442,6 +443,7 @@ impl Bar {
         crate::theme::set_font(crate::theme::font(self.config.font_weight_bold));
         crate::theme::set_icon_font(crate::theme::icon_font(self.config.font_weight_bold));
         self.modules.sync_extensions(&self.config);
+        self.modules.date.set_next_event(self.config.next_event);
         // The brightness modes file is edited by hand as well as by the popup.
         let mut tasks = vec![
             modules::brightness::State::load_modes(),
@@ -616,6 +618,8 @@ impl Bar {
             .height(height);
 
         let mut group: Vec<(ModuleId, Element<'a, Message>)> = Vec::new();
+        // Accessory cells, held back to close the island they belong to.
+        let mut trailing: Vec<(ModuleId, Element<'a, Message>)> = Vec::new();
         let mut group_island = None;
 
         for &id in ids {
@@ -630,6 +634,7 @@ impl Bar {
             let joins = island == crate::theme::Island::Join
                 && group_island == Some(crate::theme::Island::Start);
             if !joins && !group.is_empty() {
+                group.append(&mut trailing);
                 row = row.push(self.island_group(
                     surface,
                     group_island,
@@ -641,8 +646,12 @@ impl Bar {
                 group_island = Some(island.opened());
             }
             group.push((id, content));
+            if let Some(accessory) = self.modules.accessory(id, ctx) {
+                trailing.push((id, accessory));
+            }
         }
         if !group.is_empty() {
+            group.append(&mut trailing);
             row = row.push(self.island_group(surface, group_island, group, ctx));
         }
 
@@ -658,6 +667,8 @@ impl Bar {
     ) -> Element<'a, Message> {
         let height = Length::Fixed(self.config.height as f32);
         let last = members.len().saturating_sub(1);
+        // Built-in modules already given a tracked cell in this island.
+        let mut tracked_ids = 0u64;
         // What the cells sit on, so a hover lifts away from it instead of
         // painting one flat colour that vanishes on the lighter roles.
         let island_bg = island
@@ -742,7 +753,15 @@ impl Bar {
             // Only a cell that can open a popup is tracked: the rectangle is
             // read in exactly one place, to anchor that popup, and the tracker
             // reports changed geometry and the geometry behind a click.
-            let cell: Element<'a, Message> = match (&self.tracker, clickable) {
+            // A module's accessory cell repeats its id; the popup anchors to
+            // the module's own cell, and one key has to mean one rectangle.
+            let tracked = clickable
+                && id.bit().is_none_or(|bit| {
+                    let first = tracked_ids & (1 << bit) == 0;
+                    tracked_ids |= 1 << bit;
+                    first
+                });
+            let cell: Element<'a, Message> = match (&self.tracker, tracked) {
                 (Some(tracker), true) => tracker.container((surface, id), cell),
                 _ => cell,
             };

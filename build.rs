@@ -10,7 +10,7 @@ fn main() {
     let bindings = bindgen::Builder::default()
         .header_contents("calendar.h", "#include <libecal/libecal.h>\n#include <libedataserver/libedataserver.h>\n")
         .clang_args(includes.iter().map(|path| format!("-I{}", path.display())))
-        .allowlist_function("e_source_.*|e_cal_client_.*|i_cal_(component|time|timezone)_.*|g_(object_unref|signal_connect_data|main_context_iteration|timeout_add|bus_get_sync|bus_watch_name_on_connection|error_free|list_free|slist_free_full)")
+        .allowlist_function("e_source_.*|e_cal_client_.*|i_cal_(component|time|timezone)_.*|g_(object_unref|signal_connect_data|main_context_iteration|main_context_wakeup|bus_get_sync|bus_watch_name_on_connection|error_free|list_free|slist_free_full)")
         .allowlist_var("E_CAL_CLIENT_SOURCE_TYPE_EVENTS|I_CAL_STATUS_CANCELLED")
         .derive_debug(false)
         .layout_tests(false)

@@ -9,7 +9,7 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1"
-jiff = "0.2"
+jiff = { version = "0.2", features = ["serde"] }
 env_logger = "0.11"
 futures = "0.3"
 inotify = "0.11"

@@ -87,6 +87,9 @@ terminal = "kitty"
 overlay_layer = false          # true to draw over fullscreen windows
 outputs = []                   # empty = every monitor
 taskbar_scope = "output"       # or "workspace"
+workspace_windows = false      # true: workspaces hold their windows' icons
+workspace_title = false        # with it, the shown window's title beside them
+next_event = false             # true for a next-event chip beside the clock
 
 left = ["launcher", "taskbar"]
 center = ["cpu", "memory", "gpu", "workspaces", "idle_inhibitor", "date", "time",
@@ -99,19 +102,19 @@ Placing a module is what starts its subscription; leaving it out costs nothing.
 | module | cell | fed by |
 | --- | --- | --- |
 | `time` | clock | the bar's own tick |
-| `date` | date, month grid and today's GNOME Calendar events | system clock, Evolution Data Server |
-| `workspaces` | per-output pills, click to focus | niri IPC events |
+| `date` | date, month grid with busy days, the day's GNOME Calendar events, optional next-event chip | system clock, Evolution Data Server |
+| `workspaces` | per-output pills, or capsules of window icons, click to focus | niri IPC events |
 | `taskbar` | this output's windows | niri IPC events |
-| `cpu` | package temperature, usage, per-core popup | `/proc/stat`, hwmon |
-| `memory` | used/total, breakdown popup | `/proc/meminfo` |
-| `gpu` | temperature, utilization, per-process VRAM | NVML, or amdgpu sysfs, hwmon and DRM fdinfo |
+| `cpu` | 2-minute usage sparkline and percent, coloured by CPU pressure; temperature only near its limit; per-core popup with a 3-minute chart | `/proc/stat`, `/proc/pressure/cpu`, hwmon |
+| `memory` | meter and GiB used, coloured by memory pressure; breakdown popup with a 3-minute chart | `/proc/meminfo`, `/proc/pressure/memory` |
+| `gpu` | VRAM meter and GiB used; utilization below 90% and temperature near its limit; per-process VRAM and a 3-minute chart | NVML, or amdgpu sysfs, hwmon and DRM fdinfo |
 | `network` | link and addresses, profiles, wifi scan | NetworkManager |
-| `bluetooth` | connected count and battery, scan, connect | BlueZ |
+| `bluetooth` | connected count, battery at 35% or below, scan, connect | BlueZ |
 | `volume` | sink and source levels, device switching | libpulse |
 | `mpris` | what is playing, working transport | MPRIS2 signals |
 | `notifications` | rich notification list with inline local images and do-not-disturb | mako's D-Bus interface |
 | `tray` | tray icons with real menus | StatusNotifierItem host |
-| `updates` | pending packages, upgrade in a terminal | `checkupdates` |
+| `updates` | pending count as a badge, upgrade in a terminal | `checkupdates` |
 | `battery` | charge and time left, peripherals too | UPower |
 | `brightness` | panel and external monitor sliders, saved modes | sysfs, `ddcutil` |
 | `idle_inhibitor` | stay-awake toggle | logind inhibitor lock |
@@ -121,6 +124,18 @@ Placing a module is what starts its subscription; leaving it out costs nothing.
 Three cells have nothing to open: `workspaces` and `idle_inhibitor` act on the
 click itself, and `time` says all it has to say in the bar.
 
+With `workspace_windows = true`, each occupied workspace is a capsule holding
+its windows' icons in niri's column order, up to four and then `+N`; empty
+workspaces stay dots. The focused workspace is filled and the focused window
+underlined, and a window asking for attention is ringed in red. Click an icon
+to focus that window, middle-click to close it, click the capsule to switch
+workspace, and scroll to walk workspaces. Right-click opens the window list,
+grouped by workspace. The strip keeps to the taskbar's share of the bar,
+folding icons into `+N` evenly when it would not fit. `workspace_title = true`
+adds the title of the window each output is showing, on outputs at least
+1600 logical pixels wide. `workspaces` and `taskbar` share one niri event
+stream, so placing both costs one connection.
+
 The center region stays centered when it fits between the edges. On narrow
 outputs it moves into the free space; if the regions still cannot fit, each
 gets a separate horizontal scroll area. Scroll over passive cells or drag the
@@ -128,15 +143,28 @@ small scrollbar to reach hidden controls. Volume and brightness retain their
 normal wheel actions, and popups follow the visible part of a scrolled cell.
 
 The calendar popup shows the selected date's events beside the month grid, using
-the enabled, selected calendars shared with GNOME Calendar. Clicking a date or
-browsing months loads that day's agenda. While open, it subscribes to event and
-calendar-selection changes; closing the popup stops the subscription. The date
-follows local midnight until you choose one; “today” restores that behavior.
-The popup fits its content, with wrapping and scrolling for long event lists.
+the enabled, selected calendars shared with GNOME Calendar. Each event carries
+its calendar's colour, its location and calendar name; all-day events come
+first, and today's list has a line at the current time and an "in 14m" tag on
+the next event. Days with events get up to three dots in their calendars'
+colours, and the footer summarises the following day. The whole visible grid
+is read in one query when the popup opens or the month changes, so clicking a
+day costs nothing; event and calendar changes update it while it is open, and
+closing the popup stops the worker. The date follows local midnight until you
+choose one; “today” restores that behavior. The popup fits its content, with
+wrapping and scrolling for long event lists.
+
+`next_event = true` adds a chip after the clock with the next event that starts
+within the hour, or the one running now (`standup 14m`); clicking it opens the
+calendar. It is the one calendar cost outside the popup: the worker stays
+connected, idle until Evolution Data Server reports a change, and the bar's own
+minute tick moves the countdown. Off (the default), nothing calendar-related
+runs while the popup is shut.
+
 Recurring events, exceptions and timezones are resolved by Evolution Data Server.
-The popup-scoped `cosmicbar-calendar` Rust worker links directly to Evolution
-Data Server (`evolution-data-server` on Arch); no interpreter or GI runtime is
-used. Configure accounts and calendar visibility in GNOME Calendar. If the
+The `cosmicbar-calendar` Rust worker links directly to Evolution Data Server
+(`evolution-data-server` on Arch); no interpreter or GI runtime is used.
+Configure accounts, calendar colours and visibility in GNOME Calendar. If the
 backend is unavailable, the date grid still works and the agenda shows an error.
 The updates module is independent of Pamac and its tray: it uses `checkupdates`
 and an installed AUR helper. Failed checks remain visible instead of implying

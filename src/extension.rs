@@ -737,7 +737,8 @@ async fn run(
     let (program, args) = command
         .split_first()
         .ok_or_else(|| anyhow::anyhow!("empty command"))?;
-    let mut child = Process::new(program)
+    let mut command = Process::new(program);
+    let mut child = crate::session::die_with_bar(&mut command)
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

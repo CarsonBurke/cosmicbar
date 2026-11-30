@@ -279,11 +279,12 @@ impl State {
             .push(crate::theme::label(glyph, rest, ctx.font_size, class));
         // The battery a connected device advertises, worst one first.
         if let Some(battery) = snapshot.worst_battery() {
-            row = row.push(
-                crate::theme::text(format!("{battery}%"))
-                    .class(cosmic::theme::Text::Color(battery_color(battery, &palette)))
-                    .align_y(Alignment::Center),
-            );
+            row = row.push(crate::theme::text_fixed(
+                format!("{battery}%"),
+                "100%",
+                ctx.font_size,
+                cosmic::theme::Text::Color(battery_color(battery, &palette)),
+            ));
         }
         Some(row.into())
     }

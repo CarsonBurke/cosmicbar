@@ -378,9 +378,12 @@ impl State {
             }
             Shown::Asleep(_) => (ICON_SLEEP, "off".to_string(), ctx.palette.muted()),
         };
-        Some(crate::theme::label(
+        Some(crate::theme::label_fixed(
             icon,
             text,
+            // Both readings at three digits: an AMD junction can pass 100°C,
+            // and `off` while the device sleeps keeps the same width.
+            "100°C 100%",
             ctx.font_size,
             cosmic::theme::Text::Color(color),
         ))

@@ -14,6 +14,7 @@ mod hover;
 mod modules;
 mod popup;
 mod regions;
+mod reserve;
 mod slider;
 mod theme;
 mod tracked;

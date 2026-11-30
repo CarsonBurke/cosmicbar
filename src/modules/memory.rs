@@ -115,6 +115,10 @@ struct TopProcess {
 #[derive(Debug, Default)]
 pub struct State {
     sample: Option<Arc<Sample>>,
+    /// The widest reading this machine can produce: its own total, in both
+    /// halves. A field measured from the data cannot drift. Kept here because
+    /// the total never changes, so it is formatted once, not on every view.
+    widest: String,
 }
 
 /// `open` is part of the subscription's identity, so opening the popup
@@ -164,7 +168,13 @@ impl State {
 
     pub fn update(&mut self, event: Event) -> Task<Message> {
         match event {
-            Event::Sample(sample) => self.sample = Some(sample),
+            Event::Sample(sample) => {
+                if self.sample.as_ref().is_none_or(|last| last.total_kib != sample.total_kib) {
+                    let total = gib(sample.total_kib);
+                    self.widest = format!("{total:.1}/{total:.0}G 100%");
+                }
+                self.sample = Some(sample);
+            }
         }
         Task::none()
     }
@@ -177,9 +187,7 @@ impl State {
         Some(crate::theme::label_fixed(
             icon,
             format!("{:.1}/{total:.0}G {percent:.0}%", gib(sample.used_kib())),
-            // The widest reading this machine can produce: its own total, in
-            // both halves. A field measured from the data cannot drift.
-            &format!("{total:.1}/{total:.0}G 100%"),
+            self.widest.as_str(),
             ctx.font_size,
             cosmic::theme::Text::Color(color),
         ))

@@ -282,9 +282,12 @@ impl State {
     pub fn view(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         let device = self.snapshot.as_ref()?.headline()?;
         Some(
-            crate::theme::label(
+            // A coarse level (`critical`) is wider and takes its own width;
+            // every percentage fits the reservation.
+            crate::theme::label_fixed(
                 device.glyph(),
                 device.charge(),
+                "100%",
                 ctx.font_size,
                 cosmic::theme::Text::Color(device.color(ctx)),
             ),

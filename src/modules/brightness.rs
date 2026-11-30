@@ -528,9 +528,10 @@ impl State {
             ctx.palette.fg()
         };
         Some(
-            crate::theme::label(
+            crate::theme::label_fixed(
                 glyph(percent),
                 format!("{percent}%"),
+                "100%",
                 ctx.font_size,
                 cosmic::theme::Text::Color(color),
             )

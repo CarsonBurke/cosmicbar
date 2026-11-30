@@ -55,6 +55,12 @@ pub struct Config {
     /// this bar's display, workspace by workspace, or `workspace` for only
     /// the windows of the workspace that display is showing right now.
     pub taskbar_scope: TaskbarScope,
+    /// Draw each workspace as a capsule holding its windows' icons, in column
+    /// order, instead of a dot. The separate `taskbar` module keeps working.
+    pub workspace_windows: bool,
+    /// With `workspace_windows`, show the title of the window each output is
+    /// showing next to its strip, on outputs wide enough to spare the room.
+    pub workspace_title: bool,
     pub left: Vec<ModuleId>,
     pub center: Vec<ModuleId>,
     pub right: Vec<ModuleId>,
@@ -116,6 +122,11 @@ impl Default for Config {
             // and had no notion of a workspace to filter by, so the whole
             // display's windows is the behaviour being replaced.
             taskbar_scope: TaskbarScope::Output,
+            // Opt-in: the dots are the waybar behaviour being replaced, and a
+            // layout that places the taskbar as well would show every window
+            // twice.
+            workspace_windows: false,
+            workspace_title: false,
             // The layout this replaced: `~/.config/waybar/config.jsonc`
             // modules-left/center/right, module for module — with the workspace
             // dots moved off the left edge of the centre group, where they now

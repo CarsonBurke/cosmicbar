@@ -184,6 +184,7 @@ impl cosmic::Application for Bar {
     fn init(core: Core, config: Config) -> (Self, Task<Message>) {
         let mut modules = Modules::default();
         modules.sync_extensions(&config);
+        modules.configure(&config);
         (
             Self {
                 core,
@@ -548,6 +549,7 @@ impl Bar {
         crate::theme::set_font(crate::theme::font(self.config.font_weight_bold));
         crate::theme::set_icon_font(crate::theme::icon_font(self.config.font_weight_bold));
         self.modules.sync_extensions(&self.config);
+        self.modules.configure(&self.config);
         // The brightness modes file is edited by hand as well as by the popup.
         let mut tasks = vec![
             modules::brightness::State::load_modes(),

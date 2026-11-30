@@ -65,6 +65,9 @@ pub struct Ctx {
     /// Logical width of the bar this frame is drawn for, once the compositor
     /// has said. A module that can grow without bound needs a budget.
     pub width: Option<f32>,
+    /// Physical pixels per logical pixel on this frame's output, for lines
+    /// that must be exactly one device pixel wide.
+    pub scale: f32,
 }
 
 impl Ctx {

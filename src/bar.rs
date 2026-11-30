@@ -32,6 +32,10 @@ const POPUP_MIN_WIDTH: f32 = 280.0;
 pub const POPUP_MAX_WIDTH: f32 = 420.0;
 pub const CALENDAR_MAX_WIDTH: f32 = 600.0;
 const POPUP_MAX_HEIGHT: f32 = 720.0;
+/// How long after a configure a bar still drawing at scale 1 asks again: past
+/// the round trip a late preferred-scale event takes, short enough that a
+/// wrong first frame is barely seen.
+const SCALE_RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
 
 static AUTOSIZE_ID: std::sync::LazyLock<cosmic::widget::Id> =
     std::sync::LazyLock::new(|| cosmic::widget::Id::new("cosmicbar-popup"));
@@ -48,6 +52,9 @@ pub enum Message {
     /// without bound - the taskbar - need a budget, or they push the text of
     /// every other module off the bar.
     Sized(SurfaceId, f32),
+    /// How many physical pixels a bar surface draws per logical one, as the
+    /// compositor's fractional-scale protocol reported it.
+    Scaled(SurfaceId, f32),
     ClosePopup,
     Control(crate::control::Command),
     /// Popup lifecycle straight from the compositor.
@@ -74,6 +81,7 @@ impl Message {
             }
             Self::OutputRemoved(_) => "OutputRemoved".into(),
             Self::Sized(_, width) => format!("Sized({width})"),
+            Self::Scaled(_, scale) => format!("Scaled({scale})"),
             Self::Rect(RectangleUpdate::Init(_)) => "Rect(Init)".into(),
             Self::Rect(RectangleUpdate::Rectangle(((_, id), Some(rect)))) => {
                 format!(
@@ -108,6 +116,12 @@ struct BarSurface {
     surface: SurfaceId,
     /// Logical width, from the compositor's configure.
     width: Option<f32>,
+    /// Physical pixels per logical pixel; see [`Message::Scaled`].
+    scale: f32,
+    /// The compositor's own scale for the surface, as last asked: 1 until it
+    /// answers otherwise. `scale` has the application's factor folded in, so
+    /// it cannot say whether the compositor has spoken yet.
+    output_scale: f32,
 }
 
 struct Popup {
@@ -229,9 +243,49 @@ impl cosmic::Application for Bar {
             }
             // Nothing to change: the point is the frame this message causes.
             Message::CursorLeft => Task::none(),
+            // Popups resize too; only a bar has a width or a scale to keep.
             Message::Sized(surface, width) => {
+                match self.bars.iter_mut().find(|bar| bar.surface == surface) {
+                    Some(bar) => {
+                        bar.width = Some(width);
+                        // iced keeps a surface's fractional scale to itself:
+                        // the protocol event only updates the window's
+                        // viewport and is never forwarded as an application
+                        // event, and the `Rescaled` event exists only for
+                        // winit windows. So the bar asks, on every configure.
+                        // A new scale on a layer surface spanning its output
+                        // always comes with a new logical width (the output's
+                        // pixels did not change), so this is also every
+                        // moment it can change.
+                        let query = move || {
+                            cosmic::iced::window::scale_factor(surface).map(move |scale| {
+                                cosmic::Action::App(Message::Scaled(surface, scale))
+                            })
+                        };
+                        // The protocol does not order the preferred scale
+                        // against the first configure, and a compositor that
+                        // sends it after would leave the bar at 1 for good. A
+                        // bar still at 1 asks once more, a beat later: one
+                        // timer per configure, which is a handful a session.
+                        match bar.output_scale == 1.0 {
+                            true => Task::batch([
+                                query(),
+                                cosmic::Task::<()>::future(tokio::time::sleep(SCALE_RECHECK))
+                                    .then(move |()| query()),
+                            ]),
+                            false => query(),
+                        }
+                    }
+                    None => Task::none(),
+                }
+            }
+            Message::Scaled(surface, scale) => {
+                // The viewport iced draws with is the protocol's scale times
+                // the application's own scale factor.
+                let factor = self.core.scale_factor();
                 if let Some(bar) = self.bars.iter_mut().find(|bar| bar.surface == surface) {
-                    bar.width = Some(width);
+                    bar.output_scale = scale;
+                    bar.scale = scale * factor;
                 }
                 Task::none()
             }
@@ -342,14 +396,10 @@ impl Bar {
     }
 
     fn ctx_for(&self, surface: Option<SurfaceId>) -> Ctx {
-        let output = surface
+        let bar = surface
             .or_else(|| self.popup.as_ref().map(|popup| popup.parent))
-            .and_then(|surface| {
-                self.bars
-                    .iter()
-                    .find(|bar| bar.surface == surface)
-                    .and_then(|bar| bar.name.clone())
-            });
+            .and_then(|surface| self.bars.iter().find(|bar| bar.surface == surface));
+        let output = bar.and_then(|bar| bar.name.clone());
         Ctx {
             palette: self.config.palette(),
             height: self.config.height,
@@ -358,14 +408,8 @@ impl Bar {
             font_size: self.config.font_size,
             terminal: self.config.terminal.clone(),
             taskbar_scope: self.config.taskbar_scope,
-            width: surface
-                .or_else(|| self.popup.as_ref().map(|popup| popup.parent))
-                .and_then(|surface| {
-                    self.bars
-                        .iter()
-                        .find(|bar| bar.surface == surface)
-                        .and_then(|bar| bar.width)
-                }),
+            width: bar.and_then(|bar| bar.width),
+            scale: bar.map_or(1.0, |bar| bar.scale),
         }
     }
 
@@ -388,6 +432,8 @@ impl Bar {
             name,
             surface,
             width: None,
+            scale: 1.0,
+            output_scale: 1.0,
         });
 
         get_layer_surface(SctkLayerSurfaceSettings {
@@ -746,12 +792,15 @@ impl Bar {
                 _ => cell,
             };
             inner = inner.push(cell);
+            // Joined cells share one pill; the hairline is what still says
+            // they are two things. One device pixel, so every seam on the bar
+            // is the same weight at a fractional scale.
             if index != last {
-                inner = inner.push(
-                    widget::space::vertical()
-                        .width(Length::Fixed(1.0))
-                        .height(Length::Fixed(ctx.height as f32 * 0.45)),
-                );
+                inner = inner.push(crate::hairline::vertical(
+                    ctx.palette.hairline(),
+                    (ctx.height as f32 * 0.45).round(),
+                    ctx.scale,
+                ));
             }
         }
 

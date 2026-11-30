@@ -140,6 +140,12 @@ impl Palette {
         self.lavender
     }
 
+    /// The seam between two cells of one island. `surface0` is one step off
+    /// the island colour, enough to divide without drawing a box.
+    pub fn hairline(&self) -> Color {
+        self.surface0
+    }
+
     pub fn muted(&self) -> Color {
         self.subtext0
     }

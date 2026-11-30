@@ -10,6 +10,7 @@ mod control;
 mod extension;
 mod fill;
 mod glyph;
+mod hairline;
 mod hover;
 mod modules;
 mod popup;

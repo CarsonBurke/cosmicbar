@@ -22,7 +22,7 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use cosmic::iced::futures::{SinkExt, Stream, StreamExt};
-use cosmic::iced::{Alignment, Length, Subscription};
+use cosmic::iced::{Alignment, Subscription};
 use cosmic::widget;
 
 use libpulse_binding::callbacks::ListResult;
@@ -508,11 +508,14 @@ impl State {
         writable: bool,
     ) -> Element<'a, Message> {
         let meter: Element<'a, Message> = if writable {
-            widget::slider(0..=MAX_PCT, pct, move |pct| {
-                event_message(Event::SetVolume(kind, index, pct))
-            })
-            .step(1u32)
-            .width(Length::Fill)
+            popup::slider(
+                0..=MAX_PCT,
+                pct,
+                move |pct| event_message(Event::SetVolume(kind, index, pct)),
+                ctx,
+            )
+            // A muted device keeps its level; the slider says it is not live.
+            .muted(mute)
             .into()
         } else {
             popup::detail("fixed volume", ctx).into()

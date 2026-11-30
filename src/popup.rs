@@ -613,6 +613,20 @@ fn segment<'a>(color: Color, width: Length, height: f32) -> Element<'a, Message>
         .into()
 }
 
+/// A level the user can set - a volume, a brightness, a position in a track -
+/// in the bar's palette. `on_change` gets every new value along a drag; add
+/// [`Slider::on_release`] for work that should happen once per gesture, and
+/// leave `on_change` out entirely (build a [`Slider`] directly) for a track
+/// that only reports.
+pub fn slider<'a>(
+    range: std::ops::RangeInclusive<u32>,
+    value: u32,
+    on_change: impl Fn(u32) -> Message + 'a,
+    ctx: &Ctx,
+) -> crate::slider::Slider<'a> {
+    crate::slider::Slider::new(range, value, ctx.palette).on_change(on_change)
+}
+
 /// Padding inside a row that lights up: enough that the highlight has a border
 /// around its text instead of a seam against it, and no more, because the
 /// difference is also how far that row's text sits in from the text of a block

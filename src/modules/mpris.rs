@@ -25,8 +25,7 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::futures::channel::mpsc::{UnboundedSender, unbounded};
 use cosmic::iced::futures::{SinkExt, Stream, StreamExt};
-use cosmic::iced::{Length, Subscription};
-use cosmic::widget;
+use cosmic::iced::Subscription;
 
 use zbus::message::Message as BusMessage;
 use zbus::names::BusName;
@@ -415,17 +414,17 @@ impl State {
                 None => (played / 1_000_000).clamp(0, total as i64) as u32,
             };
             let seek: Element<'_, Message> = if player.can_seek {
-                widget::slider(0..=total, at, |seconds| {
-                    event_message(Event::Scrub(seconds))
-                })
+                popup::slider(
+                    0..=total,
+                    at,
+                    |seconds| event_message(Event::Scrub(seconds)),
+                    ctx,
+                )
                 .on_release(event_message(Event::ScrubEnd))
-                .step(1u32)
-                .width(Length::Fill)
                 .into()
             } else {
-                widget::progress_bar::determinate_linear(at as f32 / total as f32)
-                    .width(Length::Fill)
-                    .into()
+                // Same track, no knob: the position is reported, not offered.
+                crate::slider::Slider::new(0..=total, at, palette).into()
             };
             let elapsed = popup::detail(clock(i64::from(at) * 1_000_000), ctx);
             card = card.block(popup::column().push(seek).push(popup::split(

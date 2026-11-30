@@ -568,10 +568,14 @@ impl State {
                     popup::column()
                         .push(popup::section(heading(&display.found), ctx))
                         .push(popup::split(
-                            widget::slider(0..=100, percent, move |percent| {
-                                event_message(Event::Set(Target::One(sink.clone()), percent))
-                            })
-                            .step(1u32),
+                            popup::slider(
+                                0..=100,
+                                percent,
+                                move |percent| {
+                                    event_message(Event::Set(Target::One(sink.clone()), percent))
+                                },
+                                ctx,
+                            ),
                             [value],
                         )),
                 )

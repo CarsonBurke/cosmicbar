@@ -1,0 +1,747 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cosmicbar redesign</title>
+<style>
+/* ---------- palettes: the bar's own roles (src/theme.rs) ---------- */
+:root, [data-palette="mocha"] {
+  --crust:#11111b; --mantle:#181825; --base:#1e1e2e; --s0:#313244; --s1:#45475a;
+  --text:#cdd6f4; --sub:#a6adc8; --ov:#6c7086; --faint:#7f849c;
+  --acc:#b4befe; --blue:#89b4fa; --green:#a6e3a1; --yellow:#f9e2af; --peach:#fab387;
+  --red:#f38ba8; --mauve:#cba6f7; --teal:#94e2d5;
+  --wall-a:#1b2340; --wall-b:#2b1d3a; --shadow:0 10px 30px rgba(0,0,0,.45), 0 2px 6px rgba(0,0,0,.35);
+}
+[data-palette="latte"] {
+  --crust:#dce0e8; --mantle:#e6e9ef; --base:#eff1f5; --s0:#ccd0da; --s1:#bcc0cc;
+  --text:#4c4f69; --sub:#6c6f85; --ov:#9ca0b0; --faint:#6c6f85;
+  --acc:#7287fd; --blue:#1e66f5; --green:#40a02b; --yellow:#df8e1d; --peach:#fe640b;
+  --red:#d20f39; --mauve:#8839ef; --teal:#179299;
+  --wall-a:#c9d3ee; --wall-b:#e9d6ea; --shadow:0 10px 30px rgba(60,60,90,.22), 0 2px 6px rgba(60,60,90,.15);
+}
+
+/* ---------- page ---------- */
+* { box-sizing:border-box; }
+html { background:#0c0c13; color:#cdd6f4; }
+body { margin:0; font:14px/1.5 "Noto Sans", system-ui, sans-serif; }
+.page { max-width:1500px; margin:0 auto; padding:40px 32px 120px; }
+.page h1 { font-size:30px; margin:0 0 6px; letter-spacing:-.01em; }
+.page h2 { font-size:21px; margin:64px 0 6px; padding-top:18px; border-top:1px solid #262637; }
+.page h3 { font-size:15px; margin:26px 0 6px; color:#b4befe; }
+.page p, .page li { color:#bac2de; max-width:78ch; }
+.page code { font:12.5px "CommitMono Nerd Font Mono", monospace; background:#1b1b29; padding:1px 5px; border-radius:4px; color:#cdd6f4; }
+.lede { font-size:16px; color:#a6adc8 !important; }
+.page a { color:#89b4fa; }
+.toolbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:18px 0 10px; }
+.toolbar .lbl { color:#7f849c; font-size:12px; margin-right:4px; text-transform:uppercase; letter-spacing:.06em; }
+.seg { display:inline-flex; background:#181825; border:1px solid #2a2a3c; border-radius:9px; padding:2px; }
+.seg button { all:unset; cursor:pointer; padding:4px 11px; border-radius:7px; color:#a6adc8; font-size:13px; }
+.seg button[aria-pressed="true"] { background:#313244; color:#cdd6f4; }
+.hint { color:#7f849c; font-size:12.5px; }
+.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:22px; }
+.grid3 { display:grid; grid-template-columns:repeat(3,1fr); gap:18px; }
+@media (max-width:1100px){ .grid2,.grid3 { grid-template-columns:1fr; } }
+.box { background:#14141f; border:1px solid #23233a; border-radius:12px; padding:14px 16px; }
+.box h4 { margin:0 0 6px; font-size:14px; color:#cdd6f4; }
+.box p { margin:0; font-size:13px; }
+table.t { border-collapse:collapse; width:100%; font-size:13px; }
+table.t th, table.t td { text-align:left; padding:7px 10px; border-bottom:1px solid #23233a; vertical-align:top; color:#bac2de; }
+table.t th { color:#7f849c; font-weight:600; font-size:12px; text-transform:uppercase; letter-spacing:.05em; }
+table.t td:first-child { color:#cdd6f4; white-space:nowrap; }
+.tag { display:inline-block; font-size:11px; padding:0 7px; border-radius:20px; background:#26263a; color:#a6adc8; margin-left:4px; }
+.tag.p1{background:#3a2430;color:#f38ba8}.tag.p2{background:#3a3226;color:#fab387}.tag.p3{background:#2a3326;color:#a6e3a1}.tag.p4{background:#262d3d;color:#89b4fa}
+.before img { width:100%; image-rendering:auto; border-radius:6px; display:block; }
+.caption { color:#7f849c; font-size:12px; margin-top:6px; }
+pre.code { background:#11111b; border:1px solid #23233a; border-radius:10px; padding:12px 14px; overflow:auto; font:12.5px/1.55 "CommitMono Nerd Font Mono", monospace; color:#cdd6f4; }
+
+/* ---------- desktop stage ---------- */
+.bleed { width:calc(100vw - 48px); margin-left:calc(50% - 50vw + 24px); }
+.stage-wrap { border-radius:14px; overflow:auto; border:1px solid #262637; background:#0c0c13; }
+.stage { position:relative; height:640px; overflow:hidden; background:
+  radial-gradient(1200px 500px at 20% 110%, var(--wall-b), transparent 60%),
+  radial-gradient(900px 600px at 85% 0%, var(--wall-a), transparent 60%), var(--crust);
+  font:600 13px/1 "Noto Sans", system-ui, sans-serif; color:var(--text); font-variant-numeric:tabular-nums; }
+.stage .window { position:absolute; top:34px; bottom:10px; border-radius:10px; background:color-mix(in srgb, var(--base) 82%, transparent); border:1px solid color-mix(in srgb, var(--s1) 60%, transparent); }
+.stage .window::before { content:""; position:absolute; inset:10px 12px auto; height:8px; border-radius:4px; width:30%; background:var(--s0); }
+
+/* ---------- bar ---------- */
+.bar { position:absolute; inset:0 0 auto 0; height:24px; background:var(--crust); display:flex; align-items:center; padding:0 6px; z-index:5; }
+.region { display:flex; align-items:center; gap:6px; height:24px; }
+.region.left { flex:0 0 auto; }
+.region.center { position:absolute; left:50%; transform:translateX(-50%); }
+.region.right { margin-left:auto; }
+.region.center.clamped { position:static; transform:none; margin:0 auto; }
+.island { display:flex; align-items:center; height:20px; background:var(--mantle); border-radius:10px; padding:0 2px; position:relative; }
+.island.flat { background:transparent; }
+.sep { width:1px; height:10px; background:var(--s0); margin:0 1px; flex:none; }
+.g { font:normal 15px/1 "CommitMono Nerd Font Mono", monospace; display:inline-block; vertical-align:-2px; }
+.g.sm { font-size:13px; vertical-align:-1px; }
+.cell { all:unset; box-sizing:border-box; display:inline-flex; align-items:center; gap:5px; height:20px; padding:0 8px; border-radius:10px; cursor:pointer; white-space:nowrap; color:var(--text); position:relative; }
+.cell:hover { background:color-mix(in srgb, var(--text) 8%, var(--mantle)); }
+.cell:focus-visible { outline:2px solid var(--acc); outline-offset:-2px; }
+.cell.open { background:color-mix(in srgb, var(--acc) 18%, var(--mantle)); }
+.cell.tight { padding:0 5px; }
+.island.flat .cell:hover { background:color-mix(in srgb, var(--text) 8%, var(--crust)); }
+.muted { color:var(--sub); } .faint { color:var(--faint); } .ov { color:var(--ov); }
+.c-acc{color:var(--acc)} .c-green{color:var(--green)} .c-yellow{color:var(--yellow)} .c-peach{color:var(--peach)} .c-red{color:var(--red)} .c-blue{color:var(--blue)} .c-mauve{color:var(--mauve)} .c-teal{color:var(--teal)}
+.num { display:inline-block; text-align:right; }
+.light { font-weight:500; }
+
+/* meters inside cells */
+.spark { display:block; }
+.mbar { width:18px; height:4px; border-radius:2px; background:var(--s0); position:relative; overflow:hidden; }
+.mbar i { position:absolute; inset:0 auto 0 0; border-radius:2px; background:currentColor; }
+.vstack { display:inline-flex; flex-direction:column; gap:2px; align-items:flex-start; }
+.ring { display:block; }
+.hair { position:absolute; left:10px; right:10px; bottom:1px; height:2px; border-radius:1px; background:var(--s0); overflow:hidden; }
+.hair i { position:absolute; inset:0 auto 0 0; background:var(--green); }
+.badge { font:700 10.5px/1 "Noto Sans"; min-width:13px; height:13px; padding:0 3px; border-radius:7px; display:inline-flex; align-items:center; justify-content:center; background:var(--acc); color:var(--crust); margin-left:-2px; }
+.badge.red { background:var(--red); } .badge.yellow { background:var(--yellow); }
+.chipcell { background:color-mix(in srgb, var(--acc) 16%, var(--mantle)); color:var(--acc); }
+.alert-pulse { animation:pulse 1.4s ease-out 2; }
+@keyframes pulse { 0%{box-shadow:0 0 0 0 color-mix(in srgb, var(--red) 70%, transparent)} 100%{box-shadow:0 0 0 7px transparent} }
+
+/* workspace strip */
+.ws { display:inline-flex; align-items:center; gap:3px; height:16px; padding:0 4px 0 5px; border-radius:8px; cursor:pointer; position:relative; }
+.ws .n { font-size:11px; color:var(--faint); margin-right:2px; min-width:6px; }
+.ws.focus { background:var(--s0); } .ws.focus .n { color:var(--acc); }
+.ws.empty { padding:0 3px; } .ws.empty .dot { width:6px; height:6px; border-radius:50%; border:1.5px solid var(--ov); }
+.ws.other { box-shadow:inset 0 0 0 1px var(--s1); }
+.app { width:14px; height:14px; border-radius:4px; display:inline-flex; align-items:center; justify-content:center; font:normal 10px/1 "CommitMono Nerd Font Mono"; color:#fff; background:var(--c); position:relative; opacity:.78; }
+.ws.focus .app { opacity:1; }
+.app.focus::after { content:""; position:absolute; left:3px; right:3px; bottom:-3px; height:2px; border-radius:1px; background:var(--acc); }
+.app.urgent { box-shadow:0 0 0 1.5px var(--red); }
+.title { color:var(--sub); font-weight:500; max-width:340px; overflow:hidden; text-overflow:ellipsis; padding:0 6px; }
+
+/* hint mode */
+.hintk { position:absolute; top:-1px; left:50%; transform:translateX(-50%); font:700 10px/1 "CommitMono Nerd Font Mono"; background:var(--yellow); color:var(--crust); padding:2px 4px; border-radius:4px; z-index:9; display:none; box-shadow:0 1px 3px rgba(0,0,0,.5); }
+.hints .hintk { display:block; }
+
+/* ---------- popup card grammar ---------- */
+.card { position:absolute; z-index:10; background:var(--base); border:1px solid var(--s1); border-radius:12px; box-shadow:var(--shadow); color:var(--text);
+  font:500 13px/1.35 "Noto Sans", system-ui, sans-serif; font-variant-numeric:tabular-nums; overflow:hidden; animation:drop .14s cubic-bezier(.2,.8,.2,1); }
+@keyframes drop { from { opacity:0; transform:translateY(-6px); } }
+.card.static { position:relative; animation:none; }
+.ch { padding:12px 14px 10px; display:flex; align-items:flex-start; gap:10px; }
+.ch .t { font:600 15px/1.25 "Noto Sans"; }
+.ch .s { font-size:12px; color:var(--faint); margin-top:2px; }
+.ch .r { margin-left:auto; display:flex; gap:6px; align-items:center; }
+.cb { padding:4px 14px 12px; }
+.cf { padding:9px 14px; border-top:1px solid var(--s0); display:flex; gap:6px; align-items:center; background:color-mix(in srgb, var(--mantle) 55%, var(--base)); }
+.cf .grow { flex:1; color:var(--faint); font-size:12px; }
+.sec { font:600 11px/1 "Noto Sans"; letter-spacing:.06em; text-transform:uppercase; color:var(--faint); margin:12px 0 6px; display:flex; align-items:center; gap:6px; }
+.sec .x { margin-left:auto; text-transform:none; letter-spacing:0; font-weight:500; }
+.chip { all:unset; cursor:pointer; display:inline-flex; align-items:center; gap:4px; height:22px; padding:0 9px; border-radius:7px; background:var(--s0); color:var(--text); font:500 12px/1 "Noto Sans"; white-space:nowrap; }
+.chip:hover { background:var(--s1); }
+.chip.acc { background:var(--acc); color:var(--crust); }
+.chip.danger { background:color-mix(in srgb, var(--red) 22%, var(--base)); color:var(--red); }
+.chip.ghost { background:transparent; color:var(--sub); } .chip.ghost:hover { background:var(--s0); }
+.chip.icon { padding:0 5px; }
+.chip .g { font-size:14px; vertical-align:0; }
+.row { display:flex; align-items:center; gap:9px; padding:6px 8px; margin:0 -8px; border-radius:8px; }
+.row.press { cursor:pointer; } .row.press:hover { background:var(--s0); }
+.row .main { flex:1; min-width:0; }
+.row .l1 { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.row .l2 { font-size:11.5px; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:1px; }
+.row .end { color:var(--sub); font-size:12px; white-space:nowrap; }
+.row .acts { display:flex; gap:4px; opacity:0; transition:opacity .1s; } .row:hover .acts, .row .acts.show { opacity:1; }
+.meter { height:5px; border-radius:3px; background:var(--s0); overflow:hidden; } .meter i { display:block; height:100%; border-radius:3px; background:currentColor; }
+.kv { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; }
+.kv > div { background:var(--mantle); border-radius:8px; padding:7px 9px; }
+.kv .k { font-size:11px; color:var(--faint); } .kv .v { font:600 14px/1.3 "Noto Sans"; margin-top:2px; } .kv .v small { font-size:11px; color:var(--faint); font-weight:500; }
+.tabs { display:flex; gap:4px; padding:0 14px; }
+.tab { all:unset; cursor:pointer; flex:1; padding:7px 9px 6px; border-radius:9px; background:var(--mantle); display:flex; flex-direction:column; gap:3px; border:1px solid transparent; }
+.tab .tl { font-size:11px; color:var(--faint); display:flex; gap:5px; align-items:center; } .tab .tv { font:600 14px/1 "Noto Sans"; }
+.tab[aria-selected="true"] { border-color:color-mix(in srgb, var(--acc) 55%, transparent); background:color-mix(in srgb, var(--acc) 9%, var(--mantle)); }
+.chart { display:block; width:100%; }
+.cores { display:grid; grid-template-columns:repeat(16,1fr); gap:2px; }
+.cores i { height:10px; border-radius:2px; }
+.ptable { width:100%; border-collapse:collapse; font-size:12.5px; }
+.ptable th { font:600 10.5px/1 "Noto Sans"; text-transform:uppercase; letter-spacing:.05em; color:var(--faint); text-align:right; padding:4px 4px 6px; }
+.ptable th:first-child { text-align:left; } .ptable th.on { color:var(--acc); }
+.ptable td { padding:5px 4px; text-align:right; color:var(--sub); white-space:nowrap; } .ptable td:first-child { text-align:left; color:var(--text); max-width:190px; overflow:hidden; text-overflow:ellipsis; }
+.ptable td small { display:block; color:var(--faint); font-size:11px; } .ptable td.on { color:var(--text); font-weight:600; }
+.ptable tr:hover td { background:var(--s0); } .ptable tr td:first-child { border-radius:7px 0 0 7px; } .ptable tr td:last-child { border-radius:0 7px 7px 0; }
+.kill { opacity:0; } .ptable tr:hover .kill { opacity:1; }
+/* quick settings */
+.tiles { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+.tile { display:flex; align-items:stretch; border-radius:10px; background:var(--s0); overflow:hidden; min-height:44px; cursor:pointer; }
+.tile .a { flex:1; display:flex; align-items:center; gap:8px; padding:6px 9px; min-width:0; }
+.tile .a .g { font-size:17px; }
+.tile .lab { font-weight:600; font-size:12.5px; } .tile .sub { font-size:11px; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:110px; }
+.tile .b { width:26px; display:flex; align-items:center; justify-content:center; border-left:1px solid color-mix(in srgb, var(--crust) 40%, transparent); color:var(--sub); }
+.tile.on { background:var(--acc); color:var(--crust); } .tile.on .sub { color:color-mix(in srgb, var(--crust) 70%, transparent); } .tile.on .b { color:var(--crust); }
+.tile.exp { box-shadow:0 0 0 2px color-mix(in srgb, var(--text) 50%, transparent); }
+.sl { display:flex; align-items:center; gap:8px; margin:7px 0; }
+.sl .g { width:18px; text-align:center; color:var(--sub); }
+.sl .tail { width:128px; flex:none; font-size:11px; color:var(--faint); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.sl .tail .chip { max-width:100%; }
+.sl .val { width:34px; text-align:right; color:var(--sub); font-size:12px; }
+input[type=range] { -webkit-appearance:none; appearance:none; flex:1; height:16px; background:transparent; margin:0; cursor:pointer; --v:50%; }
+input[type=range]::-webkit-slider-runnable-track { height:6px; border-radius:3px; background:linear-gradient(to right, var(--acc) var(--v), var(--s0) var(--v)); }
+input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; width:14px; height:14px; border-radius:50%; background:var(--text); margin-top:-4px; box-shadow:0 0 0 3px var(--base); }
+input[type=range]::-moz-range-track { height:6px; border-radius:3px; background:var(--s0); }
+input[type=range]::-moz-range-progress { height:6px; border-radius:3px; background:var(--acc); }
+input[type=range]::-moz-range-thumb { width:14px; height:14px; border:0; border-radius:50%; background:var(--text); box-shadow:0 0 0 3px var(--base); }
+input[type=range].muted-sl::-webkit-slider-runnable-track { background:linear-gradient(to right, var(--ov) var(--v), var(--s0) var(--v)); }
+input[type=range].muted-sl::-moz-range-progress { background:var(--ov); }
+.expand { background:var(--mantle); border-radius:10px; padding:4px 10px 6px; margin:6px 0 2px; }
+.sig { font:normal 13px "CommitMono Nerd Font Mono"; color:var(--sub); }
+/* calendar */
+.calgrid { display:grid; grid-template-columns:repeat(7,30px); gap:3px; }
+.calgrid .h { font:600 10.5px/1 "Noto Sans"; color:var(--faint); text-align:center; padding-bottom:4px; }
+.calgrid .d { height:30px; border-radius:8px; display:flex; flex-direction:column; align-items:center; justify-content:center; font-size:12.5px; cursor:pointer; position:relative; }
+.calgrid .d:hover { background:var(--s0); } .calgrid .d.out { color:var(--ov); } .calgrid .d.today { color:var(--acc); background:var(--s0); font-weight:700; }
+.calgrid .d.sel { background:var(--acc); color:var(--crust); font-weight:700; }
+.calgrid .d .dots { position:absolute; bottom:3px; display:flex; gap:2px; } .calgrid .d .dots i { width:3px; height:3px; border-radius:50%; background:var(--c); }
+.ev { display:flex; gap:9px; padding:6px 0; position:relative; }
+.ev .bar_ { width:3px; border-radius:2px; background:var(--c); flex:none; }
+.ev .tm { width:44px; flex:none; color:var(--sub); font-size:12px; padding-top:1px; } .ev .tm small { display:block; color:var(--faint); font-size:11px; }
+.ev.past { opacity:.5; }
+.nowline { height:0; border-top:1.5px solid var(--red); position:relative; margin:3px 0; } .nowline::before { content:""; position:absolute; left:-3px; top:-4.5px; width:7px; height:7px; border-radius:50%; background:var(--red); }
+.nowline span { position:absolute; right:0; top:-8px; font-size:10.5px; color:var(--red); background:var(--base); padding-left:4px; }
+/* media */
+.art { width:68px; height:68px; border-radius:9px; flex:none; background:conic-gradient(from 210deg at 40% 60%, #f38ba8, #fab387, #cba6f7, #89b4fa, #f38ba8); position:relative; }
+.art::after { content:""; position:absolute; inset:0; border-radius:9px; background:radial-gradient(circle at 70% 30%, rgba(255,255,255,.35), transparent 50%); }
+.transport { display:flex; align-items:center; justify-content:center; gap:10px; margin-top:6px; }
+.tbtn { all:unset; cursor:pointer; width:32px; height:32px; border-radius:50%; display:flex; align-items:center; justify-content:center; } .tbtn:hover { background:var(--s0); }
+.tbtn .g { font-size:19px; } .tbtn.main { width:40px; height:40px; background:var(--acc); color:var(--crust); } .tbtn.main .g { font-size:22px; }
+/* notifications */
+.ngroup { background:var(--mantle); border-radius:10px; padding:8px 10px; margin-bottom:6px; }
+.ngroup.crit { box-shadow:inset 3px 0 0 var(--red); }
+.nh { display:flex; align-items:center; gap:7px; font-size:11.5px; color:var(--faint); }
+.nh .appi { width:16px; height:16px; border-radius:4px; background:var(--c); display:flex; align-items:center; justify-content:center; font:normal 10px "CommitMono Nerd Font Mono"; color:#fff; }
+.nsum { font-weight:600; margin-top:5px; } .nbody { color:var(--sub); font-size:12.5px; margin-top:1px; }
+.nact { display:flex; gap:5px; margin-top:7px; }
+.stack { margin-top:6px; padding-top:6px; border-top:1px dashed var(--s0); color:var(--faint); font-size:12px; }
+/* power */
+.countdown { height:4px; background:var(--s0); border-radius:2px; overflow:hidden; margin:8px 0 2px; } .countdown i { display:block; height:100%; background:var(--red); width:70%; transition:width 1s linear; }
+.confirm { background:color-mix(in srgb, var(--red) 10%, var(--mantle)); border-radius:10px; padding:9px 10px; margin:2px -4px 4px; }
+.kbd { font:600 10.5px/1 "CommitMono Nerd Font Mono"; border:1px solid var(--s1); border-bottom-width:2px; border-radius:4px; padding:1px 4px; color:var(--sub); }
+.field { display:flex; align-items:center; gap:7px; height:32px; padding:0 10px; border-radius:9px; background:var(--mantle); border:1px solid var(--acc); color:var(--faint); }
+.overflow-badge { font:600 11px "Noto Sans"; color:var(--sub); }
+
+/* gallery */
+.gallery { display:flex; flex-wrap:wrap; gap:26px; align-items:flex-start; padding:24px; border-radius:14px; border:1px solid #262637;
+  background:radial-gradient(900px 400px at 10% 100%, var(--wall-b), transparent 60%), radial-gradient(900px 500px at 90% 0%, var(--wall-a), transparent 60%), var(--crust); }
+.gallery figure { margin:0; } .gallery figcaption { font:500 12px "Noto Sans"; color:var(--sub); margin-top:8px; max-width:440px; }
+.anat { display:flex; gap:30px; flex-wrap:wrap; padding:22px; border-radius:14px; background:var(--crust); border:1px solid #262637; zoom:2; }
+.anat .lab { font:500 7px/1.3 "Noto Sans"; color:var(--faint); margin-top:5px; max-width:150px; }
+</style>
+</head>
+<body>
+<div class="page">
+
+<h1>cosmicbar, redesigned</h1>
+<p class="lede">Mockups for a cosmicbar that you take in at a glance and only look at closely when something changes. The current bar is quick to run and every popup is a working interface, but the bar itself is mostly a row of numbers you have to read. This redesign keeps the engine (push updates, in-process sampling, typed config) and changes three things: what a cell shows, how the cells are grouped, and how a popup behaves while you use it.</p>
+
+<div class="toolbar">
+  <span class="lbl">scenario</span>
+  <span class="seg" id="scen">
+    <button data-v="calm" aria-pressed="true">calm</button>
+    <button data-v="working">working</button>
+    <button data-v="alert">something's wrong</button>
+    <button data-v="narrow">laptop 1366</button>
+    <button data-v="latte">light palette</button>
+  </span>
+  <span class="lbl" style="margin-left:14px">zoom</span>
+  <span class="seg" id="zoom"><button data-v="fit" aria-pressed="true">fit</button><button data-v="1">1×</button><button data-v="1.5">1.5×</button><button data-v="2">2×</button></span>
+  <span class="seg"><button id="hintbtn">hint mode <span class="kbd">`</span></button></span>
+</div>
+<p class="hint">Click any cell to open its popup. Esc closes it, ← → move between cells, and <span class="kbd">`</span> shows the letter for each cell, so you can open any popup from the keyboard. The bar uses its real logical size: 24px tall on a 2304px-wide output, which is your 3840px panel at 1.67 scale.</p>
+
+<div class="stage-wrap bleed"><div class="stage" id="stage"></div></div>
+
+<h2>What changes, and why</h2>
+<div class="before bleed" style="display:flex;flex-direction:column;gap:18px">
+  <div><img src="../bar-strip.png" alt="current bar"><div class="caption">The current bar, as shown in the README.</div></div>
+  <div><div style="overflow:hidden;border-radius:6px"><div class="stage" id="mini" style="height:24px"></div></div><div class="caption">The same machine in the redesign (the "working" scenario).</div></div>
+</div>
+
+<table class="t" style="margin-top:20px">
+<tr><th>today</th><th>problem</th><th>redesign</th></tr>
+<tr><td>12 cells in the center</td><td>cpu, memory, gpu, workspaces, idle, date, time, network, bluetooth, updates, notifications and tray all sit in the middle, so the eye has no anchor and the edges stay empty.</td><td>The left side shows where you are (workspaces with their windows), the center shows when it is (date, time, next event), and the right side shows what the machine is doing and how it's set.</td></tr>
+<tr><td><code>42.4/60G 70%</code>, <code>62°C 100%</code></td><td>Every reading is a number you have to parse, and the gpu cell doesn't say which number is which. While training, gpu utilization sits at 100% and memory sits above the fixed 75% warning, so both cells are always loud and tell you nothing.</td><td>Readings are drawn as shapes, each with one number. The cpu cell shows a 2-minute sparkline. The memory cell is coloured by pressure stall (<code>/proc/pressure/memory</code>), not by percent used. The gpu cell shows VRAM headroom, which is what predicts an OOM, and adds utilization only when it drops below 90%. Temperatures appear only near the device's own slowdown limit.</td></tr>
+<tr><td>8 separate status cells</td><td>Changing Wi-Fi and then the audio output means opening two popups, one after the other.</td><td>One status island opens a single quick-settings panel, expanded to whichever glyph you clicked. The wheel and right-click on each glyph still act directly, without opening anything.</td></tr>
+<tr><td>workspaces ≠ taskbar</td><td>The workspace dots and the window icons are separate cells, so you can't tell which window is on which workspace.</td><td>One strip shows each workspace as a capsule holding its windows in column order. It caps at four icons and shows <code>+N</code> for the rest.</td></tr>
+<tr><td>widths jitter</td><td>Only cpu and memory reserve a fixed width. The gpu, volume, brightness, battery and bluetooth cells shift their neighbours whenever a value changes.</td><td>Every numeric cell uses tabular figures and a reserved width.</td></tr>
+<tr><td>actions close the popup</td><td>Network and power close their popup before the action finishes, so a failure only shows up later as a red cell.</td><td>Actions that stay inside the bar (join a network, toggle a radio, a power action) show pending, then the result, in the row that caused them. Actions that raise a window (a tray item, a notification's default action) still close the popup, so it doesn't cover the window.</td></tr>
+<tr><td>no keyboard</td><td>A popup opened from a keybind has no input serial, so it gets no grab and no keyboard focus (<code>bar.rs:192</code>). Popups have no key handling at all.</td><td>While a keybind-opened popup is up, the bar switches its keyboard interactivity to Exclusive and back afterwards. That makes Esc, the arrow keys and Enter work in every popup.</td></tr>
+<tr><td>no history</td><td>cpu, memory and gpu keep only their latest 2s sample, so a spike you missed is gone.</td><td>Ring buffers (90 samples, 3 minutes) on samplers that already run continuously. They feed the cell sparklines and the history chart. No new wakeups.</td></tr>
+<tr><td>power ignores your jobs</td><td>Reboot asks "Save your work" but doesn't know that three training runs would be killed.</td><td>The confirmation lists running mlq jobs and offers "when the queue drains". It never fires on its own. mlq's cancel uses the same confirm primitive instead of its own arm timer.</td></tr>
+</table>
+
+<h2>Principles</h2>
+<div class="grid3">
+  <div class="box"><h4>Shape before number</h4><p>A glance should tell you the trend and the level, and you read the number only if you need it. Sparklines and meters do that in 18 to 26px.</p></div>
+  <div class="box"><h4>Colour means trouble is coming</h4><p>A cell changes colour on signals that predict trouble: tasks stalling on memory, VRAM nearly full, a temperature near the device's slowdown limit. A high but healthy level stays neutral, so colour keeps its meaning during a long training run. The alert pulse plays twice, then stops.</p></div>
+  <div class="box"><h4>One popup structure</h4><p>Every popup has a header (what it is, its state, and the action that applies to all of it), an optional hero (chart, art or grid), rows, and a footer that hands off to a full app. Errors go in the header, not in a hover.</p></div>
+</div>
+
+<h3>Cell anatomy and attention levels (2×)</h3>
+<div class="anat" id="anat"></div>
+
+<h2>Popups</h2>
+<p>These are rendered statically so you can compare them side by side. Each one also opens from its cell in the bar above.</p>
+<div class="gallery bleed" id="gallery"></div>
+
+<h2>Interaction model</h2>
+<table class="t">
+<tr><th>input</th><th>on a cell</th><th>notes</th></tr>
+<tr><td>left click</td><td>open or close its popup</td><td>Same as today. Clicking another cell moves the open popup there instead of closing it.</td></tr>
+<tr><td>right click</td><td>the cell's verb: play/pause, mute, check updates, next brightness mode</td><td>Same as today. Inside the status island each glyph keeps its own verb, so the mic glyph mutes the mic and the volume glyph mutes the output.</td></tr>
+<tr><td>middle click</td><td>close a window (strip)</td><td>Same as the taskbar today.</td></tr>
+<tr><td>wheel</td><td>volume, brightness, workspace</td><td>Volume and brightness share one stepping policy: 5% per notch. DDC writes are coalesced and the slider shows "applying…" until the monitor confirms.</td></tr>
+<tr><td>keybind</td><td><code>cosmicbar toggle &lt;module&gt;</code> opens that popup with keyboard focus</td><td>The focus change is in phase 1. <code>cosmicbar toggle network</code> opens the status popup expanded to network.</td></tr>
+<tr><td>in a popup</td><td><span class="kbd">Esc</span> close · <span class="kbd">↑↓</span> rows · <span class="kbd">←→</span> tabs · <span class="kbd">Enter</span> act · <span class="kbd">/</span> filter lists</td><td>The focus ring is a 2px accent outline, shown only when focus came from the keyboard.</td></tr>
+<tr><td><code>cosmicbar hints</code> <span class="tag p4">later</span></td><td>a letter on each cell; the letter opens it</td><td>Uses the same Exclusive focus switch. It only helps if you don't already have a keybind for each popup you use.</td></tr>
+</table>
+
+<h2>How it maps onto the code</h2>
+<p>The order matters: the first phase fixes problems every cell has, and it makes the later phases cheaper to build. The group work in phase 3 is the largest piece and touches the popup model itself.</p>
+<table class="t">
+<tr><th>phase</th><th>work</th><th>where</th></tr>
+<tr><td>1 · foundation <span class="tag p1">do first</span></td><td>
+<b>Keyboard</b>: switch the bar surface to Exclusive keyboard interactivity while a keybind-opened popup is up, and back to OnDemand when it closes. Esc, arrow keys, Enter and a focus ring in <code>popup.rs</code>.<br>
+<b>Shared kit</b>: a palette-themed slider (replacing the stock COSMIC slider in volume, brightness and mpris), one <code>elide</code> (there are 10 copies, including in cosmicbar-mlq) and one <code>LABEL_WIDTH</code> (4 copies).<br>
+<b>Layout</b>: reserved widths for every numeric cell, visible hairlines between joined cells, and hairlines and separators snapped to whole physical pixels (1px logical is 1.67 physical at this scale, so it renders unevenly).<br>
+<b>Actions</b>: pending, then the result, in the row that caused it (network, power). One inline confirm primitive, shared by power and notifications, and exposed to extensions in phase 4.<br>
+<b>Errors</b>: in the popup header. Workspaces and taskbar IPC errors only reach the log today.</td>
+<td><code>bar.rs:400</code>, <code>bar.rs:192</code>, <code>popup.rs</code>, <code>theme.rs</code>, <code>bar.rs:749</code>, <code>power.rs:208</code>, <code>network.rs</code></td></tr>
+<tr><td>2 · glanceable <span class="tag p2">high value</span></td><td>
+<code>History&lt;f32, 90&gt;</code> ring buffers for cpu usage and temperature, memory used, and gpu utilization, VRAM and temperature (all sampled every 2s already). Power, clocks and fan are only read while the popup is open, so they get no history.<br>
+Read <code>/proc/pressure/{memory,cpu}</code> on the same tick for attention levels. Gpu thresholds come from the device's <code>slowdown_c</code>.<br>
+Meter and sparkline cells, the VRAM-first gpu cell, an updates count badge, and the bluetooth battery shown only at 35% or below.</td>
+<td><code>cpu.rs</code>, <code>memory.rs</code>, <code>gpu.rs:96</code>, new <code>history.rs</code></td></tr>
+<tr><td>3 · surfaces <span class="tag p3">the redesign</span></td><td>
+<b>Groups.</b> Modules share no trait; the <code>modules!</code> macro dispatches each <code>popup()</code>, which returns a whole <code>Card</code>, and popup state is one <code>Option&lt;ModuleId&gt;</code> (<code>mod.rs:246-330</code>). A group means: each member's popup split into a header and sections, the open popup tracked as a group plus an expanded member, and <code>subscription</code>/<code>fast_tick</code> checking membership. Status covers network, bluetooth, volume, brightness, DND, idle and updates. System covers cpu, memory and gpu.<br>
+<b>System popup</b>: tabs, the history chart with mlq job start and end marks, and one process table. Opening it turns on all three detail samplers (about 2k <code>/proc/&lt;pid&gt;/stat</code> reads every 2s), so only the visible tab's detail is sampled. A pid is mapped to its mlq job through <code>MLQ_JOB_ID</code> in <code>/proc/&lt;pid&gt;/environ</code>, because <code>origin.rs</code> stops at <code>mlqd.service</code>.<br>
+<b>Strip</b>: workspaces and taskbar merged, in column order, capped at four icons per workspace.<br>
+<b>Calendar</b>: calendar colour and location from the helper (all-day already works). Dots on days with events need a month-range query, not one day at a time.<br>
+<b>Media</b>: album art from <code>artUrl</code>, a raise-player button, and a progress hairline.<br>
+<b>Notifications</b>: grouping by app, and arrival times stamped by the bar (mako keeps none). DND with a duration, using a timer the bar owns: it writes the end time to its state file and clears an expired DND at startup. mako restores only the most recent dismissal, so the button says "restore latest".<br>
+<b>Power</b>: running mlq jobs listed in the confirmation, plus "when the queue drains" (wait for the running count to reach 0, with intake paused).</td>
+<td>new <code>modules/group.rs</code>, <code>mod.rs</code>, <code>bar.rs</code>, <code>workspaces.rs</code> + <code>taskbar.rs</code>, <code>bin/cosmicbar-calendar.rs</code>, <code>mpris.rs</code>, <code>notifications.rs</code>, <code>power.rs</code></td></tr>
+<tr><td>4 · reach <span class="tag p4">later</span></td><td>
+Priority-based overflow: on narrow outputs, low-priority cells fold into a <code>⋯</code> island instead of each region getting a horizontal scrollbar.<br>
+Extension protocol v2: slider, toggle, sparkline, confirm, several actions per row, cell click/scroll/right verbs, and the <code>blue</code>/<code>mauve</code>/<code>teal</code> roles. Negotiated with a <code>{"hello":{"protocol":2}}</code> line, so v1 extensions keep working. cosmicbar-mlq then shows per-job VRAM and cpu, read from NVML and <code>/proc</code>.<br>
+Hint mode.</td>
+<td><code>regions.rs</code>, <code>control.rs</code>, <code>extension.rs</code>, <code>modules/extension.rs</code>, <code>bin/cosmicbar-mlq.rs</code></td></tr>
+</table>
+
+<h3>Config after the redesign</h3>
+<pre class="code">left   = ["launcher", "workspaces"]          # workspaces now draws its windows (taskbar_in_workspaces = true)
+center = ["clock"]                           # date + time + next event; "date" and "time" still work alone
+right  = ["extension:mlq", "mpris", "group:system", "tray", "group:status", "power"]
+
+[groups.system]
+members = ["cpu", "memory", "gpu"]
+
+[groups.status]
+members = ["updates", "notifications", "network", "bluetooth", "volume", "brightness", "battery", "idle_inhibitor"]
+overflow_priority = 2                        # folds after tray, before clock</pre>
+
+<h3>Performance budget (predictions to check with <code>examples/measure-bar.rs</code>)</h3>
+<ul>
+<li><b>CPU at idle: still about 0.3%.</b> Cell sparklines redraw on the 2s tick that already runs, and PSI is two small reads on that tick. The history chart only redraws while its popup is open.</li>
+<li><b>CPU with the system popup open</b> is higher than today's single cpu popup if it samples all three tabs. Sampling only the visible tab keeps it at today's cost.</li>
+<li><b>RSS: under 1 MB extra.</b> Six ring buffers of 90 f32s is about 2 KB. Album art is decoded once, capped at 128px, and cached.</li>
+<li><b>The one new background cost</b> is the next-event chip, which needs an Evolution Data Server view to stay alive. Today the calendar helper only runs while its popup is open, so this should be opt-in (<code>next_event = true</code>).</li>
+</ul>
+
+<h3>Decisions that are yours</h3>
+<ul>
+<li><b>Media privacy.</b> The cell names the player instead of the track on purpose. The mockup keeps that and adds a progress hairline. A <code>mpris_label = "track"</code> option would let you opt in to showing the track.</li>
+<li><b>Next-event chip.</b> It's worth one background EDS view only if you live in your calendar.</li>
+<li><b>Default layout.</b> Ship the grouped layout as the new default, or keep today's flat layout and document groups as an option.</li>
+<li><b>Where to start.</b> Phase 1 and phase 2 stand on their own and change every cell. Groups are the biggest change to the architecture, so they're worth starting only once you like the mockups.</li>
+</ul>
+</div>
+
+<script>
+/* ======================= data ======================= */
+const G = {cpu:'f035b',mem:'f061a',gpu:'f08ae',therm:'f050f',thermA:'f0e01',wifi4:'f0928',wifi2:'f0922',wifiAlert:'f092b',bt:'f00af',btc:'f00b1',btoff:'f00b2',
+  vol:'f057e',volm:'f0580',head:'f02cb',headset:'f02ce',mic:'f036c',micoff:'f036d',bri:'f00df',bat:'f0079',bat70:'f0080',batch:'f0084',bell:'f009a',bellb:'f116b',belloff:'f009b',
+  upd:'f03d4',power:'f0425',lock:'f033e',logout:'f0343',sleep:'f04b2',hib:'f0717',reboot:'f0709',play:'f040a',pause:'f03e4',next:'f04ad',prev:'f04ae',music:'f075a',
+  cal:'f00ed',chevR:'f0142',chevL:'f0141',chevD:'f0140',close:'f0156',cog:'f0493',eye:'f0208',eyeoff:'f0209',coffee:'f0176',moon:'f0594',vpn:'f0582',flask:'f0093',
+  eth:'f0200',term:'f018d',folder:'f024b',web:'f059f',apps:'f003b',search:'f0349',check:'f012c',alert:'f0026',alertc:'f0028',fan:'f0210',flash:'f0241',refresh:'f0450',
+  shuffle:'f049f',repeat:'f0456',popout:'f03cc',dots:'f01d8',chart:'f012a',pin:'f0403',swap:'f04e1',radioOn:'f043e',radioOff:'f043d',plus:'f0415',pencil:'f03eb',
+  speaker:'f04c3',cancel:'f073a',lockS:'f099d',mlq:'f1049',cachy:'f385',monitor:'f0379',clock:'f0150',map:'f034e',video:'f0567',kb:'f030c'};
+const g=(k,cls='')=>`<i class="g ${cls}">${String.fromCodePoint(parseInt(G[k]||k,16))}</i>`;
+
+function series(seed, n, base, amp, drift=0){ let s=seed, v=base, out=[]; for(let i=0;i<n;i++){ s=(s*9301+49297)%233280; const r=s/233280-.5; v=Math.max(1,Math.min(99, v + r*amp + drift)); out.push(v);} return out; }
+const APPS = { helium:{c:'#4c6ef5',g:'web'}, kitty:{c:'#3d3d52',g:'term'}, code:{c:'#2f80ed',g:'f0a1e'}, obsidian:{c:'#7c3aed',g:'f0c09'}, files:{c:'#d4883a',g:'folder'}, monitor:{c:'#2b8a3e',g:'chart'}, steam:{c:'#1b2838',g:'f04d3'} };
+
+const base = {
+  width:2304, palette:'mocha',
+  ws:[ {n:1, apps:['helium','helium'], focus:true, fapp:1}, {n:2, apps:['kitty','kitty','code']}, {n:3, apps:['obsidian']}, {n:4, apps:[]}, {n:5, apps:['monitor']} ],
+  title:'cosmicbar redesign — Helium',
+  date:'Mon 30 Nov', time:'12:26', event:null,
+  mlq:null, media:{player:'Helium', playing:false, p:.3},
+  cpu:{v:7, s:series(3,60,8,6), t:61}, mem:{v:65, used:39.4, tot:60, psi:0}, gpu:{v:4, t:42, slow:93, vram:2.1, s:series(9,60,5,5)},
+  tray:[{c:'#5865f2',g:'f066f'},{c:'#26a269',g:'f0b8a'}],
+  st:{upd:0, updErr:false, notif:0, crit:false, net:'wifi4', netText:'', bt:{on:true, n:1, bat:72}, vol:56, out:'head', mic:'off', bri:49, idle:false, dnd:false},
+  overflow:false
+};
+const S = {
+  calm: structuredClone(base),
+  working: Object.assign(structuredClone(base), {
+    event:{t:'standup', in:'14m'}, mlq:{name:'dense-axial-v2', more:2, el:'6m', p:.42},
+    media:{player:'Helium', playing:true, p:.38}, title:'train.py — ~/r/lejepa — kitty',
+    ws:[ {n:1, apps:['helium','helium','helium','files','helium','obsidian']}, {n:2, apps:['kitty','kitty','code'], focus:true, fapp:0}, {n:3, apps:['obsidian']}, {n:4, apps:['steam'], urgent:0}, {n:5, apps:['monitor']} ],
+    cpu:{v:51, s:series(4,60,45,18,.15), t:78}, mem:{v:84, used:50.4, tot:60, psi:.3}, gpu:{v:100, t:68, slow:93, vram:16.4, s:series(7,60,96,4)},
+    st:{upd:12, updErr:false, notif:3, crit:false, net:'wifi4', netText:'', bt:{on:true, n:1, bat:30}, vol:56, out:'head', mic:'off', bri:49, idle:true, dnd:false},
+  }),
+  alert: Object.assign(structuredClone(base), {
+    mlq:{lost:1}, media:{player:'Helium', playing:false, p:.38},
+    cpu:{v:93, s:series(5,60,70,10,.4), t:92}, mem:{v:91, used:54.6, tot:60, psi:21}, gpu:{v:100, t:88, slow:93, vram:30.9, s:series(8,60,97,3)},
+    st:{upd:0, updErr:true, notif:2, crit:true, net:'wifiAlert', netText:'no internet', bt:{on:true, n:1, bat:12}, vol:56, out:'head', mic:'on', bri:49, idle:false, dnd:false},
+  }),
+};
+S.narrow = Object.assign(structuredClone(S.working), {width:1366, overflow:true});
+S.latte = Object.assign(structuredClone(base), {palette:'latte'});
+
+/* ======================= bar cells ======================= */
+function sparkSVG(s, w=26, h=12, color='currentColor', fill=true){
+  const n=s.length, max=100; let d='';
+  s.forEach((v,i)=>{ const x=(i/(n-1))*w, y=h-1-(v/max)*(h-2); d+=(i?'L':'M')+x.toFixed(1)+','+y.toFixed(1); });
+  return `<svg class="spark" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">${fill?`<path d="${d}L${w},${h}L0,${h}Z" fill="${color}" opacity=".22"/>`:''}<path d="${d}" fill="none" stroke="${color}" stroke-width="1.3" stroke-linejoin="round"/></svg>`;
+}
+const lvl=(v,warn=75,crit=90)=> v>=crit?'c-red':v>=warn?'c-yellow':'';
+function ring(p, color='var(--green)'){ const r=5, c=2*Math.PI*r; return `<svg class="ring" width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="${r}" fill="none" stroke="var(--s0)" stroke-width="2"/><circle cx="7" cy="7" r="${r}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-dasharray="${c*p} ${c}" transform="rotate(-90 7 7)"/></svg>`; }
+let hintN=0; const HK='asdfgqwertzxcvbyuiop'; const hintMap={};
+function cell(pop, sec, inner, cls='', title=''){ const k=HK[hintN++]; hintMap[k]=[pop,sec]; return `<button class="cell ${cls}" data-pop="${pop}" data-sec="${sec||''}" title="${title}"><span class="hintk">${k}</span>${inner}</button>`; }
+const island=(cells, cls='')=>`<div class="island ${cls}">${cells.filter(Boolean).join('<span class="sep"></span>')}</div>`;
+
+function barHTML(st){
+  hintN=0;
+  const L=[], C=[], R=[];
+  L.push(island([cell('launcher','',`<span class="c-acc">${g('cachy')}</span>`,'tight')],'flat'));
+  // workspace strip
+  const wsHTML = st.ws.map(w=>{
+    if(!w.apps.length) return `<span class="ws empty" title="workspace ${w.n}"><span class="dot"></span></span>`;
+    const shown=w.apps.slice(0,4), extra=w.apps.length-shown.length;
+    return `<span class="ws ${w.focus?'focus':''}" title="workspace ${w.n} · ${w.apps.length} windows, in column order"><span class="n">${w.n}</span>${shown.map((a,i)=>`<span class="app ${w.focus&&w.fapp===i?'focus':''} ${w.urgent===i?'urgent':''}" style="--c:${APPS[a].c}">${g(APPS[a].g)}</span>`).join('')}${extra>0?`<span class="faint" style="font-size:11px;padding-left:1px">+${extra}</span>`:''}</span>`;
+  }).join('');
+  L.push(`<div class="island" style="padding:0 3px;gap:2px">${cell('windows','',`<span style="display:inline-flex;gap:3px;align-items:center">${wsHTML}</span>`,'tight')}</div>`);
+  if(st.width>1600) L.push(`<span class="title">${st.title}</span>`);
+  // center
+  const cc=[cell('calendar','',`<span class="muted light">${st.date}</span><span>${st.time}</span>`)];
+  if(st.event) cc.push(cell('calendar','next',`${g('cal','sm')}${st.overflow?'':`<span>${st.event.t}</span>`}<span class="light" style="opacity:.8">${st.event.in}</span>`,'chipcell'));
+  C.push(island(cc));
+  // right: activity
+  if(st.mlq){
+    if(st.mlq.lost) R.push(island([cell('mlq','',`<span class="c-peach">${g('mlq')}</span><span class="c-peach">1 lost</span>`)],'flat'));
+    else if(st.overflow) R.push(island([cell('mlq','',`${ring(st.mlq.p)}<span class="c-green">${st.mlq.more+1} running</span>`)],'flat'));
+    else R.push(island([cell('mlq','',`${ring(st.mlq.p)}<span class="c-green">${st.mlq.name}</span><span class="muted light">+${st.mlq.more} · ${st.mlq.el}</span>`)],'flat'));
+  }
+  if(st.media && !st.overflow){
+    const m=st.media;
+    R.push(island([cell('media','',`<span class="${m.playing?'c-green':'ov'}">${g(m.playing?'play':'pause','sm')}</span><span class="${m.playing?'':'ov'}">${m.player}</span>${m.playing?`<span class="hair"><i style="width:${m.p*100}%"></i></span>`:''}`)],'flat'));
+  }
+  // system group
+  const cpuT = st.cpu.t>=85 ? `<span class="${st.cpu.t>=90?'c-red':'c-yellow'}">${st.cpu.t}°</span>`:'';
+  const gpuT = st.gpu.t>=st.gpu.slow-10 ? `<span class="${st.gpu.t>=st.gpu.slow?'c-red':'c-yellow'}">${st.gpu.t}°</span>`:'';
+  const memL = st.mem.psi>=10?'c-red':st.mem.psi>=2?'c-yellow':'';   // pressure stall, not percent used
+  const vramF = st.gpu.vram/31.8, vramL = vramF>=.95?'c-red':vramF>=.85?'c-yellow':'';
+  const sys=[
+    cell('system','cpu',`<span class="faint">${g('cpu','sm')}</span><span class="${lvl(st.cpu.v)}" style="display:inline-flex">${sparkSVG(st.cpu.s,24,12)}</span><span class="num ${lvl(st.cpu.v)}" style="width:28px">${st.cpu.v}%</span>${cpuT}`, st.cpu.t>=90?'alert-pulse':''),
+    cell('system','mem',`<span class="faint">${g('mem','sm')}</span><span class="mbar ${memL||'c-mauve'}"><i style="width:${st.mem.v}%"></i></span><span class="num ${memL}" style="width:30px">${Math.round(st.mem.used)}G</span>`),
+    cell('system','gpu',`<span class="faint">${g('gpu','sm')}</span><span class="mbar ${vramL||'c-mauve'}"><i style="width:${vramF*100}%"></i></span><span class="num ${vramL}" style="width:38px">${st.gpu.vram}G</span>${st.gpu.v<90?`<span class="faint light">${st.gpu.v}%</span>`:''}${gpuT}`),
+  ];
+  if(!st.overflow) R.push(island(sys));
+  else R.push(island([cell('system','cpu',`<span class="${lvl(st.cpu.v)}" style="display:inline-flex">${sparkSVG(st.cpu.s,20,12)}</span><span class="mbar c-mauve"><i style="width:${st.mem.v}%"></i></span><span class="mbar ${vramL||'c-mauve'}"><i style="width:${vramF*100}%"></i></span>`)]));
+  // tray
+  if(!st.overflow) R.push(island([cell('tray','',st.tray.map(t=>`<span class="app" style="--c:${t.c};opacity:.9">${g(t.g)}</span>`).join('')+`<span class="faint">${g('chevD','sm')}</span>`,'tight')]));
+  // status group
+  const s=st.st, parts=[];
+  if(s.updErr) parts.push(cell('qs','updates',`<span class="c-red">${g('alertc','sm')}</span>`,'tight','update check failed'));
+  else if(s.upd) parts.push(cell('qs','updates',`${g('upd','sm')}<span class="badge ${s.upd>=25?'yellow':''}">${s.upd}</span>`,'tight'));
+  parts.push(cell('notif','',s.notif?`<span class="${s.crit?'c-red':'c-acc'}">${g('bellb','sm')}</span><span class="badge ${s.crit?'red':''}">${s.notif}</span>`:`<span class="faint">${g(s.dnd?'belloff':'bell','sm')}</span>`,'tight'));
+  if(s.idle) parts.push(cell('qs','idle',`<span class="c-acc">${g('coffee','sm')}</span>`,'tight','staying awake'));
+  parts.push(cell('qs','net',`<span class="${s.netText?'c-yellow':''}">${g(s.net,'sm')}</span>${s.netText?`<span class="c-yellow light">${s.netText}</span>`:''}`,'tight'));
+  const btLow = s.bt.bat<=35;
+  parts.push(cell('qs','bt',`<span class="${s.bt.n?'':'faint'}">${g(s.bt.n?'btc':'bt','sm')}</span>${btLow?`<span class="${s.bt.bat<=20?'c-red':'c-yellow'}">${s.bt.bat}%</span>`:''}`,'tight'+(s.bt.bat<=20?' alert-pulse':'')));
+  parts.push(cell('qs','mic',s.mic==='off'?`<span class="faint">${g('micoff')}</span>`:`<span class="c-peach">${g('mic')}</span>`,'tight','right-click: mute mic'));
+  parts.push(cell('qs','audio',`${g(s.out)}<span class="num" style="width:20px">${s.vol}</span>`,'tight','wheel: volume · right-click: mute'));
+  parts.push(cell('qs','bri',`${g('bri')}<span class="num" style="width:20px">${s.bri}</span>`,'tight','wheel: brightness · right-click: next mode'));
+  if(st.overflow) parts.splice(0,0,cell('overflow','',`<span class="faint">${g('dots','sm')}</span><span class="overflow-badge">3</span>`,'tight','media · tray · updates'));
+  R.push(`<div class="island" style="padding:0 3px">${parts.join('')}</div>`);
+  R.push(island([cell('power','',g('power','sm'),'tight')],'flat'));
+  return `<div class="region left">${L.join('')}</div><div class="region center">${C.join('')}</div><div class="region right">${R.join('')}</div>`;
+}
+
+/* ======================= popups ======================= */
+const H=(t,s,r='')=>`<div class="ch"><div><div class="t">${t}</div>${s?`<div class="s">${s}</div>`:''}</div><div class="r">${r}</div></div>`;
+function chartSVG(lines, w=410, h=110, opts={}){
+  const pad={l:26,r:4,t:6,b:16}; const iw=w-pad.l-pad.r, ih=h-pad.t-pad.b;
+  let out=`<svg class="chart" viewBox="0 0 ${w} ${h}" height="${h}">`;
+  [0,50,100].forEach(v=>{ const y=pad.t+ih-(v/100)*ih; out+=`<line x1="${pad.l}" x2="${w-pad.r}" y1="${y}" y2="${y}" stroke="var(--s0)" stroke-width="1" ${v?'stroke-dasharray="2 3"':''}/><text x="${pad.l-5}" y="${y+3}" font-size="9" text-anchor="end" fill="var(--faint)">${v}${opts.unit||'%'}</text>`; });
+  ['3m','2m','1m','now'].forEach((t,i)=>{ out+=`<text x="${pad.l+iw*(i/3)}" y="${h-3}" font-size="9" fill="var(--faint)" text-anchor="${i===0?'start':i===3?'end':'middle'}">${t}</text>`; });
+  lines.forEach(L=>{ const n=L.s.length; let d=''; L.s.forEach((v,i)=>{ const x=pad.l+(i/(n-1))*iw, y=pad.t+ih-(Math.min(v,100)/100)*ih; d+=(i?'L':'M')+x.toFixed(1)+','+y.toFixed(1); });
+    if(L.fill) out+=`<path d="${d}L${pad.l+iw},${pad.t+ih}L${pad.l},${pad.t+ih}Z" fill="${L.c}" opacity=".16"/>`;
+    out+=`<path d="${d}" fill="none" stroke="${L.c}" stroke-width="${L.w||1.5}" ${L.dash?'stroke-dasharray="3 3"':''} stroke-linejoin="round"/>`; });
+  (opts.events||[]).forEach(e=>{ const x=pad.l+iw*e.at; out+=`<line x1="${x}" x2="${x}" y1="${pad.t}" y2="${pad.t+ih}" stroke="${e.c}" stroke-opacity=".7" stroke-dasharray="1 2"/><rect x="${x-1}" y="${pad.t+ih-12}" width="${e.label.length*5+8}" height="11" rx="3" fill="var(--base)"/><text x="${x+3}" y="${pad.t+ih-3.5}" font-size="8.5" fill="${e.c}">${e.label}</text>`; });
+  if(opts.mark){ const x=pad.l+iw*opts.mark; out+=`<line x1="${x}" x2="${x}" y1="${pad.t}" y2="${pad.t+ih}" stroke="var(--text)" stroke-opacity=".35"/><rect x="${x+4}" y="${pad.t+2}" width="96" height="30" rx="5" fill="var(--mantle)" stroke="var(--s1)"/><text x="${x+10}" y="${pad.t+14}" font-size="9.5" fill="var(--text)">${opts.markA}</text><text x="${x+10}" y="${pad.t+26}" font-size="9" fill="var(--faint)">${opts.markB}</text>`; }
+  return out+'</svg>';
+}
+function popSystem(st, tab='gpu'){
+  const tabs=[['cpu','cpu',`${st.cpu.v}%`,st.cpu.s,'var(--blue)'],['mem','memory',`${st.mem.used} / ${st.mem.tot}G`,series(11,60,st.mem.v,2),'var(--mauve)'],['gpu','gpu',`${st.gpu.v}%`,st.gpu.s,'var(--green)']];
+  const T=tabs.map(([k,l,v,s,c])=>`<button class="tab" role="tab" aria-selected="${k===tab}" data-tab="${k}"><span class="tl">${g(k==='mem'?'mem':k,'sm')}${l}<span style="margin-left:auto;color:${c}">${sparkSVG(s,36,10,c,false)}</span></span><span class="tv">${v}</span></button>`).join('');
+  let hero='', kv='', sortCol=tab;
+  if(tab==='gpu'){
+    hero=chartSVG([{s:st.gpu.s,c:'var(--green)',fill:true},{s:series(21,90,st.gpu.vram/31.8*100,1.5),c:'var(--mauve)'},{s:series(22,90,st.gpu.t,1.2),c:'var(--peach)',dash:true,w:1.2}],410,110,{mark:.55,markA:'1m 21s ago',markB:'util 100% · 64°C',events:[{at:.22,c:'var(--red)',label:'kda8 ended'},{at:.78,c:'var(--green)',label:'#9192 started'}]});
+    kv=`<div class="kv"><div><div class="k">temperature</div><div class="v ${st.gpu.t>=88?'c-red':''}">${st.gpu.t}° <small>/ 93° slowdown</small></div></div><div><div class="k">vram</div><div class="v c-mauve">${st.gpu.vram} <small>/ 31.8 GiB</small></div></div><div><div class="k">power</div><div class="v c-peach">486 <small>/ 575 W</small></div></div><div><div class="k">sm clock</div><div class="v">2775 <small>MHz</small></div></div><div><div class="k">memory bus</div><div class="v">74<small>%</small></div></div><div><div class="k">fan</div><div class="v">41<small>%</small></div></div></div>`;
+  } else if(tab==='cpu'){
+    hero=chartSVG([{s:series(4,90,st.cpu.v,14),c:'var(--blue)',fill:true},{s:series(31,90,st.cpu.t,2),c:'var(--peach)',dash:true,w:1.2}],410,110);
+    const cores=series(13,32,st.cpu.v,60).map(v=>`<i style="background:color-mix(in srgb, ${v>90?'var(--red)':v>75?'var(--yellow)':'var(--blue)'} ${20+v*.8}%, var(--mantle))" title="${v.toFixed(0)}%"></i>`).join('');
+    kv=`<div class="sec">32 threads <span class="x faint">Ryzen 9 9950X3D · 4.71 GHz avg · 5.52 peak</span></div><div class="cores">${cores}</div><div class="kv" style="margin-top:8px"><div><div class="k">package</div><div class="v ${st.cpu.t>=90?'c-red':''}">${st.cpu.t}°<small> Tctl</small></div></div><div><div class="k">load 1 · 5 · 15</div><div class="v">8.2 <small>6.9 · 5.1</small></div></div><div><div class="k">runnable</div><div class="v">11 <small>/ 1843</small></div></div></div>`;
+  } else {
+    hero=chartSVG([{s:series(11,90,st.mem.v,2),c:'var(--mauve)',fill:true},{s:series(12,90,14,1),c:'var(--blue)',w:1.2}],410,110);
+    kv=`<div style="display:flex;height:10px;border-radius:5px;overflow:hidden;margin:4px 0 6px"><i style="width:58%;background:var(--mauve)"></i><i style="width:7%;background:var(--teal)"></i><i style="width:14%;background:var(--blue)"></i><i style="flex:1;background:var(--s0)"></i></div>
+    <div style="display:flex;gap:14px;font-size:11.5px;color:var(--sub)"><span><b class="c-mauve">■</b> apps 34.8G</span><span><b class="c-teal">■</b> shared 4.1G</span><span><b class="c-blue">■</b> cache 8.6G</span><span><b class="faint">■</b> free 12.5G</span><span style="margin-left:auto">swap 0 · zswap 0</span></div>`;
+  }
+  const procs=[['python','lejepa · mlq #9186','41.2','13.1G','12.7G'],['helium','42 tabs','6.3','6.8G','661M'],['orca-ide','~/r/orca','3.1','2.4G','809M'],['kitty','8 windows','0.8','412M','149M'],['cosmicbar','—','0.2','59M','—']];
+  const sortIdx={cpu:2,mem:3,gpu:4}[sortCol];
+  const P=procs.map(p=>`<tr><td>${p[0]}<small>${p[1]}</small></td>${[2,3,4].map(i=>`<td class="${i===sortIdx?'on':''}">${p[i]}${i===2?'%':''}</td>`).join('')}<td style="width:28px"><button class="chip icon ghost kill" title="end process (asks first)">${g('close')}</button></td></tr>`).join('');
+  return `<div class="card" style="width:440px" data-kind="system">
+  ${H('System', `${st.gpu.v===100?'gpu-bound':'idle'} · 3 min of history · ${st.mem.psi>=10?'<span class="c-red">memory pressure '+st.mem.psi+'%</span>':'no memory pressure'}`, `<button class="chip ghost">${g('popout')} Resources</button>`)}
+  <div class="tabs" role="tablist">${T}</div>
+  <div class="cb" style="padding-top:10px">${hero}<div style="margin-top:8px">${kv}</div>
+  <div class="sec">processes <span class="x faint">sorted by ${({cpu:'cpu',mem:'memory',gpu:'vram'})[sortCol]}</span></div>
+  <table class="ptable"><tr><th>name</th><th class="${sortCol==='cpu'?'on':''}">cpu</th><th class="${sortCol==='mem'?'on':''}">rss</th><th class="${sortCol==='gpu'?'on':''}">vram</th><th></th></tr>${P}</table></div></div>`;
+}
+function popQS(st, sec='audio'){
+  const s=st.st;
+  const tile=(k,ic,lab,sub,on)=>`<div class="tile ${on?'on':''} ${sec===k?'exp':''}" data-sec="${k}"><div class="a">${g(ic)}<div style="min-width:0"><div class="lab">${lab}</div><div class="sub">${sub}</div></div></div><div class="b">${g(sec===k?'chevD':'chevR','sm')}</div></div>`;
+  const tiles=`<div class="tiles">
+    ${tile('net', s.netText?'wifiAlert':'wifi4','Wi-Fi', s.netText?'home-5G · no internet':'home-5G · 866 Mb/s', true)}
+    ${tile('bt','btc','Bluetooth', `WH-1000XM5 · ${s.bt.bat}%`, true)}
+    ${tile('dnd','moon','Do not disturb', s.dnd?'until 18:00':'off', s.dnd)}
+    ${tile('idle','coffee','Stay awake', s.idle?'blocking sleep':'off', s.idle)}
+</div>`;
+  const rng=(v,cls='')=>`<input type="range" min="0" max="100" value="${v}" style="--v:${v}%" class="${cls}">`;
+  let exp='';
+  if(sec==='net') exp=`<div class="expand"><div class="sec" style="margin-top:6px">networks <span class="x"><button class="chip ghost icon">${g('refresh','sm')}</button></span></div>
+    ${[['home-5G','f0928','connected · 5 GHz · wpa3',1],['home-2.4','f0925','saved · 2.4 GHz',0],['Pixel 9','f0922','hotspot · wpa2',0],['neighbor-net','f091f','wpa2',0]].map(([n,ic,d,a],i)=>`<div class="row press"><span class="sig ${a?'c-green':''}">${String.fromCodePoint(parseInt(ic,16))}</span><div class="main"><div class="l1 ${a?'c-green':''}">${n}</div><div class="l2">${d}</div></div>${i===2?`<span class="end c-peach">connecting…</span>`:a?`<span class="end">${g('check','sm')}</span>`:''}</div>`).join('')}
+    <div class="faint" style="font-size:11.5px;margin:4px 0 2px">ipv4 192.168.1.42 · ↓ 4.1 MB/s ↑ 220 KB/s</div></div>`;
+  if(sec==='bt') exp=`<div class="expand"><div class="sec" style="margin-top:6px">devices <span class="x"><button class="chip ghost">scan</button></span></div>
+    <div class="row press"><span class="sig c-green">${g('headset')}</span><div class="main"><div class="l1">WH-1000XM5</div><div class="l2"><span class="${s.bt.bat<=20?'c-red':s.bt.bat<=35?'c-yellow':''}">${s.bt.bat}% battery</span> · audio output</div></div><button class="chip danger">disconnect</button></div>
+    <div class="row press"><span class="sig">${g('f097b')}</span><div class="main"><div class="l1">MX Keys</div><div class="l2">paired · 80%</div></div><button class="chip">connect</button></div></div>`;
+  if(sec==='audio') exp=`<div class="expand"><div class="sec" style="margin-top:6px">apps</div>
+    ${[['Helium','YouTube — Lecture 12',72],['Spotify','paused',40],['Discord','voice',90]].map(([a,t,v])=>`<div class="sl"><span class="g sm">${g('speaker')}</span><div style="width:92px;min-width:92px"><div style="font-size:12px">${a}</div><div style="font-size:10.5px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${t}</div></div>${rng(v)}<span class="val">${v}</span></div>`).join('')}</div>`;
+  if(sec==='updates') exp=`<div class="expand"><div class="sec" style="margin-top:6px">updates <span class="x faint">${s.updErr?'':'checked 12:02'}</span></div>
+    ${s.updErr?`<div class="row"><span class="c-red">${g('alertc')}</span><div class="main"><div class="l1 c-red">check failed</div><div class="l2">checkupdates: cannot reach mirror (exit 1)</div></div><button class="chip">retry</button></div>`:
+    `${[['linux-cachyos','6.17.9 → 6.17.10','core'],['mesa','25.2.6 → 25.2.7','extra'],['helium-browser-bin','0.6.4 → 0.6.5','aur']].map(([n,v,r])=>`<div class="row"><div class="main"><div class="l1">${n}</div><div class="l2">${v}</div></div><span class="end faint">${r}</span></div>`).join('')}<div class="faint" style="font-size:11.5px">+9 more</div>`}</div>`;
+  const sliders=`
+   <div class="sl"><span class="g">${g(s.out)}</span>${rng(s.vol)}<span class="val">${s.vol}</span><span class="tail"><button class="chip ghost">WH-1000XM5 ${g('chevD','sm')}</button></span></div>
+   <div class="sl"><span class="g ${s.mic==='off'?'':'c-peach'}">${g(s.mic==='off'?'micoff':'mic')}</span>${rng(98,s.mic==='off'?'muted-sl':'')}<span class="val ${s.mic==='off'?'faint':''}">${s.mic==='off'?'muted':'98'}</span><span class="tail"><button class="chip ghost">Yeti ${g('chevD','sm')}</button></span></div>
+   <div class="sl"><span class="g">${g('bri')}</span>${rng(s.bri)}<span class="val">${s.bri}</span><span class="tail" style="padding-left:9px">DP-1 · panel</span></div>
+   <div class="sl"><span class="g">${g('monitor')}</span>${rng(62)}<span class="val">62</span><span class="tail" style="padding-left:9px">DP-2 · <span class="c-peach">applying…</span></span></div>
+   <div style="display:flex;gap:5px;align-items:center;padding-left:26px;margin-top:2px"><span class="faint" style="font-size:11px;margin-right:2px">modes</span><button class="chip ghost" style="height:20px">day</button><button class="chip acc" style="height:20px">evening</button><button class="chip ghost" style="height:20px">film</button><button class="chip ghost icon" style="height:20px">${g('plus','sm')}</button></div>`;
+  return `<div class="card" style="width:380px" data-kind="qs">
+   <div class="cb" style="padding-top:12px">${tiles}${['net','bt'].includes(sec)?exp:''}
+   <div style="margin-top:8px">${sliders}</div>${['audio','updates'].includes(sec)?exp:''}</div>
+   <div class="cf"><span class="grow">${s.updErr?'<span class="c-red">update check failed</span>':s.upd?`${s.upd} updates · 3 aur`:'up to date'}</span>${s.upd&&!s.updErr?`<button class="chip acc">update</button>`:''}<button class="chip ghost icon" title="settings">${g('cog','sm')}</button></div></div>`;
+}
+function popCal(st){
+  const head=['M','T','W','T','F','S','S'].map(d=>`<div class="h">${d}</div>`).join('');
+  const evDays={3:['var(--blue)'],5:['var(--blue)','var(--green)'],11:['var(--mauve)'],17:['var(--blue)'],19:['var(--peach)'],24:['var(--blue)','var(--mauve)'],30:['var(--blue)','var(--green)','var(--peach)']};
+  let days=''; const startPad=5; // Nov 2026 starts Sunday -> Mon-based offset 6; use 6
+  for(let i=0;i<6;i++) days+=`<div class="d out">${26+i}</div>`;
+  for(let d=1; d<=30; d++) days+=`<div class="d ${d===30?'sel today':''}">${d}${evDays[d]?`<span class="dots">${evDays[d].map(c=>`<i style="--c:${d===30?'var(--crust)':c}"></i>`).join('')}</span>`:''}</div>`;
+  for(let d=1; d<=6; d++) days+=`<div class="d out">${d}</div>`;
+  const evs=`
+   <div class="ev past"><div class="tm">09:00<small>30m</small></div><div class="bar_" style="--c:var(--green)"></div><div><div>Gym</div><div class="faint" style="font-size:11.5px">Personal</div></div></div>
+   <div class="nowline"><span>12:26</span></div>
+   <div class="ev"><div class="tm">12:40<small>15m</small></div><div class="bar_" style="--c:var(--blue)"></div><div style="flex:1"><div style="display:flex;gap:6px;align-items:center">Standup <span class="tag" style="background:color-mix(in srgb,var(--acc) 22%,transparent);color:var(--acc)">in 14m</span></div><div class="faint" style="font-size:11.5px">${g('video','sm')} meet.google.com/abc-defg · Work</div></div></div>
+   <div class="ev"><div class="tm">15:00<small>1h</small></div><div class="bar_" style="--c:var(--peach)"></div><div><div>Review RL runs</div><div class="faint" style="font-size:11.5px">${g('map','sm')} office 3B · Lab</div></div></div>`;
+  return `<div class="card" style="width:560px" data-kind="cal">
+   ${H('Monday, 30 November', 'week 49 · today', `<button class="chip ghost icon">${g('chevL')}</button><button class="chip ghost">today</button><button class="chip ghost icon">${g('chevR')}</button>`)}
+   <div class="cb" style="display:flex;gap:18px">
+     <div><div class="sec" style="margin-top:0">November 2026</div><div class="calgrid">${head}${days}</div></div>
+     <div style="flex:1;min-width:0"><div class="sec" style="margin-top:0">today <span class="x faint">3 events</span></div>
+       <div class="ev" style="padding-bottom:8px"><div class="tm">all day</div><div class="bar_" style="--c:var(--mauve)"></div><div>Alex's birthday</div></div>${evs}</div>
+   </div>
+   <div class="cf"><span class="grow">tomorrow: 2 events · first at 10:00</span><button class="chip ghost">${g('popout','sm')} Calendar</button></div></div>`;
+}
+function popMedia(st){
+  return `<div class="card" style="width:360px" data-kind="media">
+   <div class="cb" style="padding-top:14px">
+    <div style="display:flex;gap:12px;align-items:center"><div class="art"></div><div style="min-width:0;flex:1"><div style="font:600 15px/1.25 'Noto Sans'">Lecture 12: Policy Gradients</div><div class="faint" style="font-size:12px;margin-top:3px">Stanford Online · YouTube</div>
+      <div style="display:flex;gap:5px;margin-top:7px"><button class="chip">${g('web','sm')} Helium</button><button class="chip ghost">Spotify</button></div></div></div>
+    <div class="sl" style="margin-top:12px"><span class="val" style="width:38px;text-align:left">31:04</span><input type="range" value="38" style="--v:38%"><span class="val" style="width:38px">1:21:40</span></div>
+    <div class="transport"><button class="chip ghost icon">${g('shuffle')}</button><button class="tbtn">${g('prev')}</button><button class="tbtn main">${g(st.media.playing?'pause':'play')}</button><button class="tbtn">${g('next')}</button><button class="chip ghost icon c-acc">${g('repeat')}</button></div>
+   </div>
+   <div class="cf"><span class="grow">${g('head','sm')} WH-1000XM5 · 72%</span><button class="chip ghost">${g('popout','sm')} raise</button></div></div>`;
+}
+function popNotif(st){
+  const crit=st.st.crit;
+  return `<div class="card" style="width:390px" data-kind="notif">
+   ${H(`${crit?'2':'3'} waiting`, '', `<span class="seg" style="background:var(--mantle);border-color:var(--s0)"><button aria-pressed="true" style="font-size:11.5px">on</button><button style="font-size:11.5px">1h</button><button style="font-size:11.5px">until 8:00</button></span>`)}
+   <div class="cb">
+   ${crit?`<div class="ngroup crit"><div class="nh"><span class="appi" style="--c:#c03050">${g('thermA')}</span>thermald · <span class="c-red">critical</span><span style="margin-left:auto">just now</span></div><div class="nsum">CPU package at 92°C</div><div class="nbody">Clocks are being reduced. The top consumer is python (mlq #9186).</div><div class="nact"><button class="chip">open system</button><button class="chip ghost">dismiss</button></div></div>`:''}
+    <div class="ngroup"><div class="nh"><span class="appi" style="--c:#5865f2">${g('f066f')}</span>Discord · 2<span style="margin-left:auto">4m</span></div>
+      <div class="nsum">#lejepa — Sam</div><div class="nbody">the d256 run beat baseline at step 40k, want to look?</div>
+      <div class="nact"><button class="chip">open</button><button class="chip ghost">dismiss</button></div>
+      <div class="stack">+1 earlier from #general · 22m</div></div>
+    <div class="ngroup"><div class="nh"><span class="appi" style="--c:#2b8a3e">${g('flask')}</span>mlq<span style="margin-left:auto">31m</span></div><div class="nsum">kda8_sft finished</div><div class="nbody">exit 0 after 25m · eval loss 1.842</div></div>
+    <div class="sec">dismissed <span class="x"><button class="chip ghost" style="height:18px;font-size:11px">${g('refresh','sm')} restore latest</button></span></div>
+    ${[['Helium','Download complete: dataset-v3.tar','2h'],['pamac','12 updates available','3h']].map(([a,t,ti])=>`<div class="row"><div class="main"><div class="l1"><span class="faint">${a} ·</span> ${t}</div></div><span class="end faint">${ti}</span></div>`).join('')}
+   </div>
+   <div class="cf"><span class="grow">mako · default mode</span><button class="chip danger">clear all</button></div></div>`;
+}
+function popPower(st, confirm=true){
+  const rows=[['lock','Lock',''],['logout','Log out',''],['sleep','Suspend',''],['hib','Hibernate','asks for password'],['reboot','Reboot',''],['power','Power off','']];
+  const jobs=st.mlq&&!st.mlq.lost;
+  return `<div class="card" style="width:320px" data-kind="power"><div class="cb" style="padding-top:10px">
+   ${rows.map(([ic,l,n])=>{
+     if(confirm && ic==='reboot') return `<div class="confirm"><div style="display:flex;align-items:center;gap:9px">${g('reboot')}<b>Reboot?</b><span class="kbd" style="margin-left:auto">Esc</span></div>
+       ${jobs?`<div style="font-size:12px;color:var(--peach);margin:7px 0 2px">${g('mlq','sm')} 3 mlq jobs are running and would be killed</div>
+       <div style="font-size:11.5px;color:var(--faint);margin-bottom:8px">dense-axial-v2 6m of 1h · lejepa-perf-bench 52m of 1h · kda8_sft 25m</div>`:`<div style="font-size:11.5px;color:var(--faint);margin:6px 0 8px">Nothing is blocking. Save your work first.</div>`}
+       <div style="display:flex;gap:6px">${jobs?`<button class="chip acc" style="flex:1;justify-content:center">when the queue drains</button>`:`<button class="chip" style="flex:1;justify-content:center" data-reopen="">cancel</button>`}<button class="chip danger" style="flex:1;justify-content:center">reboot now</button></div></div>`;
+     return `<div class="row press" ${ic==='reboot'?'data-reopen="confirm"':''}><span class="faint">${g(ic)}</span><div class="main"><div class="l1">${l}</div></div><span class="end faint">${n}</span></div>`;}).join('')}
+   </div><div class="cf"><span class="grow">up 3d 4h · 1 session</span></div></div>`;
+}
+function popMlq(st){
+  const lost=st.mlq&&st.mlq.lost;
+  const run=(n,d,p,c='var(--green)')=>`<div class="row"><div class="main"><div class="l1">${n}</div><div class="l2">${d}</div><div class="meter" style="color:${c};margin-top:5px;height:4px"><i style="width:${p*100}%"></i></div></div><span class="acts"><button class="chip ghost icon">${g('close')}</button></span></div>`;
+  return `<div class="card" style="width:410px" data-kind="mlq">
+   ${H(lost?'1 lost · 2 running · 4 queued':'3 running · 4 queued', lost?'<span class="c-peach">tokenizer-rebuild lost contact</span>':'3 of 3 slots busy · jobs hold 15.1 of 31.8G vram', `<button class="chip">pause</button>`)}
+   <div class="cb">
+   ${lost?`<div class="sec">lost contact</div><div class="row"><div class="main"><div class="l1">tokenizer-rebuild</div><div class="l2 c-peach">may still be running · mlq recover · #9181</div></div><button class="chip">recover</button></div>`:''}
+   <div class="sec">running <span class="x faint">${sparkSVG(series(5,40,80,8),60,10,'var(--green)')}</span></div>
+   ${run('dense-axial-v2-d256-3L','6m of 1h · #9192 · <span class="c-mauve">2.4G vram</span> · 96% cpu',.42)}
+   ${run('lejepa-perf-bench-entity','52m of 1h · #9186 · <span class="c-mauve">12.7G vram</span> · 41% cpu',.86,'var(--peach)')}
+   <div class="row"><div class="main"><div class="l1">kda8_sft_ud2605_5k_v2_e1_r2</div><div class="l2">25m · no limit · #9182</div></div><span class="acts show"><button class="chip danger">cancel? 3s</button></span></div>
+   <div class="sec">up next</div>
+   <div class="row"><div class="main"><div class="l1">lejepa-full-20260922-gate</div><div class="l2">next · when a slot frees (~8m) · priority 10</div></div></div>
+   <div class="row"><div class="main"><div class="l1">feedkit-window-latency</div><div class="l2">may fit in before the gate · #9187</div></div></div>
+   </div></div>`;
+}
+function popWindows(st){
+  const groups=st.ws.filter(w=>w.apps.length);
+  const names={helium:['Helium','cosmicbar redesign','Pull requests · GitHub'],kitty:['kitty','train.py — ~/r/lejepa','nvim ~/r/cosmicbar'],code:['Code','orca-ide'],obsidian:['Obsidian','Daily note'],monitor:['Resources','Processes'],steam:['Steam','Friends'],files:['Files','Downloads']};
+  return `<div class="card" style="width:400px" data-kind="windows">${H('Windows', `${groups.reduce((a,w)=>a+w.apps.length,0)} on DP-1 · type to filter`, `<span class="kbd">/</span>`)}
+   <div class="cb">${groups.map(w=>`<div class="sec">workspace ${w.n}${w.other?' · DP-2':''}${w.focus?' <span class="x c-acc">focused</span>':''}</div>${w.apps.map((a,i)=>`<div class="row press"><span class="app" style="--c:${APPS[a].c};opacity:1">${g(APPS[a].g)}</span><div class="main"><div class="l1">${names[a][1+(i%(names[a].length-1))]}</div><div class="l2">${names[a][0]}</div></div><span class="acts"><button class="chip ghost icon">${g('close')}</button></span></div>`).join('')}`).join('')}</div></div>`;
+}
+function popLauncher(){
+  return `<div class="card" style="width:320px" data-kind="launcher"><div class="cb" style="padding-top:12px">
+   <div class="field">${g('search','sm')} <span>search apps, or press Enter for walker</span></div>
+   <div class="sec">pinned</div>
+   <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:6px">${['helium','kitty','code','files','obsidian'].map(a=>`<div class="row press" style="flex-direction:column;gap:4px;margin:0;padding:8px 0"><span class="app" style="--c:${APPS[a].c};opacity:1;width:26px;height:26px;border-radius:7px;font-size:15px">${g(APPS[a].g)}</span><span style="font-size:11px;color:var(--sub)">${a}</span></div>`).join('')}</div>
+   <div class="sec">recent</div>
+   ${[['Resources','system monitor'],['Steam',''],['nmtui','in kitty']].map(([a,b])=>`<div class="row press"><div class="main"><div class="l1">${a}</div></div><span class="end faint">${b}</span></div>`).join('')}
+   </div></div>`;
+}
+function popOverflow(st){ return `<div class="card" style="width:300px"><div class="cb" style="padding-top:10px"><div class="sec" style="margin-top:2px">folded to fit 1366px</div>
+  <div class="row press"><span class="c-green">${g('play')}</span><div class="main"><div class="l1">Helium</div><div class="l2">playing · 31:04 / 1:21:40</div></div></div>
+  <div class="row press"><span class="app" style="--c:#5865f2;opacity:1">${g('f066f')}</span><div class="main"><div class="l1">tray</div><div class="l2">Discord · Syncthing</div></div></div>
+  <div class="row press">${g('upd')}<div class="main"><div class="l1">12 updates</div></div></div></div></div>`; }
+function popTray(){ return `<div class="card" style="width:280px"><div class="cb" style="padding-top:10px">
+  <div style="display:flex;gap:5px;margin-bottom:6px"><button class="chip acc">Discord</button><button class="chip ghost">Syncthing</button></div>
+  ${[['Open Discord','f03cc'],['Mute','f036d'],['Deafen','f02cb'],['Check for updates','f0450']].map(([l,i])=>`<div class="row press"><span class="faint">${g(i,'sm')}</span><div class="main">${l}</div></div>`).join('')}<div style="height:1px;background:var(--s0);margin:4px 0"></div><div class="row press"><span class="faint">${g('close','sm')}</span><div class="main">Quit Discord</div></div></div></div>`; }
+
+const POPS = { system:(st,sec)=>popSystem(st, sec==='cpu'?'cpu':sec==='mem'?'mem':'gpu'), qs:(st,sec)=>popQS(st,sec), notif:popNotif, calendar:popCal, media:popMedia, power:(st,sec)=>popPower(st, sec==='confirm'), mlq:popMlq, windows:popWindows, launcher:popLauncher, overflow:popOverflow, tray:popTray };
+
+/* ======================= stage ======================= */
+let cur='calm', zoom='fit', open=null;
+const stage=document.getElementById('stage');
+function render(){
+  const st=S[cur];
+  document.documentElement.dataset.palette=st.palette; stage.dataset.palette=st.palette;
+  stage.style.width=st.width+'px';
+  const winTop=`<div class="window" style="left:12px;width:${st.width*.58}px"></div><div class="window" style="left:${st.width*.58+22}px;right:12px"></div>`;
+  // mini (working) strip first: barHTML rebuilds the hint map, which must end up describing the main bar
+  const mini=document.getElementById('mini'); mini.dataset.palette='mocha'; mini.style.width='2304px'; mini.innerHTML=`<div class="bar">${barHTML(S.working)}</div>`;
+  mini.style.zoom = mini.parentElement.clientWidth/2304;
+  for(const k in hintMap) delete hintMap[k];
+  stage.innerHTML=winTop+`<div class="bar" id="bar">${barHTML(st)}</div>`;
+  applyZoom(); open=null; clampCenter();
+  stage.querySelectorAll('.cell').forEach(c=>c.addEventListener('click',e=>{ e.stopPropagation(); toggle(c); }));
+  document.documentElement.dataset.palette='mocha';
+}
+function clampCenter(){
+  const bar=document.getElementById('bar'); const [l,c,r]=bar.querySelectorAll('.region');
+  c.classList.remove('clamped');
+  const lr=l.getBoundingClientRect(), cr=c.getBoundingClientRect(), rr=r.getBoundingClientRect();
+  if(cr.left < lr.right+6 || cr.right > rr.left-6) c.classList.add('clamped');
+}
+function applyZoom(){
+  const st=S[cur]; const w=stage.parentElement.clientWidth;
+  stage.style.zoom = zoom==='fit' ? Math.min(1.5, w/st.width) : zoom;
+}
+function toggle(c, secOverride){
+  const key=c.dataset.pop+'|'+(secOverride||c.dataset.sec);
+  stage.querySelectorAll('.card').forEach(x=>x.remove()); stage.querySelectorAll('.cell.open').forEach(x=>x.classList.remove('open'));
+  if(open===key){ open=null; return; }
+  open=key; c.classList.add('open');
+  const st=S[cur]; const html=POPS[c.dataset.pop](st, secOverride||c.dataset.sec);
+  stage.insertAdjacentHTML('beforeend', html);
+  const card=stage.lastElementChild;
+  const z=parseFloat(stage.style.zoom)||1; const sr=stage.getBoundingClientRect(), cr=c.getBoundingClientRect();
+  const cx=(cr.left-sr.left)/z + (cr.width/z)/2; const w=card.offsetWidth;
+  card.style.left=Math.max(6, Math.min(st.width-w-6, cx-w/2))+'px'; card.style.top='28px';
+  card.addEventListener('click',e=>{ e.stopPropagation();
+    const t=e.target.closest('.tab'); if(t){ reopen(c, t.dataset.tab); }
+    const ro=e.target.closest('[data-reopen]'); if(ro){ reopen(c, ro.dataset.reopen); return; }
+    const tl=e.target.closest('.tile'); if(tl && !e.target.closest('.a')){ reopen(c, tl.dataset.sec); }
+  });
+  card.querySelectorAll('input[type=range]').forEach(r=>r.addEventListener('input',()=>{ r.style.setProperty('--v', r.value+'%'); const v=r.parentElement.querySelector('.val'); if(v&&!isNaN(+v.textContent)) v.textContent=r.value; }));
+}
+function reopen(c, sec){ open=null; toggle(c, sec); }
+document.addEventListener('click',()=>{ stage.querySelectorAll('.card').forEach(x=>x.remove()); stage.querySelectorAll('.cell.open').forEach(x=>x.classList.remove('open')); open=null; });
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){ document.body.click(); stage.classList.remove('hints'); return; }
+  if(e.key==='`'){ stage.classList.toggle('hints'); return; }
+  if(stage.classList.contains('hints') && hintMap[e.key]){ stage.classList.remove('hints'); const [p,s]=hintMap[e.key]; const c=[...stage.querySelectorAll('.cell')].find(x=>x.dataset.pop===p&&x.dataset.sec===(s||'')); if(c){ open=null; toggle(c); c.focus(); } return; }
+  if(['ArrowLeft','ArrowRight'].includes(e.key) && document.activeElement?.classList.contains('cell')){
+    const cells=[...stage.querySelectorAll('.cell')]; const i=cells.indexOf(document.activeElement); const n=cells[(i+(e.key==='ArrowRight'?1:-1)+cells.length)%cells.length]; n.focus(); if(open){ open=null; toggle(n); } e.preventDefault(); }
+});
+document.getElementById('hintbtn').onclick=e=>{ e.stopPropagation(); stage.classList.toggle('hints'); };
+function seg(id, fn){ const el=document.getElementById(id); el.addEventListener('click',e=>{ const b=e.target.closest('button'); if(!b) return; el.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed', x===b)); fn(b.dataset.v); }); }
+seg('scen', v=>{ cur=v; render(); });
+seg('zoom', v=>{ zoom=v==='fit'?'fit':+v; applyZoom(); });
+addEventListener('resize', ()=>{ applyZoom(); const mini=document.getElementById('mini'); mini.style.zoom=mini.parentElement.clientWidth/2304; });
+
+/* ======================= anatomy + gallery ======================= */
+function anatomy(){
+  const a=document.getElementById('anat'); const w=S.working, al=S.alert, c=S.calm;
+  const item=(html,lab)=>`<div><div class="bar" style="position:relative;display:inline-flex;padding:0 4px;border-radius:6px">${html}</div><div class="lab">${lab}</div></div>`;
+  hintN=0;
+  a.innerHTML=[
+    item(island([`<span class="cell"><span class="faint">${g('cpu','sm')}</span><span style="display:inline-flex">${sparkSVG(c.cpu.s,24,12)}</span><span class="num" style="width:22px">7%</span></span>`]),'<b>ambient</b>: the trend as a 2-minute sparkline, then one number. No temperature while it is normal.'),
+    item(island([`<span class="cell"><span class="faint">${g('mem','sm')}</span><span class="mbar c-yellow"><i style="width:84%"></i></span><span class="num c-yellow" style="width:30px">50G</span></span>`]),'<b>notice</b>: memory turns yellow when tasks start stalling on it (PSI), not at a fixed percent used. The width stays the same.'),
+    item(island([`<span class="cell alert-pulse" style="animation-iteration-count:infinite"><span class="faint">${g('cpu','sm')}</span><span class="c-red" style="display:inline-flex">${sparkSVG(al.cpu.s,24,12)}</span><span class="num c-red" style="width:28px">93%</span><span class="c-red">92°</span></span>`]),'<b>alert</b>: red, the temperature appears, and the pulse plays twice and stops. (Here it loops for the demo.)'),
+    item(island([`<span class="cell">${ring(.42)}<span class="c-green">dense-axial-v2</span><span class="muted light">+2 · 6m</span></span>`],'flat'),'<b>activity</b>: a progress ring against the time limit. It turns peach in the last 20%.'),
+    item(island([`<span class="cell"><span class="c-green">${g('play','sm')}</span><span>Helium</span><span class="hair"><i style="width:38%"></i></span></span>`],'flat'),'<b>media</b>: it still shows the player and not the track, and the hairline under it is playback progress.'),
+    item(`<div class="island" style="padding:0 3px"><span class="cell tight">${g('upd','sm')}<span class="badge">12</span></span><span class="cell tight"><span class="c-acc">${g('bellb','sm')}</span><span class="badge">3</span></span><span class="cell tight">${g('wifi4','sm')}</span><span class="cell tight">${g('btc','sm')}<span class="c-yellow">30%</span></span><span class="cell tight"><span class="faint">${g('micoff')}</span></span><span class="cell tight">${g('head')}<span>56</span></span></div>`,'<b>status island</b>: one popup, opened at the section you clicked. Wheel and right-click on each glyph still act directly. The headset battery only shows once it is low.'),
+  ].join('');
+}
+function gallery(){
+  const st=S.working, gal=document.getElementById('gallery');
+  const fig=(html,cap)=>`<figure>${html.replace('class="card"','class="card static"')}<figcaption>${cap}</figcaption></figure>`;
+  gal.innerHTML=[
+    fig(popQS(st,'audio'),'<b>Quick settings</b>, opened from the volume glyph. Tiles for the four things that are on or off, sliders for levels, your saved brightness modes as chips, and the clicked section expanded (here, the per-app mixer). The DDC slider shows that a write is in flight instead of pretending it already applied.'),
+    fig(popSystem(st,'gpu'),'<b>System</b> merges three popups. Each tab carries its own sparkline, and the chart covers 3 minutes, with mlq job starts and ends marked, so you can see which job caused a jump. There is one process table with a column for each resource, and the context under a python process names the mlq job that owns it.'),
+    fig(popQS(S.alert,'net'),'<b>Quick settings</b>, opened from the wifi glyph while the connection has no internet. Joining a network shows "connecting…" in its row and the popup stays open.'),
+    fig(popSystem(S.alert,'cpu'),'<b>System → cpu</b> during the alert scenario: a heat strip of all 32 threads, and the temperature drawn as a dashed line over usage.'),
+    fig(popCal(st),'<b>Calendar</b>: dots in calendar colours on days with events, a now-line, all-day events, location or meeting link, and a countdown to the next event (the same countdown appears as the chip in the bar).'),
+    fig(popNotif(S.alert),'<b>Notifications</b> grouped by app, with a red rule on critical ones and the notification’s own actions. Times are stamped by the bar on arrival, because mako keeps none. Do not disturb takes a duration. mako can only restore the most recent dismissal, so that’s what the button offers.'),
+    fig(popMedia(st),'<b>Media</b> with album art from <code>artUrl</code>, a themed scrubber, player chips, and "raise", which brings the player window forward.'),
+    fig(popPower(st),'<b>Power</b>: the confirmation opens inside the row and never fires on its own. It names the mlq jobs a reboot would kill and offers to reboot once the queue drains.'),
+    fig(popMlq(st),'<b>mlq</b> on protocol v2: per-job VRAM and cpu, a slot-usage sparkline, and the shared confirm primitive, so the extension no longer has to build its own arm timer.'),
+    fig(popWindows(st),'<b>Windows</b>, from the workspace strip: every window, including the ones folded into <code>+N</code>, grouped by workspace and filtered by typing.'),
+    fig(popLauncher(),'<b>Launcher</b>: you type straight away, pinned apps are one click, and the list hands off to walker for anything else.'),
+  ].join('');
+  gal.querySelectorAll('input[type=range]').forEach(r=>r.addEventListener('input',()=>r.style.setProperty('--v', r.value+'%')));
+}
+render(); anatomy(); gallery();
+// deep links: #scenario[/popup[/section]], e.g. #working/qs/audio
+function fromHash(){ const [sc,p,sec]=location.hash.slice(1).split('/'); if(S[sc]){ cur=sc; document.querySelectorAll('#scen button').forEach(b=>b.setAttribute('aria-pressed', b.dataset.v===sc)); render(); }
+  if(p){ const c=[...stage.querySelectorAll('.cell')].find(x=>x.dataset.pop===p && (!sec || x.dataset.sec===sec)) || [...stage.querySelectorAll('.cell')].find(x=>x.dataset.pop===p); if(c){ toggle(c, sec); const k=stage.querySelector('.card'); if(k) k.style.animation='none'; } } }
+addEventListener('hashchange', fromHash); fromHash();
+</script>
+</body>
+</html>

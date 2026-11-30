@@ -28,7 +28,7 @@ for anything that is not a label.
   clock is a minute-aligned tick for the cells that show wall-clock time, and it
   only goes to one second while a playing MPRIS popup is on screen.
   What the kernel exposes no event for is sampled
-  in-process instead - `/proc` for CPU and memory, NVML for the GPU, every 2s, no
+  in-process instead - `/proc` for CPU and memory, NVML or amdgpu's sysfs for the GPU, every 2s, no
   fork per reading - and detail nobody is looking at (per-process CPU share,
   per-process VRAM, DDC values) is only gathered while its popup is open. Three
   things run a program because there is no library to call: `ddcutil` for
@@ -104,7 +104,7 @@ Placing a module is what starts its subscription; leaving it out costs nothing.
 | `taskbar` | this output's windows | niri IPC events |
 | `cpu` | package temperature, usage, per-core popup | `/proc/stat`, hwmon |
 | `memory` | used/total, breakdown popup | `/proc/meminfo` |
-| `gpu` | temperature, utilization, per-process VRAM | NVML |
+| `gpu` | temperature, utilization, per-process VRAM | NVML, or amdgpu sysfs, hwmon and DRM fdinfo |
 | `network` | link and addresses, profiles, wifi scan | NetworkManager |
 | `bluetooth` | connected count and battery, scan, connect | BlueZ |
 | `volume` | sink and source levels, device switching | libpulse |

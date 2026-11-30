@@ -24,7 +24,7 @@ toml = "0.9"
 url = "2"
 
 # Module data sources. Every module reads its source directly instead of
-# shelling out: /proc and /sys for cpu/memory/thermals, NVML, niri's IPC socket, D-Bus
+# shelling out: /proc and /sys for cpu/memory/thermals and amdgpu, NVML, niri's IPC socket, D-Bus
 # (zbus: NetworkManager, BlueZ, UPower, logind, MPRIS, mako), PulseAudio, and
 # the StatusNotifierItem tray protocol.
 nvml-wrapper = "0.12"

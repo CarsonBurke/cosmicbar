@@ -1,9 +1,7 @@
 //! The bar application: one wlr-layer-shell surface per output, plus the
 //! popup surfaces its modules open.
 
-use std::collections::HashMap;
-
-use crate::tracked::{Tracker, Update as RectangleUpdate};
+use crate::tracked::Tracker;
 use cosmic::app::{Core, Task};
 use cosmic::cctk::sctk::reexports::client::protocol::wl_output::WlOutput;
 use cosmic::cctk::sctk::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer};
@@ -45,7 +43,6 @@ pub enum Message {
     /// An output appeared (or its info changed): place a bar on it.
     OutputReady(WlOutput, Option<String>),
     OutputRemoved(WlOutput),
-    Rect(RectangleUpdate),
     /// A module was clicked on a particular bar surface.
     Toggle(SurfaceId, ModuleId),
     /// The compositor told a bar surface how wide it is. Modules that can grow
@@ -88,20 +85,6 @@ impl Message {
             Self::OutputRemoved(_) => "OutputRemoved".into(),
             Self::Sized(_, width) => format!("Sized({width})"),
             Self::Scaled(_, scale) => format!("Scaled({scale})"),
-            Self::Rect(RectangleUpdate::Init(_)) => "Rect(Init)".into(),
-            Self::Rect(RectangleUpdate::Rectangle(((_, id), Some(rect)))) => {
-                format!(
-                    "Rect({} @ {},{} {}x{})",
-                    id.name(),
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height
-                )
-            }
-            Self::Rect(RectangleUpdate::Rectangle(((_, id), None))) => {
-                format!("Rect({} hidden)", id.name())
-            }
             Self::Toggle(_, id) => format!("Toggle({})", id.name()),
             Self::ClosePopup => "ClosePopup".into(),
             Self::ClosePopupOf(id) => format!("ClosePopupOf({})", id.name()),
@@ -171,8 +154,8 @@ pub struct Bar {
     outputs: Vec<(WlOutput, Option<String>)>,
     bars: Vec<BarSurface>,
     popup: Option<Popup>,
-    tracker: Option<Tracker>,
-    rects: HashMap<TrackedRect, Rectangle>,
+    /// Where each clickable cell is, for anchoring its popup.
+    tracker: Tracker,
 }
 
 impl cosmic::Application for Bar {
@@ -195,8 +178,7 @@ impl cosmic::Application for Bar {
                 outputs: Vec::new(),
                 bars: Vec::new(),
                 popup: None,
-                tracker: None,
-                rects: HashMap::new(),
+                tracker: Tracker::default(),
             },
             modules::brightness::State::load_modes(),
         )
@@ -217,18 +199,6 @@ impl cosmic::Application for Bar {
             Message::OutputRemoved(output) => {
                 self.outputs.retain(|(known, _)| *known != output);
                 self.remove_bar(&output)
-            }
-            Message::Rect(RectangleUpdate::Init(tracker)) => {
-                self.tracker = Some(tracker);
-                Task::none()
-            }
-            Message::Rect(RectangleUpdate::Rectangle((key, rect))) => {
-                if let Some(rect) = rect {
-                    self.rects.insert(key, rect);
-                } else {
-                    self.rects.remove(&key);
-                }
-                Task::none()
             }
             Message::Toggle(parent, module) => self.toggle_popup(parent, module, true),
             Message::Control(crate::control::Command::Toggle(module)) => {
@@ -361,8 +331,6 @@ impl cosmic::Application for Bar {
 
         subscriptions.push(crate::control::subscription());
         subscriptions.push(Config::watch());
-
-        subscriptions.push(crate::tracked::subscription());
 
         subscriptions.push(listen_with(|event, status, id| {
             // Seat state for the popup's sliders, which iced never tells (see
@@ -529,8 +497,8 @@ impl Bar {
             return Task::none();
         };
         let removed = self.bars.remove(index);
-        self.rects
-            .retain(|(surface, _), _| *surface != removed.surface);
+        self.tracker
+            .retain(|(surface, _)| *surface != removed.surface);
         let mut tasks = vec![destroy_layer_surface(removed.surface)];
         if self
             .popup
@@ -599,16 +567,12 @@ impl Bar {
             return self.close_popup();
         }
 
-        let anchor = self
-            .rects
-            .get(&(parent, module))
-            .copied()
-            .unwrap_or(Rectangle {
-                x: 0.0,
-                y: 0.0,
-                width: 1.0,
-                height: self.config.height as f32,
-            });
+        let anchor = self.tracker.get(&(parent, module)).unwrap_or(Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: self.config.height as f32,
+        });
         let size = self.popup.as_ref().map_or((360, 240), |popup| popup.size);
         let positioner = popup_positioner(anchor, size, module);
 
@@ -851,9 +815,9 @@ impl Bar {
             // Only a cell that can open a popup is tracked: the rectangle is
             // read in exactly one place, to anchor that popup, and the tracker
             // reports changed geometry and the geometry behind a click.
-            let cell: Element<'a, Message> = match (&self.tracker, clickable) {
-                (Some(tracker), true) => tracker.container((surface, id), cell),
-                _ => cell,
+            let cell: Element<'a, Message> = match clickable {
+                true => self.tracker.container((surface, id), cell),
+                false => cell,
             };
             inner = inner.push(cell);
             // Joined cells share one pill; the hairline is what still says

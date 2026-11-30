@@ -106,7 +106,9 @@ fn cache_name(url: &str) -> String {
 }
 
 async fn fetch(url: &url::Url) -> Option<Vec<u8>> {
-    let output = tokio::process::Command::new("curl")
+    let mut command = tokio::process::Command::new("curl");
+    // Awaited from the runtime's worker thread, as `die_with_bar` needs.
+    let output = crate::session::die_with_bar(&mut command)
         .args([
             "--fail",
             "--silent",

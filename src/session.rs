@@ -1,6 +1,103 @@
-//! The bar's helper processes live no longer than the bar.
+//! The bar lives exactly as long as its Wayland connection, and its helper
+//! processes live no longer than the bar.
+//!
+//! iced's Wayland backend does not end the process reliably when the
+//! compositor goes away. Its SCTK thread logs the dispatch error and retries in
+//! a hot loop, sending the main loop a wakeup on every pass. With only bar
+//! surfaces, each wakeup costs next to nothing, so the main loop drains them,
+//! winit's own flush check sees the dead connection and the bar exits. An open
+//! popup is a surface iced never considers idle. Each wakeup then runs a full UI
+//! pass, the wakeups arrive faster than they are handled, and winit never gets
+//! back to that check: three cores spin and the log floods until someone kills
+//! the bar. Nothing in this module costs anything until that moment.
+//!
+//! The watcher here covers the compositor closing the socket. A connection
+//! libwayland declares dead on its own side, with the socket still open, would
+//! spin the same way; only a fix in iced's loop covers that.
 
 use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use cosmic::cctk::sctk::reexports::client::Proxy;
+use cosmic::cctk::sctk::reexports::client::protocol::wl_output::WlOutput;
+
+/// Exit status when the compositor connection is lost: the same failure winit
+/// reports on that path when it gets to see it, so a service manager's restart
+/// policy treats both alike.
+const LOST_DISPLAY_STATUS: i32 = 1;
+
+/// Exit as soon as the Wayland connection that `output` belongs to hangs up.
+///
+/// Any proxy leads to the connection, and an output is the first one the bar
+/// is handed; once a watcher runs, later calls are no-ops. It is one thread
+/// blocked in `poll(2)` on a duplicate of the display socket with no events
+/// requested, so it never wakes for ordinary traffic and never reads the socket
+/// out from under libwayland. Only `POLLHUP`/`POLLERR` end the wait, and the
+/// kernel raises those when the compositor closes the connection, whether it
+/// quit, crashed or dropped this client over a protocol error.
+pub fn exit_with_display(output: &WlOutput) {
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    if ARMED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if let Err(error) = spawn_watcher(output) {
+        // The next output gets another try.
+        ARMED.store(false, Ordering::Relaxed);
+        log::warn!("not watching the Wayland connection: {error}");
+    }
+}
+
+fn spawn_watcher(output: &WlOutput) -> io::Result<()> {
+    let backend = output
+        .backend()
+        .upgrade()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
+    // A duplicate, so the socket can't close or be renumbered under poll.
+    let socket = backend.poll_fd().try_clone_to_owned()?;
+    std::thread::Builder::new()
+        .name("display-watch".into())
+        .spawn(move || watch(&socket))?;
+    Ok(())
+}
+
+fn watch(socket: &OwnedFd) {
+    let mut entry = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        // Hangup and error are always reported; asking for nothing else keeps
+        // this thread asleep through every message the compositor sends.
+        events: 0,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: one valid `pollfd` that outlives the call.
+        if unsafe { libc::poll(&mut entry, 1, -1) } >= 0 {
+            if entry.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                break;
+            }
+            if entry.revents & libc::POLLNVAL != 0 {
+                // Only possible if something closed a descriptor it didn't
+                // own; that is a bug elsewhere, not a lost compositor.
+                log::warn!("stopped watching the Wayland connection: descriptor closed");
+                return;
+            }
+            continue;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            log::warn!("stopped watching the Wayland connection: {error}");
+            return;
+        }
+    }
+    log::error!("Wayland connection lost; exiting");
+    // `_exit`, not `exit`: the main thread may be mid-frame, and `exit` would
+    // run C atexit handlers (graphics drivers among them) underneath it. There
+    // is nothing to flush (stderr is unbuffered, stdout unused) and nothing to
+    // tear down on a compositor that is gone; helper processes follow through
+    // `die_with_bar`.
+    // SAFETY: `_exit` is async-signal-safe and takes no locks.
+    unsafe { libc::_exit(LOST_DISPLAY_STATUS) }
+}
 
 /// Make a helper the bar owns receive `SIGTERM` when the bar dies, however it
 /// dies.

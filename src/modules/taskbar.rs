@@ -9,7 +9,6 @@
 //! window on this output grouped by workspace: a window switcher waybar has no
 //! way to draw.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -363,7 +362,7 @@ impl State {
 
             for window in workspace.windows.iter().filter_map(|id| self.windows.get(id)) {
                 let mut lines = popup::lines()
-                    .push(popup::item(elide(title_of(window), POPUP_TITLE_LIMIT), ctx));
+                    .push(popup::item(popup::elide(title_of(window), POPUP_TITLE_LIMIT), ctx));
                 if let Some(app_id) = window.app_id.as_deref() {
                     lines = lines.push(popup::detail(app_id, ctx));
                 }
@@ -777,18 +776,6 @@ fn item_fill(palette: Palette, background: Option<Color>) -> crate::fill::Fill {
         over: background.or(Some(palette.hover_over(island))),
         pressed: background.or(Some(palette.press_over(island))),
     }
-}
-
-/// A title as the popup shows it. A `Cow` because the popup is rebuilt on every
-/// frame it is open and almost every title already fits: only the long ones pay
-/// for a copy.
-fn elide(text: &str, limit: usize) -> Cow<'_, str> {
-    if text.chars().count() <= limit {
-        return Cow::Borrowed(text);
-    }
-    let mut kept: String = text.chars().take(limit.saturating_sub(1)).collect();
-    kept.push('…');
-    Cow::Owned(kept)
 }
 
 /// Run one niri action off the UI thread and report the outcome back.

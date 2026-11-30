@@ -422,7 +422,7 @@ impl State {
             let pct = self.shown(Kind::Sink, sink.index, sink.pct);
             card = card
                 .block(popup::split(
-                    popup::title(elide(&sink.description, 30), ctx),
+                    popup::title(popup::elide(&sink.description, 30), ctx),
                     [popup::title(format!("{pct}%"), ctx)
                         .class(cosmic::theme::Text::Color(palette.accent()))
                         .into()],
@@ -451,7 +451,7 @@ impl State {
                     ))
                     .push(
                         popup::lines()
-                            .push(popup::item(elide(&source.description, 30), ctx))
+                            .push(popup::item(popup::elide(&source.description, 30), ctx))
                             .push(self.slider_row(
                                 ctx,
                                 Kind::Source,
@@ -472,7 +472,7 @@ impl State {
             let mut list = popup::column().push(popup::section("playing", ctx));
             for stream in live {
                 let label = match &stream.title {
-                    Some(title) => format!("{} · {}", stream.app, elide(title, 30)),
+                    Some(title) => format!("{} · {}", stream.app, popup::elide(title, 30)),
                     None => stream.app.clone(),
                 };
                 let meter = self.slider_row(
@@ -648,7 +648,7 @@ fn switch_block<'a>(
     for device in all.iter().filter(|device| device.index != current.index) {
         block = block.push(popup::row(
             popup::split(
-                popup::item(elide(&device.description, 32), ctx),
+                popup::item(popup::elide(&device.description, 32), ctx),
                 [popup::detail(format!("{}%", device.pct), ctx).into()],
             ),
             ctx.palette,
@@ -656,14 +656,6 @@ fn switch_block<'a>(
         ));
     }
     block.into()
-}
-
-fn elide(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(limit.saturating_sub(1)).collect();
-    format!("{kept}…")
 }
 
 /*----------------------------------------------------------------------------

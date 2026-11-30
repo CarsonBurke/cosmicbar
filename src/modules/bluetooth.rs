@@ -451,7 +451,7 @@ impl State {
         };
         let mut lines = popup::lines().push(crate::theme::label(
             device_icon(device),
-            elide(name, ROW_LIMIT),
+            popup::elide(name, ROW_LIMIT).into_owned(),
             ctx.body(),
             cosmic::theme::Text::Color(color),
         ));
@@ -624,14 +624,6 @@ fn device_icon(device: &Device) -> &'static str {
         "watch" | "wearable" => ICON_WATCH,
         _ => ICON_BLUETOOTH,
     }
-}
-
-fn elide(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(limit.saturating_sub(1)).collect();
-    format!("{kept}…")
 }
 
 // ---------------------------------------------------------------- subscription

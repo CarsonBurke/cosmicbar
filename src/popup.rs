@@ -301,6 +301,52 @@ pub fn detail<'a>(text: impl Into<Cow<'a, str>> + 'a, ctx: &Ctx) -> Text<'a> {
         .class(cosmic::theme::Text::Color(ctx.palette.muted()))
 }
 
+/// `text` cut to at most `limit` characters on one line, ending in `…` when
+/// anything was cut.
+///
+/// Every popup label that comes from outside the bar - a window title, an SSID,
+/// a notification summary - goes through here, because iced has no ellipsis of
+/// its own for a label that must stay on one line: left alone, a long title
+/// either wraps the row or pushes its chips off the card.
+///
+/// Line breaks become spaces, since a label that is one line by design cannot
+/// show them anyway. The cut falls on a grapheme boundary, so a flag, a family
+/// emoji or a letter with a combining accent is kept or dropped whole rather
+/// than rendered as half of itself, and trailing whitespace before the `…` is
+/// dropped so it never reads as `word …`. Borrowed when nothing changes, which
+/// is the common case on every frame.
+pub fn elide(text: &str, limit: usize) -> Cow<'_, str> {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    // A string of at most `limit` bytes has at most `limit` chars, which has
+    // at most `limit` graphemes, and that is nearly every label: the cheap
+    // counts settle it and segmentation only runs on long ones.
+    let too_long = text.len() > limit
+        && text.chars().nth(limit).is_some()
+        && text.graphemes(true).nth(limit).is_some();
+    if !too_long && !text.contains(['\n', '\r']) {
+        return Cow::Borrowed(text);
+    }
+    // One grapheme goes to the `…` itself.
+    let keep = match too_long {
+        true => limit.saturating_sub(1),
+        false => usize::MAX,
+    };
+    let mut line: String = text
+        .graphemes(true)
+        .take(keep)
+        .map(|grapheme| match grapheme {
+            "\n" | "\r" | "\r\n" => " ",
+            grapheme => grapheme,
+        })
+        .collect();
+    if too_long {
+        line.truncate(line.trim_end().len());
+        line.push('…');
+    }
+    Cow::Owned(line)
+}
+
 /// How loud an action is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chip {
@@ -703,5 +749,52 @@ impl Widget<Message, Theme, Renderer> for PopupTransition<'_> {
             viewport,
             Vector::new(translation.x, translation.y + offset),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elide_borrows_text_that_already_fits() {
+        assert!(matches!(elide("wlan0", 5), Cow::Borrowed("wlan0")));
+        assert!(matches!(elide("", 0), Cow::Borrowed("")));
+    }
+
+    #[test]
+    fn elide_keeps_the_limit_including_the_ellipsis() {
+        assert_eq!(elide("abcdefgh", 5), "abcd…");
+        assert_eq!(elide("abcdefgh", 5).chars().count(), 5);
+        assert_eq!(elide("abcdef", 1), "…");
+        assert_eq!(elide("abcdef", 0), "…");
+    }
+
+    #[test]
+    fn elide_drops_whitespace_before_the_ellipsis() {
+        assert_eq!(elide("one two three", 5), "one…");
+    }
+
+    #[test]
+    fn elide_flattens_line_breaks_into_one_line() {
+        assert_eq!(elide("a\nb", 10), "a b");
+        assert_eq!(elide("a\r\nb\rc", 10), "a b c");
+        assert_eq!(elide("first\nsecond line", 9), "first se…");
+    }
+
+    #[test]
+    fn elide_cuts_on_grapheme_boundaries() {
+        // A family emoji is seven chars and one grapheme, and so is an `e`
+        // with a combining accent across two: neither may be split.
+        let family = "👨\u{200d}👩\u{200d}👧";
+        assert_eq!(
+            elide(&format!("{family}{family}{family}"), 2),
+            format!("{family}…")
+        );
+        assert_eq!(
+            elide("e\u{301}e\u{301}e\u{301}", 3),
+            "e\u{301}e\u{301}e\u{301}"
+        );
+        assert_eq!(elide("e\u{301}e\u{301}e\u{301}", 2), "e\u{301}…");
     }
 }

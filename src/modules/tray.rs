@@ -796,7 +796,7 @@ impl Item {
     }
 
     fn selector_label(&self) -> Cow<'_, str> {
-        elide(self.label(), SELECTOR_LABEL_CHARS)
+        popup::elide(self.label(), SELECTOR_LABEL_CHARS)
     }
 
     /// Just the icon, with the passive dimming and attention badge waybar
@@ -994,18 +994,6 @@ fn looks_like_identifier(text: &str) -> bool {
         || text.contains('/')
         || text.matches('_').count() >= 2
         || text.matches('.').count() >= 2
-}
-
-/// Cap a selector label by characters rather than bytes, preserving UTF-8.
-fn elide(text: &str, limit: usize) -> Cow<'_, str> {
-    if text.chars().count() <= limit {
-        return Cow::Borrowed(text);
-    }
-    let end = text
-        .char_indices()
-        .nth(limit)
-        .map_or(text.len(), |(index, _)| index);
-    Cow::Owned(format!("{}…", text[..end].trim_end()))
 }
 
 /// Wrap a module event for the bar's message type.

@@ -566,7 +566,7 @@ impl State {
                     ),
                 };
                 saved = saved.push(popup::split(
-                    popup::item(elide(&profile.id, SSID_LIMIT), ctx).class(
+                    popup::item(popup::elide(&profile.id, SSID_LIMIT), ctx).class(
                         cosmic::theme::Text::Color(if profile.active.is_some() {
                             palette.green
                         } else {
@@ -633,7 +633,7 @@ impl State {
                 nearby = nearby.push(popup::split(
                     crate::theme::label(
                         wifi_icon(ap.strength),
-                        elide(&ap.ssid, SSID_LIMIT),
+                        popup::elide(&ap.ssid, SSID_LIMIT),
                         ctx.body(),
                         name_class,
                     ),
@@ -766,7 +766,7 @@ impl Snapshot {
             .map(|ap| ap.ssid.clone())
             .filter(|ssid| !ssid.is_empty())
             .unwrap_or_else(|| active.id.clone());
-        elide(&name, NAME_LIMIT)
+        popup::elide(&name, NAME_LIMIT).into_owned()
     }
 
     /// Strongest first, one row per SSID.
@@ -855,14 +855,6 @@ fn rate(bytes: f64) -> String {
         bytes if bytes < 1_000_000.0 => format!("{:.0} kB/s", bytes / 1_000.0),
         bytes => format!("{:.1} MB/s", bytes / 1_000_000.0),
     }
-}
-
-fn elide(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(limit.saturating_sub(1)).collect();
-    format!("{kept}…")
 }
 
 /// Width of the label column in the connection block. Fixed rather than sized

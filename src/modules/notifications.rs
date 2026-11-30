@@ -382,7 +382,7 @@ impl State {
                         format!(
                             "{} · {}",
                             notification.app_name,
-                            elide(&notification.summary, SUMMARY_LIMIT)
+                            popup::elide(&notification.summary, SUMMARY_LIMIT)
                         ),
                         ctx,
                     ));
@@ -460,9 +460,9 @@ impl State {
                 _ => palette.muted(),
             })),
         );
-        lines = lines.push(popup::item(elide(&notification.summary, SUMMARY_LIMIT), ctx));
+        lines = lines.push(popup::item(popup::elide(&notification.summary, SUMMARY_LIMIT), ctx));
         if !notification.body.is_empty() {
-            lines = lines.push(popup::detail(elide(&notification.body, BODY_LIMIT), ctx));
+            lines = lines.push(popup::detail(popup::elide(&notification.body, BODY_LIMIT), ctx));
         }
 
         let default_action = notification
@@ -891,14 +891,6 @@ fn actions(value: &zbus::zvariant::OwnedValue) -> Vec<(String, String)> {
             ))
         })
         .collect()
-}
-
-fn elide(text: &str, limit: usize) -> String {
-    let flat = text.replace('\n', " ");
-    match flat.char_indices().nth(limit) {
-        Some((index, _)) => format!("{}…", flat[..index].trim_end()),
-        None => flat,
-    }
 }
 
 #[cfg(test)]

@@ -502,7 +502,7 @@ impl State {
 
         let mut card = Card::new()
             .block(popup::split(
-                popup::title(elide(&sample.device.name, NAME_LIMIT), ctx),
+                popup::title(popup::elide(&sample.device.name, NAME_LIMIT), ctx),
                 [
                     popup::title(temperature(sample.temp_c, sample.device.slowdown_c), ctx)
                         .class(cosmic::theme::Text::Color(temp_color))
@@ -614,7 +614,7 @@ impl State {
 fn asleep_popup<'a>(device: &'a DeviceInfo, ctx: &Ctx) -> Element<'a, Message> {
     Card::new()
         .block(popup::split(
-            popup::title(elide(&device.name, NAME_LIMIT), ctx),
+            popup::title(popup::elide(&device.name, NAME_LIMIT), ctx),
             [popup::title("off", ctx)
                 .class(cosmic::theme::Text::Color(ctx.palette.muted()))
                 .into()],
@@ -720,14 +720,6 @@ fn row<'a>(
         .align_y(Alignment::Center)
         .spacing(popup::ROW_GAP)
         .into()
-}
-
-fn elide(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(limit.saturating_sub(1)).collect();
-    format!("{kept}…")
 }
 
 #[cfg(test)]

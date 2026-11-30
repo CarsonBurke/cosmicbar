@@ -340,7 +340,7 @@ impl State {
         // title lives in the popup, which only opens on a click.
         Some(crate::theme::label(
             player.glyph(),
-            elide(&player.identity, LABEL_LIMIT),
+            popup::elide(&player.identity, LABEL_LIMIT),
             ctx.font_size,
             // waybar's `#mpris.paused` dimmed to `@hover-fg`.
             cosmic::theme::Text::Color(match player.status {
@@ -378,7 +378,7 @@ impl State {
             let mut picker = Vec::with_capacity(self.players.len());
             for other in self.players.iter() {
                 picker.push(popup::chip(
-                    elide(&other.identity, 14),
+                    popup::elide(&other.identity, 14),
                     match other.bus == player.bus {
                         true => Chip::Accent,
                         false => Chip::Plain,
@@ -568,14 +568,6 @@ fn clock(micros: i64) -> String {
             seconds % 60
         ),
     }
-}
-
-fn elide(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(limit.saturating_sub(1)).collect();
-    format!("{kept}…")
 }
 
 /*----------------------------------------------------------------------------

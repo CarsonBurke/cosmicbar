@@ -265,7 +265,7 @@ impl State {
         let mut card = Card::new().block(
             popup::column()
                 .push(popup::split(
-                    popup::title(elide(model, MODEL_LIMIT), ctx),
+                    popup::title(popup::elide(model, MODEL_LIMIT), ctx),
                     [popup::title(format!("{:.0}%", sample.total), ctx)
                         .class(cosmic::theme::Text::Color(usage_color))
                         .into()],
@@ -470,14 +470,6 @@ fn field<'a>(
         .align_y(Alignment::Center)
         .spacing(popup::ROW_GAP)
         .into()
-}
-
-fn elide(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(limit.saturating_sub(1)).collect();
-    format!("{kept}…")
 }
 
 /// Jiffy counters for one `/proc/stat` cpu line.

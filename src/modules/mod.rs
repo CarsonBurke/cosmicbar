@@ -419,6 +419,7 @@ impl Modules {
         let _ = match id {
             ModuleId::Power => self.power.update(power::Event::Dismiss),
             ModuleId::Mpris => self.mpris.update(mpris::Event::Dismiss),
+            ModuleId::Notifications => self.notifications.update(notifications::Event::Closed),
             _ => return,
         };
     }

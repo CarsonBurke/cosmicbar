@@ -29,6 +29,7 @@ use cosmic::widget;
 use zbus::zvariant::Value;
 
 use crate::bar::Message;
+use crate::confirm::{self, Confirm, Press, Token};
 use crate::modules::{Ctx, ModuleEvent};
 use crate::popup::{self, Card, Chip};
 use crate::theme::Island;
@@ -175,7 +176,18 @@ pub enum Event {
     Absent,
     Disconnected,
     Dismiss(u32),
+    /// Dismiss everything at once: the bar cell's right-click, which has no
+    /// surface to ask on (mako keeps every dismissed notification in its
+    /// history, and `restore` brings them back one by one).
     DismissAll,
+    /// The popup's `dismiss all` chip, or the confirm chip once that armed:
+    /// the popup asks first, inline, before clearing the list it is showing.
+    ClearAll,
+    /// The confirmation's cancel chip, or Esc.
+    CancelClear,
+    ClearExpired(Token),
+    /// The popup closed.
+    Closed,
     Invoke { id: u32, action: String },
     Restore,
     ToggleDnd,
@@ -190,6 +202,8 @@ pub struct State {
     revision: u64,
     images: ImageCache,
     error: Option<String>,
+    /// Armed by the popup's `dismiss all`.
+    clear: Confirm<()>,
 }
 
 impl State {
@@ -211,7 +225,8 @@ impl State {
         } else {
             Subscription::run(clear_images).map(event_message)
         };
-        Subscription::batch([live, images])
+        let escape = self.clear.escape(|| event_message(Event::CancelClear));
+        Subscription::batch([live, images, escape])
     }
     fn image_paths(&self) -> Vec<PathBuf> {
         self.snapshot
@@ -232,6 +247,12 @@ impl State {
                 self.revision = self.revision.wrapping_add(1);
                 let paths = image_paths(&snapshot);
                 self.images.entries.retain(|path, _| paths.contains(path));
+                // Emptied some other way (a dismiss from mako's own keybind):
+                // an arming over nothing must not outlive the list, or the
+                // next notification to arrive would be one press from going.
+                if snapshot.waiting.is_empty() {
+                    self.clear.cancel();
+                }
                 self.snapshot = Some(snapshot);
                 Task::none()
             }
@@ -251,12 +272,14 @@ impl State {
             }
             Event::Absent => {
                 self.snapshot = None;
+                self.clear.cancel();
                 self.images.entries.clear();
                 Task::none()
             }
             Event::Disconnected => {
                 self.connection = None;
                 self.snapshot = None;
+                self.clear.cancel();
                 self.images.entries.clear();
                 Task::none()
             }
@@ -271,6 +294,21 @@ impl State {
                 })
                 // Nothing is left to act on, so the list should not stay up.
                 .chain(Task::done(cosmic::Action::App(Message::ClosePopup))),
+            Event::ClearAll => match self.clear.press(()) {
+                Press::Armed(token) => {
+                    confirm::expiry(token, |token| event_message(Event::ClearExpired(token)))
+                }
+                Press::Settling => Task::none(),
+                Press::Confirmed => self.update(Event::DismissAll),
+            },
+            Event::CancelClear | Event::Closed => {
+                self.clear.cancel();
+                Task::none()
+            }
+            Event::ClearExpired(token) => {
+                self.clear.expire(token);
+                Task::none()
+            }
             Event::Invoke { id, action } => self
                 .call(move |mako| async move { mako.invoke_action(id, &action).await })
                 // The action usually raises a window; the popup would be in
@@ -398,30 +436,48 @@ impl State {
             .cloned()
             .collect::<Vec<_>>()
             .join(", ");
-        card = card.block(popup::split(
-            popup::detail(
-                if modes.is_empty() {
-                    "mode: default".to_owned()
-                } else {
-                    format!("mode: {modes}")
+        // Armed, the footer is the confirmation: it replaces the chip that
+        // armed it, in place. Nothing is left to arm once the list is empty.
+        let footer: Element<'_, Message> = if self.clear.is_armed(&()) && waiting > 0 {
+            popup::confirm(
+                match waiting {
+                    1 => "Dismiss 1 notification?".to_owned(),
+                    waiting => format!("Dismiss {waiting} notifications?"),
                 },
-                ctx,
-            ),
-            [
-                popup::chip(
-                    if dnd { "allow" } else { "do not disturb" },
-                    Chip::Plain,
+                "dismiss all",
+                event_message(Event::ClearAll),
+                event_message(Event::CancelClear),
+            )
+            .detail("mako keeps them in its history; restore brings back the latest.")
+            .view(ctx)
+        } else {
+            popup::split(
+                popup::detail(
+                    if modes.is_empty() {
+                        "mode: default".to_owned()
+                    } else {
+                        format!("mode: {modes}")
+                    },
                     ctx,
-                    Some(event_message(Event::ToggleDnd)),
                 ),
-                popup::chip(
-                    "dismiss all",
-                    Chip::Danger,
-                    ctx,
-                    (waiting > 0).then(|| event_message(Event::DismissAll)),
-                ),
-            ],
-        ));
+                [
+                    popup::chip(
+                        if dnd { "allow" } else { "do not disturb" },
+                        Chip::Plain,
+                        ctx,
+                        Some(event_message(Event::ToggleDnd)),
+                    ),
+                    popup::chip(
+                        "dismiss all",
+                        Chip::Danger,
+                        ctx,
+                        (waiting > 0).then(|| event_message(Event::ClearAll)),
+                    ),
+                ],
+            )
+            .into()
+        };
+        card = card.block(footer);
 
         Some(
             card.maybe(self.error.as_ref().map(|error| {
@@ -898,6 +954,25 @@ mod tests {
     use super::{
         Event, IMAGE_HEIGHT, IMAGE_WIDTH, ImageCache, State, load_images, local_image_path,
     };
+
+    #[test]
+    fn dismiss_all_in_the_popup_arms_first_and_closing_disarms() {
+        let mut state = State::default();
+        let _ = state.update(Event::ClearAll);
+        assert!(state.clear.is_armed(&()));
+        // A double click lands inside the settle window and clears nothing.
+        let _ = state.update(Event::ClearAll);
+        assert!(state.clear.is_armed(&()));
+        let _ = state.update(Event::Closed);
+        assert!(!state.clear.is_armed(&()));
+        let _ = state.update(Event::ClearAll);
+        let _ = state.update(Event::CancelClear);
+        assert!(!state.clear.is_armed(&()));
+        // The list emptying under it disarms too.
+        let _ = state.update(Event::ClearAll);
+        let _ = state.update(Event::Snapshot(Default::default()));
+        assert!(!state.clear.is_armed(&()));
+    }
     use cosmic::widget;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};

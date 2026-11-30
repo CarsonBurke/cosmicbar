@@ -116,7 +116,7 @@ Placing a module is what starts its subscription; leaving it out costs nothing.
 | `brightness` | panel and external monitor sliders, saved modes | sysfs, `ddcutil` |
 | `idle_inhibitor` | stay-awake toggle | logind inhibitor lock |
 | `launcher` | distro badge, quick-launch card | spawns `walker` |
-| `power` | lock, log out, suspend, hibernate, reboot, off | logind, niri IPC |
+| `power` | lock, log out, suspend, hibernate, reboot, off; waits for mlq jobs on request | logind, niri IPC, mlqd |
 
 Three cells have nothing to open: `workspaces` and `idle_inhibitor` act on the
 click itself, and `time` says all it has to say in the bar.
@@ -158,6 +158,13 @@ Joining or dropping a network and the power actions keep the popup open and
 answer in the row that started them: pending, then the result or the reason it
 failed. A power action that succeeds closes the popup, since it takes you away
 from the desktop.
+
+When mlq is running jobs, the reboot and power-off confirmations (and log out,
+unless the user lingers) list the jobs they would kill and offer *when the queue
+drains*: mlq stops starting new jobs, the cell reads `reboot after 2 jobs`, and
+the action runs once the last one exits. Cancel resumes intake; after the
+action, intake stays paused so nothing starts on the way down. The bar only
+talks to mlqd while that confirmation is open or a wait is pending.
 
 Do not disturb can run for an hour or until 8:00. The bar keeps the end time in
 `$XDG_STATE_HOME/cosmicbar/state.toml` and turns mako's mode off when it passes,

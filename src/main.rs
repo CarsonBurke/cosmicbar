@@ -18,7 +18,9 @@ mod popup;
 mod regions;
 mod reserve;
 mod slider;
+mod sparkline;
 mod theme;
+mod toggle;
 mod tracked;
 
 fn main() -> cosmic::iced::Result {

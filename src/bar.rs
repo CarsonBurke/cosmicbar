@@ -27,6 +27,13 @@ use cosmic::{Apply, Element};
 use crate::config::Config;
 use crate::modules::{self, Ctx, ModuleId, Modules};
 
+/// How long to wait for the `Done` of a popup closed before iced reported it
+/// open, before sending the next popup anyway. Such a popup may never have been
+/// created (libcosmic drops requests, see [`Bar::closing`]), and then no `Done`
+/// comes; without this every later popup would wait forever. Firing early is no
+/// worse than not waiting at all.
+const TEARDOWN_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Popup width bounds; the height follows the content.
 const POPUP_MIN_WIDTH: f32 = 280.0;
 pub const POPUP_MAX_WIDTH: f32 = 420.0;
@@ -62,6 +69,8 @@ pub enum Message {
     Control(crate::control::Command),
     /// Popup lifecycle straight from the compositor.
     PopupEvent(cosmic::iced::event::wayland::PopupEvent, SurfaceId),
+    /// A destroyed popup's `Done` is overdue; see [`TEARDOWN_BACKSTOP`].
+    TeardownOverdue(SurfaceId),
     /// A module's own event.
     Module(modules::ModuleEvent),
     /// Wall-clock tick: minute aligned, or per-second while a module asks.
@@ -107,6 +116,7 @@ impl Message {
             Self::ClosePopupOf(id) => format!("ClosePopupOf({})", id.name()),
             Self::Control(command) => format!("Control({command:?})"),
             Self::PopupEvent(event, id) => format!("PopupEvent({event:?}, {id:?})"),
+            Self::TeardownOverdue(id) => format!("TeardownOverdue({id:?})"),
             Self::Module(event) => format!("Module({})", event.label()),
             Self::Tick => "Tick".into(),
             Self::CursorLeft => "CursorLeft".into(),
@@ -159,6 +169,14 @@ struct Popup {
     module: ModuleId,
     /// Last compositor-confirmed geometry, required by xdg-popup reposition.
     size: (u32, u32),
+    /// Whether a pointer press opened it, so it grabs; kept for a deferred open.
+    grab: bool,
+    /// Whether `get_popup` has been sent. It is held back while an earlier
+    /// popup is still being torn down: see [`Bar::closing`].
+    requested: bool,
+    /// Whether iced has opened a window for it, which proves the surface exists
+    /// and so will report `Done` when destroyed.
+    opened: bool,
 }
 
 pub struct Bar {
@@ -171,6 +189,18 @@ pub struct Bar {
     outputs: Vec<(WlOutput, Option<String>)>,
     bars: Vec<BarSurface>,
     popup: Option<Popup>,
+    /// A popup we destroyed whose `Done` has not come back yet.
+    ///
+    /// libcosmic will not create a popup while any destroyed surface is still
+    /// alive on iced's side: it queues the request, rechecks for about 180 ms
+    /// and then drops it without a word. iced lets go of a destroyed popup when
+    /// it handles that popup's `Done`, and that can be late: in a nested niri
+    /// it waits for an unrelated wakeup such as a module tick, a second or
+    /// more. A popup asked for in that window is never shown. So the next popup
+    /// is sent only once this `Done` reaches us: iced has dropped the surface
+    /// by then, and the note that it did travels to libcosmic on the same
+    /// channel ahead of our request.
+    closing: Option<SurfaceId>,
     tracker: Option<Tracker>,
     rects: HashMap<TrackedRect, Rectangle>,
 }
@@ -184,6 +214,7 @@ impl cosmic::Application for Bar {
     fn init(core: Core, config: Config) -> (Self, Task<Message>) {
         let mut modules = Modules::default();
         modules.sync_extensions(&config);
+        modules.date.set_next_event(config.next_event);
         (
             Self {
                 core,
@@ -193,6 +224,7 @@ impl cosmic::Application for Bar {
                 outputs: Vec::new(),
                 bars: Vec::new(),
                 popup: None,
+                closing: None,
                 tracker: None,
                 rects: HashMap::new(),
             },
@@ -256,7 +288,13 @@ impl cosmic::Application for Bar {
                 if self.popup.as_ref().is_some_and(|popup| popup.id == id) {
                     self.popup = None;
                 }
-                Task::none()
+                self.torn_down(id)
+            }
+            Message::TeardownOverdue(id) => {
+                if self.closing == Some(id) {
+                    log::warn!("no Done for popup {id:?}; opening the next one anyway");
+                }
+                self.torn_down(id)
             }
             Message::PopupEvent(
                 cosmic::iced::event::wayland::PopupEvent::Configured { width, height, .. },
@@ -271,7 +309,7 @@ impl cosmic::Application for Bar {
             Message::Module(event) => self.modules.update(event),
             Message::Tick => {
                 self.now = jiff::Zoned::now();
-                self.modules.date.sync_today(self.now.date());
+                self.modules.date.sync_today(&self.now);
                 Task::none()
             }
             // Nothing to change: the point is the frame this message causes.
@@ -282,7 +320,9 @@ impl cosmic::Application for Bar {
                 Some(popup) if popup.id != surface => crate::slider::route(key),
                 _ => Task::none(),
             },
-            // Popups resize too; only a bar has a width or a scale to keep.
+            // Popups resize too; only a bar has a width or a scale to keep. A
+            // popup's first size is iced reporting its window open, which
+            // proves the surface exists and will report `Done` when destroyed.
             Message::Sized(surface, width) => {
                 match self.bars.iter_mut().find(|bar| bar.surface == surface) {
                     Some(bar) => {
@@ -315,7 +355,13 @@ impl cosmic::Application for Bar {
                             false => query(),
                         }
                     }
-                    None => Task::none(),
+                    None => {
+                        if let Some(popup) = self.popup.as_mut().filter(|popup| popup.id == surface)
+                        {
+                            popup.opened = true;
+                        }
+                        Task::none()
+                    }
                 }
             }
             Message::Scaled(surface, scale) => {
@@ -439,6 +485,7 @@ impl cosmic::Application for Bar {
 
 impl Bar {
     fn output_ready(&mut self, output: WlOutput, name: Option<String>) -> Task<Message> {
+        crate::session::exit_with_display(&output);
         let name = if let Some((_, known_name)) =
             self.outputs.iter_mut().find(|(known, _)| *known == output)
         {
@@ -533,9 +580,8 @@ impl Bar {
             .popup
             .as_ref()
             .is_some_and(|popup| popup.parent == removed.surface)
-            && let Some(popup) = self.popup.take()
         {
-            tasks.push(destroy_popup(popup.id));
+            tasks.push(self.close_popup());
         }
         Task::batch(tasks)
     }
@@ -548,6 +594,7 @@ impl Bar {
         crate::theme::set_font(crate::theme::font(self.config.font_weight_bold));
         crate::theme::set_icon_font(crate::theme::icon_font(self.config.font_weight_bold));
         self.modules.sync_extensions(&self.config);
+        self.modules.date.set_next_event(self.config.next_event);
         // The brightness modes file is edited by hand as well as by the popup.
         let mut tasks = vec![
             modules::brightness::State::load_modes(),
@@ -582,9 +629,79 @@ impl Bar {
 
     fn close_popup(&mut self) -> Task<Message> {
         match self.popup.take() {
-            Some(popup) => destroy_popup(popup.id),
-            None => Task::none(),
+            Some(popup) if popup.requested => {
+                let id = popup.id;
+                self.closing = Some(id);
+                if popup.opened {
+                    return destroy_popup(id);
+                }
+                // Not seen to open, so libcosmic may have dropped the request,
+                // and a surface that never existed never reports `Done`.
+                Task::batch([
+                    destroy_popup(id),
+                    cosmic::task::future(async move {
+                        tokio::time::sleep(TEARDOWN_BACKSTOP).await;
+                        Message::TeardownOverdue(id)
+                    }),
+                ])
+            }
+            // Never sent to the compositor, so there is nothing to destroy.
+            _ => Task::none(),
         }
+    }
+
+    /// The popup `id` is gone (or presumed gone): a popup held back for it can
+    /// be sent now.
+    fn torn_down(&mut self, id: SurfaceId) -> Task<Message> {
+        if self.closing != Some(id) {
+            return Task::none();
+        }
+        self.closing = None;
+        self.open_popup()
+    }
+
+    /// Send `get_popup` for the current popup, unless it was already sent or an
+    /// earlier popup is still being torn down.
+    fn open_popup(&mut self) -> Task<Message> {
+        if self.closing.is_some() {
+            return Task::none();
+        }
+        let Some(popup) = self.popup.as_ref().filter(|popup| !popup.requested) else {
+            return Task::none();
+        };
+        let (id, parent, module, grab) = (popup.id, popup.parent, popup.module, popup.grab);
+        let positioner = popup_positioner(self.anchor(parent, module), popup.size, module);
+        if let Some(popup) = self.popup.as_mut() {
+            popup.requested = true;
+        }
+        log::debug!(
+            "opening popup {id:?} for {} on {parent:?}, grab={grab}",
+            module.name()
+        );
+        get_popup(SctkPopupSettings {
+            parent,
+            id,
+            positioner,
+            parent_size: None,
+            // A pointer-driven popup grabs so a click elsewhere dismisses it;
+            // a keybind-driven one has no serial to grab with.
+            grab,
+            close_with_children: true,
+            input_zone: None,
+        })
+    }
+
+    /// Where a module's cell is on a bar surface, for positioning its popup.
+    fn anchor(&self, parent: SurfaceId, module: ModuleId) -> Rectangle {
+        self.rects
+            .get(&(parent, module))
+            .copied()
+            .unwrap_or(Rectangle {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: self.config.height as f32,
+            })
     }
 
     fn toggle_popup(&mut self, parent: SurfaceId, module: ModuleId, grab: bool) -> Task<Message> {
@@ -596,59 +713,41 @@ impl Bar {
             return self.close_popup();
         }
 
-        let anchor = self
-            .rects
-            .get(&(parent, module))
-            .copied()
-            .unwrap_or(Rectangle {
-                x: 0.0,
-                y: 0.0,
-                width: 1.0,
-                height: self.config.height as f32,
-            });
-        let size = self.popup.as_ref().map_or((360, 240), |popup| popup.size);
-        let positioner = popup_positioner(anchor, size, module);
-
         // Keep the grabbing xdg-popup alive while moving between cells on the
         // same bar. Destroying it and creating a replacement in one update races
         // the compositor's `popup_done` and can consume the click without ever
         // mapping the replacement. Reposition is the protocol operation made
         // for this case; it also preserves the grab and lets the content
         // transition without flashing a second surface.
+        let anchor = self.anchor(parent, module);
         if let Some(popup) = self.popup.as_mut().filter(|popup| popup.parent == parent) {
             popup.module = module;
-            return reposition(popup.id, positioner);
+            if !popup.requested {
+                // Still held back: it opens at the new cell when it is sent.
+                popup.grab = grab;
+                return Task::none();
+            }
+            return reposition(popup.id, popup_positioner(anchor, popup.size, module));
         }
 
-        let previous = self.popup.take();
-        let id = SurfaceId::unique();
+        // Another bar's popup, if any, has to go first; this one waits for it.
+        let close = self.close_popup();
         self.popup = Some(Popup {
-            id,
+            id: SurfaceId::unique(),
             parent,
             module,
             size: (360, 240),
-        });
-        log::debug!(
-            "opening popup {id:?} for {} on {parent:?}, anchor {anchor:?}, grab={grab}",
-            module.name()
-        );
-
-        let open = get_popup(SctkPopupSettings {
-            parent,
-            id,
-            positioner,
-            parent_size: None,
-            // A pointer-driven popup grabs so a click elsewhere dismisses it;
-            // a keybind-driven one has no serial to grab with.
             grab,
-            close_with_children: true,
-            input_zone: None,
+            requested: false,
+            opened: false,
         });
-
-        match previous {
-            Some(previous) => destroy_popup(previous.id).chain(open),
-            None => open,
+        if let Some(closing) = self.closing {
+            log::debug!(
+                "{} popup waits for {closing:?} to be torn down",
+                module.name()
+            );
         }
+        Task::batch([close, self.open_popup()])
     }
 
     fn view_popup(&self, popup: &Popup) -> Element<'_, Message> {
@@ -722,6 +821,8 @@ impl Bar {
             .height(height);
 
         let mut group: Vec<(ModuleId, Element<'a, Message>)> = Vec::new();
+        // Accessory cells, held back to close the island they belong to.
+        let mut trailing: Vec<(ModuleId, Element<'a, Message>)> = Vec::new();
         let mut group_island = None;
 
         for &id in ids {
@@ -736,6 +837,7 @@ impl Bar {
             let joins = island == crate::theme::Island::Join
                 && group_island == Some(crate::theme::Island::Start);
             if !joins && !group.is_empty() {
+                group.append(&mut trailing);
                 row = row.push(self.island_group(
                     surface,
                     group_island,
@@ -747,8 +849,12 @@ impl Bar {
                 group_island = Some(island.opened());
             }
             group.push((id, content));
+            if let Some(accessory) = self.modules.accessory(id, ctx) {
+                trailing.push((id, accessory));
+            }
         }
         if !group.is_empty() {
+            group.append(&mut trailing);
             row = row.push(self.island_group(surface, group_island, group, ctx));
         }
 
@@ -764,6 +870,8 @@ impl Bar {
     ) -> Element<'a, Message> {
         let height = Length::Fixed(self.config.height as f32);
         let last = members.len().saturating_sub(1);
+        // Built-in modules already given a tracked cell in this island.
+        let mut tracked_ids = 0u64;
         // What the cells sit on, so a hover lifts away from it instead of
         // painting one flat colour that vanishes on the lighter roles.
         let island_bg = island
@@ -848,7 +956,15 @@ impl Bar {
             // Only a cell that can open a popup is tracked: the rectangle is
             // read in exactly one place, to anchor that popup, and the tracker
             // reports changed geometry and the geometry behind a click.
-            let cell: Element<'a, Message> = match (&self.tracker, clickable) {
+            // A module's accessory cell repeats its id; the popup anchors to
+            // the module's own cell, and one key has to mean one rectangle.
+            let tracked = clickable
+                && id.bit().is_none_or(|bit| {
+                    let first = tracked_ids & (1 << bit) == 0;
+                    tracked_ids |= 1 << bit;
+                    first
+                });
+            let cell: Element<'a, Message> = match (&self.tracker, tracked) {
                 (Some(tracker), true) => tracker.container((surface, id), cell),
                 _ => cell,
             };
@@ -955,4 +1071,184 @@ fn tick(fast: bool) -> Subscription<Message> {
             }
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::Application;
+    use cosmic::iced::event::wayland::PopupEvent;
+
+    // Date and power always have a popup, so neither needs live data.
+    const A: ModuleId = ModuleId::Date;
+    const B: ModuleId = ModuleId::Power;
+
+    /// A popup request as libcosmic receives it.
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        Open(SurfaceId),
+        Destroy(SurfaceId),
+        Reposition(SurfaceId),
+    }
+
+    struct Harness {
+        bar: Bar,
+        parent: SurfaceId,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            Self {
+                bar: Bar::init(Core::default(), Config::default()).0,
+                parent: SurfaceId::unique(),
+            }
+        }
+
+        /// Runs one update and returns the popup requests it sends right away,
+        /// and whether anything is left running (the teardown backstop).
+        fn step(&mut self, message: Message) -> (Vec<Sent>, bool) {
+            use cosmic::iced::runtime::{Action, platform_specific, task};
+            use futures::{FutureExt, StreamExt};
+            use platform_specific::wayland::{self, popup};
+
+            let Some(mut stream) = task::into_stream(self.bar.update(message)) else {
+                return (Vec::new(), false);
+            };
+            let mut sent = Vec::new();
+            loop {
+                match stream.next().now_or_never() {
+                    Some(Some(Action::PlatformSpecific(platform_specific::Action::Wayland(
+                        wayland::Action::Popup(action),
+                    )))) => sent.push(match action {
+                        popup::Action::Popup { popup } => Sent::Open(popup.id),
+                        popup::Action::Destroy { id } => Sent::Destroy(id),
+                        popup::Action::Reposition { id, .. } => Sent::Reposition(id),
+                        other => panic!("unexpected popup action {other:?}"),
+                    }),
+                    Some(Some(_)) => {}
+                    Some(None) => return (sent, false),
+                    None => return (sent, true),
+                }
+            }
+        }
+
+        fn toggle(&mut self, module: ModuleId) -> (Vec<Sent>, bool) {
+            self.step(Message::Toggle(self.parent, module))
+        }
+
+        fn done(&mut self, id: SurfaceId) -> (Vec<Sent>, bool) {
+            self.step(Message::PopupEvent(PopupEvent::Done, id))
+        }
+
+        /// iced reports the popup's window open.
+        fn opened(&mut self) {
+            let id = self.id();
+            self.step(Message::Sized(id, 420.0));
+        }
+
+        fn id(&self) -> SurfaceId {
+            self.bar.popup.as_ref().expect("a popup").id
+        }
+
+        fn module(&self) -> Option<ModuleId> {
+            self.bar.popup.as_ref().map(|popup| popup.module)
+        }
+    }
+
+    #[tokio::test]
+    async fn popup_asked_for_during_teardown_is_sent_after_done() {
+        let mut h = Harness::new();
+        let (sent, _) = h.toggle(A);
+        let old = h.id();
+        assert_eq!(sent, [Sent::Open(old)]);
+        h.opened();
+
+        // Seen open, so its Done is certain: no backstop.
+        assert_eq!(h.toggle(A), (vec![Sent::Destroy(old)], false));
+        assert_eq!(h.toggle(B), (vec![], false), "held back");
+        // Moving to another cell meanwhile only retargets it.
+        assert_eq!(h.toggle(A), (vec![], false));
+        assert_eq!(h.done(SurfaceId::unique()), (vec![], false));
+
+        let (sent, _) = h.done(old);
+        let new = h.id();
+        assert_ne!(new, old);
+        assert_eq!((sent, h.module()), (vec![Sent::Open(new)], Some(A)));
+        // A second Done, or the backstop, for the old one changes nothing.
+        assert_eq!(h.done(old), (vec![], false));
+        assert_eq!(h.step(Message::TeardownOverdue(old)), (vec![], false));
+        assert_eq!(h.module(), Some(A));
+    }
+
+    #[tokio::test]
+    async fn closing_a_held_back_popup_sends_nothing() {
+        let mut h = Harness::new();
+        h.toggle(A);
+        let old = h.id();
+        h.opened();
+        assert_eq!(
+            h.step(Message::ClosePopup),
+            (vec![Sent::Destroy(old)], false)
+        );
+        h.toggle(B);
+        assert_eq!(h.toggle(B), (vec![], false));
+        h.toggle(A);
+        assert_eq!(
+            h.step(Message::Control(crate::control::Command::Close)),
+            (vec![], false)
+        );
+        assert_eq!((h.done(old), h.module()), ((vec![], false), None));
+    }
+
+    #[tokio::test]
+    async fn popup_on_another_bar_waits_for_the_old_one() {
+        let mut h = Harness::new();
+        h.toggle(A);
+        let old = h.id();
+        h.opened();
+        h.parent = SurfaceId::unique();
+        assert_eq!(h.toggle(A), (vec![Sent::Destroy(old)], false));
+        let (sent, _) = h.done(old);
+        assert_eq!(sent, [Sent::Open(h.id())]);
+        assert_eq!(
+            h.bar.popup.as_ref().map(|popup| popup.parent),
+            Some(h.parent)
+        );
+    }
+
+    #[tokio::test]
+    async fn popup_closed_before_it_opened_arms_the_backstop() {
+        let mut h = Harness::new();
+        h.toggle(A);
+        let old = h.id();
+        // libcosmic may have dropped it, and then no Done comes.
+        assert_eq!(h.toggle(A), (vec![Sent::Destroy(old)], true));
+        h.toggle(B);
+        let (sent, _) = h.step(Message::TeardownOverdue(old));
+        assert_eq!((sent, h.module()), (vec![Sent::Open(h.id())], Some(B)));
+        assert_eq!(
+            h.done(old),
+            (vec![], false),
+            "a late Done belongs to nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn moving_between_cells_repositions_an_open_popup() {
+        let mut h = Harness::new();
+        h.toggle(A);
+        let id = h.id();
+        assert_eq!(h.toggle(B), (vec![Sent::Reposition(id)], false));
+        assert_eq!((h.id(), h.module()), (id, Some(B)));
+    }
+
+    #[tokio::test]
+    async fn compositor_dismissal_needs_no_wait() {
+        let mut h = Harness::new();
+        h.toggle(A);
+        let old = h.id();
+        assert_eq!(h.done(old), (vec![], false));
+        let (sent, _) = h.toggle(B);
+        assert_eq!(sent, [Sent::Open(h.id())]);
+    }
 }

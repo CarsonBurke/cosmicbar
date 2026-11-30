@@ -17,6 +17,7 @@ mod modules;
 mod popup;
 mod regions;
 mod reserve;
+mod session;
 mod slider;
 mod theme;
 mod tracked;

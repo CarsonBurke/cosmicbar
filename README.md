@@ -208,7 +208,7 @@ the second screenshot above. Install it with
 `cargo install --path . --bin cosmicbar-mlq` (together with the bar, whose
 frame protocol it tracks) and ensure Cargo's bin directory is
 on the bar's `PATH`, or configure the installed binary's absolute path. Source:
-[`src/bin/cosmicbar-mlq.rs`](src/bin/cosmicbar-mlq.rs). Protocol:
+[`src/bin/cosmicbar-mlq/`](src/bin/cosmicbar-mlq/). Protocol:
 [docs/extensions.md](docs/extensions.md).
 
 ## Compositor support

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::futures::{Stream, StreamExt};
-use cosmic::iced::{Alignment, Length, Padding, Subscription};
+use cosmic::iced::{Alignment, Padding, Subscription};
 use cosmic::{Apply, widget};
 
 use crate::bar::Message;
@@ -26,6 +26,7 @@ use crate::extension::{
 };
 use crate::modules::pointer::Pointer;
 use crate::modules::{Ctx, ModuleEvent};
+use crate::plot::Plot;
 
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -88,8 +89,6 @@ const PROGRESS_HEIGHT: f32 = 4.0;
 /// A row's sparkline: tall enough to show a trend's shape, short enough to
 /// sit under two lines of text without becoming the row.
 const SPARKLINE_HEIGHT: f32 = 16.0;
-/// A cell's sparkline, as wide as two or three digits beside it.
-const CELL_SPARKLINE_WIDTH: f32 = 24.0;
 
 /// A slider the user is moving. Drawn in place of the frame's value, because a
 /// knob that waited for the extension's answer would lag the pointer by a
@@ -118,6 +117,10 @@ pub struct State {
     revision: u64,
     run: u64,
     frame: Option<Arc<Frame>>,
+    /// The cell sparkline's geometry, kept across frames of the bar until the
+    /// next frame of the extension. Popup rows draw only while the popup is
+    /// open and go uncached.
+    cell_plot: Plot,
     /// Pipe to the running program, absent while it is being restarted.
     commands: Option<tokio::sync::mpsc::Sender<Command>>,
     /// A restarted process must supply its own frame before old controls can
@@ -143,6 +146,7 @@ impl State {
             revision: epoch(),
             run: 0,
             frame: None,
+            cell_plot: Plot::default(),
             commands: None,
             ready: false,
             open: false,
@@ -231,6 +235,7 @@ impl State {
         {
             self.confirm.cancel();
         }
+        self.cell_plot.invalidate();
         self.frame = Some(frame);
     }
 
@@ -438,15 +443,12 @@ impl State {
                     true => sparkline.color.color(&ctx.palette),
                     false => ctx.palette.muted(),
                 };
-                let strip = crate::sparkline::sparkline(
-                    &sparkline.values,
-                    color,
-                    (ctx.font_size * 0.8).round(),
-                    ctx.scale,
-                )
-                .min(sparkline.min)
-                .max(sparkline.max)
-                .width(Length::Fixed(CELL_SPARKLINE_WIDTH));
+                let (width, height) = crate::plot::cell_sparkline_size(ctx.font_size);
+                let strip = crate::plot::sparkline(&sparkline.values, color, height, ctx.scale)
+                    .min(sparkline.min)
+                    .max(sparkline.max)
+                    .width(width)
+                    .cache(&self.cell_plot);
                 widget::Row::new()
                     .push_maybe((!cell.glyph.is_empty()).then(|| {
                         crate::theme::glyph_text(cell.glyph.as_str(), ctx.font_size).class(class)
@@ -578,7 +580,7 @@ impl State {
         }
         if let Some(sparkline) = &row.sparkline {
             lines = lines.push(under(
-                crate::sparkline::sparkline(
+                crate::plot::sparkline(
                     &sparkline.values,
                     sparkline.color.color(&ctx.palette),
                     SPARKLINE_HEIGHT,

@@ -68,9 +68,9 @@ const MAX_FRAME_BYTES: usize = 1 << 18;
 /// any burst of clicks a pointer can produce, shallow enough that a wedged
 /// extension is noticed instead of growing a queue.
 const COMMAND_QUEUE: usize = 16;
-/// Points in one sparkline. Each is a column the bar lays out and draws on every
-/// frame, and a popup is a few hundred pixels wide: more points than that is
-/// drawing the same pixel twice.
+/// Points in one sparkline. Each is a vertex of the line the bar draws, and a
+/// popup is a few hundred pixels wide: more points than that is drawing the
+/// same pixel twice.
 pub const MAX_SPARKLINE: usize = 256;
 /// Positions on one slider. Past this a slider is a float the pointer cannot
 /// place anyway, and the bar steps through positions as integers.
@@ -192,10 +192,13 @@ fn accent() -> Role {
     Role::Accent
 }
 
-/// A run of values drawn as columns, oldest on the left.
+/// A run of values drawn as a filled line, oldest on the left.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sparkline {
+    /// `null` is a slot with no reading, held as `NaN`: the line breaks there
+    /// rather than bridging the gap (see [`crate::plot`]).
+    #[serde(deserialize_with = "gappy")]
     pub values: Vec<f32>,
     #[serde(default = "accent")]
     pub color: Role,
@@ -206,6 +209,12 @@ pub struct Sparkline {
     /// The value at the top edge. Defaults to the highest value.
     #[serde(default)]
     pub max: Option<f32>,
+}
+
+/// Sparkline values, with `null` read as a gap.
+fn gappy<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<f32>, D::Error> {
+    let values = Vec::<Option<f32>>::deserialize(deserializer)?;
+    Ok(values.into_iter().map(|v| v.unwrap_or(f32::NAN)).collect())
 }
 
 /// A level the user sets. The bar moves the knob itself while it is dragged
@@ -577,8 +586,10 @@ impl Check {
                 "a sparkline has at most {MAX_SPARKLINE} values"
             )));
         }
-        let bounds = sparkline.min.iter().chain(&sparkline.max);
-        if !sparkline.values.iter().chain(bounds).all(|v| v.is_finite()) {
+        // `NaN` can only be a `null` gap; an infinity is a number too large
+        // for an `f32`.
+        let mut bounds = sparkline.min.iter().chain(&sparkline.max);
+        if sparkline.values.iter().any(|v| v.is_infinite()) || !bounds.all(|v| v.is_finite()) {
             return Err(Invalid::Value("sparkline values must be finite".into()));
         }
         if let (Some(min), Some(max)) = (sparkline.min, sparkline.max)
@@ -994,6 +1005,8 @@ mod tests {
             r#"{"popup": [{"row": {"action": {"id": "a"}, "actions": [{"id": "b"}]}}]}"#,
             r#"{"popup": [{"row": {"actions": [{"id": ""}]}}]}"#,
             r#"{"popup": [{"row": {"sparkline": {"values": [1], "min": 2, "max": 1}}}]}"#,
+            r#"{"popup": [{"row": {"sparkline": {"values": [1e39]}}}]}"#,
+            r#"{"popup": [{"row": {"sparkline": {"values": [1], "max": null, "min": 1e39}}}]}"#,
             r#"{"cell": {"wheel": ""}}"#,
             r#"{"header": {"action": {"id": "x", "confirm": {"title": "?", "colour": "red"}}}}"#,
         ];
@@ -1007,6 +1020,28 @@ mod tests {
         );
         let decoded = session(&[r#"{"hello":{"protocol":2}}"#, &long]);
         assert!(malformed(&decoded[1]).contains("at most"));
+    }
+
+    #[test]
+    fn a_null_sparkline_value_is_a_gap() {
+        let decoded = session(&[
+            r#"{"hello":{"protocol":2}}"#,
+            r#"{"cell": {"sparkline": {"values": [1, null, 3]}}}"#,
+        ]);
+        let Decoded::Frame(frame) = &decoded[1] else {
+            panic!("{decoded:?}");
+        };
+        let values = &frame
+            .cell
+            .as_ref()
+            .unwrap()
+            .sparkline
+            .as_ref()
+            .unwrap()
+            .values;
+        assert_eq!(values[0], 1.0);
+        assert!(values[1].is_nan());
+        assert_eq!(values[2], 3.0);
     }
 
     #[test]

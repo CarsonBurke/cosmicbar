@@ -245,7 +245,7 @@ impl State {
         let sample = self.sample.as_ref()?;
         let palette = &ctx.palette;
         let color = attention(sample, palette);
-        let (width, height) = spark_size(ctx.font_size);
+        let (width, height) = plot::cell_sparkline_size(ctx.font_size);
         let usage = [
             plot::sparkline(self.usage.last(SPARK_SLOTS), color, height, ctx.scale)
                 .min(Some(0.0))
@@ -426,12 +426,6 @@ fn attention(sample: &Sample, palette: &Palette) -> Color {
         1 => palette.yellow,
         _ => palette.red,
     }
-}
-
-/// A sparkline as tall as the digits beside it and twice as wide.
-fn spark_size(font_size: f32) -> (f32, f32) {
-    let height = (font_size * 0.9).round();
-    (2.0 * height, height)
 }
 
 fn stalled_text(stalled: f32) -> String {

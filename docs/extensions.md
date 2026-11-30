@@ -143,7 +143,8 @@ Protocol 2 fills a row out. Under its lines, in this order, a row draws its
 - `actions` is a list of buttons, drawn left to right. A row has `action` or
   `actions`, not both. An empty list is allowed.
 - A `<sparkline>` is `{"values": [3, 5, 4], "color": <role>, "min": 0, "max":
-  100}`: one column per value, oldest first, at most 256 values. `color`
+  100}`: a filled line through the values, oldest first, at most 256 of them;
+  `null` is a missing reading and breaks the line. `color`
   defaults to `accent`. Without `min` the floor is the smaller of 0 and the
   lowest value, and without `max` the top is the highest value.
 - A `<slider>` is `{"id": …, "value": 40, "min": 0, "max": 100, "step": 1,

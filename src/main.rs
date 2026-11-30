@@ -22,7 +22,6 @@ mod regions;
 mod reserve;
 mod session;
 mod slider;
-mod sparkline;
 mod theme;
 mod toggle;
 mod tracked;

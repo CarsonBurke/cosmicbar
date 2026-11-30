@@ -784,7 +784,7 @@ pub fn row<'a>(
     let button = widget::button::custom(content.into())
         .width(Length::Fill)
         .padding([ROW_INSET_Y, ROW_INSET_X])
-        .class(crate::theme::cell(palette.fg(), crate::theme::ROW_CORNERS))
+        .class(crate::theme::row(palette))
         .on_press_maybe(on_press);
     // A row with nothing to press is a line of text that happens to be laid out
     // like a row: lighting up under the pointer would promise a click it does

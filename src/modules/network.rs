@@ -1343,17 +1343,28 @@ fn rate_stream(iface: &Arc<str>) -> Boxed {
     let iface = Arc::clone(iface);
     Box::pin(cosmic::iced::stream::channel(4, async move |mut sender| {
         let mut previous: Option<(Instant, u64, u64)> = None;
+        // What the popup last showed. A reading that would print the same
+        // (an idle link at `0 B/s`, a steady stream at `12 kB/s`) is not
+        // sent: every message rebuilds every surface, and this one would
+        // repaint identical pixels once a second.
+        let mut shown: Option<(String, String)> = None;
         loop {
             if let Some((rx, tx)) = counters(&iface) {
                 let now = Instant::now();
                 if let Some((then, rx0, tx0)) = previous {
                     let seconds = now.duration_since(then).as_secs_f64().max(0.001);
-                    let event = Event::Rates {
-                        rx: rx.saturating_sub(rx0) as f64 / seconds,
-                        tx: tx.saturating_sub(tx0) as f64 / seconds,
-                    };
-                    if sender.send(event_message(event)).await.is_err() {
-                        return;
+                    let rx = rx.saturating_sub(rx0) as f64 / seconds;
+                    let tx = tx.saturating_sub(tx0) as f64 / seconds;
+                    let reading = (rate(rx), rate(tx));
+                    if shown.as_ref() != Some(&reading) {
+                        shown = Some(reading);
+                        if sender
+                            .send(event_message(Event::Rates { rx, tx }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
                     }
                 }
                 previous = Some((now, rx, tx));

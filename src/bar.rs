@@ -185,8 +185,6 @@ pub struct Bar {
     /// The bar surface switched to Exclusive keyboard interactivity for a
     /// popup without a grab, if any.
     exclusive: Option<SurfaceId>,
-    /// The last key carried to the popup; see [`crate::focus::Keys`].
-    keys: crate::focus::Keys,
 }
 
 impl cosmic::Application for Bar {
@@ -216,7 +214,6 @@ impl cosmic::Application for Bar {
                 tracker: None,
                 rects: HashMap::new(),
                 exclusive: None,
-                keys: Default::default(),
             },
             modules::brightness::State::load_modes(),
         )
@@ -299,14 +296,13 @@ impl cosmic::Application for Bar {
             // Nothing to change: the point is the frame this message causes.
             Message::CursorLeft => Task::none(),
             // A key the popup saw itself already reached its widgets; only one
-            // that landed on a bar surface needs carrying over. The popup's
-            // scope takes it on the redraw this message causes.
-            Message::PopupKey(surface, key, modifiers) => {
-                if self.popup.as_ref().is_some_and(|popup| popup.id != surface) {
-                    self.keys.push(key, modifiers);
+            // that landed on a bar surface needs carrying over.
+            Message::PopupKey(surface, key, modifiers) => match &self.popup {
+                Some(popup) if popup.id != surface => {
+                    crate::focus::deliver(popup.module, key, modifiers)
                 }
-                Task::none()
-            }
+                _ => Task::none(),
+            },
             // Popups resize too; only a bar has a width or a scale to keep.
             Message::Sized(surface, width) => {
                 match self.bars.iter_mut().find(|bar| bar.surface == surface) {
@@ -741,13 +737,9 @@ impl Bar {
 
         autosize::autosize(
             crate::popup::transition(
-                crate::hover::guard(crate::focus::scope(
-                    content,
-                    popup.module,
-                    self.keys.pending(),
-                ))
-                .apply(widget::container)
-                .class(crate::theme::popup(ctx.palette)),
+                crate::hover::guard(crate::focus::scope(content, popup.module))
+                    .apply(widget::container)
+                    .class(crate::theme::popup(ctx.palette)),
                 popup.module,
             ),
             AUTOSIZE_ID.clone(),

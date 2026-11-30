@@ -22,19 +22,14 @@
 //! **Where the keys come from.** niri keeps keyboard focus on the bar's layer
 //! surface while a popup is open (see `popup::field`), and iced hands a key only
 //! to the surface that has focus. So the popup's widgets usually never see a
-//! key. The bar's event listener picks out the keys a popup wants ([`wanted`])
-//! and queues them in its [`Keys`], which the bar hands to the scope when it
-//! builds the popup. The message that queued the key repaints every surface, and
-//! on the popup's redraw the scope replays the key into its own subtree as if it
-//! had arrived there, then moves focus if nothing took it - inside the frame
-//! that shows the result, with whatever it publishes going out through the
-//! ordinary shell.
-//!
-//! The obvious route, a widget operation that carries the key to the scope and
-//! returns the messages, does not hold up: the operation runs at once, but the
-//! task that brings its answer back is only polled the next time the event
-//! loop wakes, which in practice is up to a second later. A focus move or a
-//! press that lands a second after its key is not keyboard operation.
+//! key. The bar's event listener picks out the keys a popup wants ([`wanted`]),
+//! and the bar answers each with [`deliver`]: a widget operation that hands the
+//! key to the scope. The runtime runs it right after that update, against the
+//! rebuilt interfaces; the scope replays the key into its own subtree as if it
+//! had arrived there and moves focus if nothing took it, so the frame the
+//! update asks for already shows the move. Whatever the key did - a press, a
+//! slider step, `ClosePopup` - comes back as the task's output, which the
+//! event loop takes on its next turn like any other task's.
 //!
 //! If a compositor does give the popup the keyboard, the scope sees the same
 //! keys as ordinary events and does the same thing.
@@ -48,6 +43,7 @@
 //! snapshot - the same one every module listener's existence reflects.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use cosmic::iced::advanced::widget::operation::scrollable::AbsoluteOffset;
@@ -58,7 +54,7 @@ use cosmic::iced::advanced::{
 };
 use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
 use cosmic::iced::{Event, Length, Rectangle, Size, Vector};
-use cosmic::{Element, Renderer, Theme};
+use cosmic::{Element, Renderer, Task, Theme};
 
 use crate::bar::Message;
 use crate::modules::ModuleId;
@@ -134,52 +130,81 @@ fn wanted_with(bits: u8, key: &Key, modifiers: Modifiers) -> bool {
     }
 }
 
-/// A key on its way to the popup, numbered so the scope handles it once.
-#[derive(Debug, Clone)]
-pub struct Pending {
-    serial: u64,
-    key: Key,
-    modifiers: Modifiers,
+/// Hand a key that landed on a bar surface to `module`'s popup, which takes it
+/// as if it had landed there. The task yields what the key did.
+pub fn deliver(module: ModuleId, key: Key, modifiers: Modifiers) -> cosmic::app::Task<Message> {
+    cosmic::iced::advanced::widget::operate(Deliver {
+        module,
+        key: Some((key, modifiers)),
+        messages: Cell::new(Vec::new()),
+    })
+    .then(|messages: Vec<Message>| {
+        Task::batch(
+            messages
+                .into_iter()
+                .map(|message| Task::done(cosmic::Action::App(message))),
+        )
+    })
 }
 
-/// The bar's queue of one: the last key carried to the popup.
-#[derive(Debug, Default)]
-pub struct Keys {
-    serial: u64,
-    pending: Option<Pending>,
+/// What a [`scope`] shows a passing operation: the module it belongs to, and
+/// once it has been handed a key, what the key did.
+enum Mailbox {
+    Open(ModuleId),
+    Key(Key, Modifiers),
+    Handled(Vec<Message>),
 }
 
-impl Keys {
-    /// A key for the popup. The message that brought it repaints the popup,
-    /// which is when the scope takes it.
-    pub fn push(&mut self, key: Key, modifiers: Modifiers) {
-        self.serial += 1;
-        self.pending = Some(Pending {
-            serial: self.serial,
-            key,
-            modifiers,
-        });
+/// The operation behind [`deliver`].
+struct Deliver {
+    module: ModuleId,
+    /// `None` once a scope has taken it.
+    key: Option<(Key, Modifiers)>,
+    /// A `Cell` because `finish` only borrows.
+    messages: Cell<Vec<Message>>,
+}
+
+impl Operation<Vec<Message>> for Deliver {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Vec<Message>>)) {
+        // Nothing left to find once the scope has the key.
+        if self.key.is_some() {
+            operate(self);
+        }
     }
 
-    pub fn pending(&self) -> Option<&Pending> {
-        self.pending.as_ref()
+    fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Any) {
+        let Some(mailbox) = state.downcast_mut::<Mailbox>() else {
+            return;
+        };
+        match mailbox {
+            Mailbox::Open(module) if *module == self.module => {
+                if let Some((key, modifiers)) = self.key.take() {
+                    *mailbox = Mailbox::Key(key, modifiers);
+                }
+            }
+            Mailbox::Handled(messages) => self.messages.set(std::mem::take(messages)),
+            Mailbox::Open(_) | Mailbox::Key(..) => {}
+        }
+    }
+
+    fn finish(&self) -> Outcome<Vec<Message>> {
+        match self.messages.take() {
+            messages if messages.is_empty() => Outcome::None,
+            messages => Outcome::Some(messages),
+        }
     }
 }
 
 /// The popup's root: everything above happens inside it. `module` keys its
 /// state, so a popup switched to another module starts with nothing focused
 /// rather than with focus on whatever widget sits where the old one's was.
-/// `pending` is the bar's last carried key; one the scope has not handled yet
-/// is handled on its next update.
 pub fn scope<'a>(
     content: impl Into<Element<'a, Message>>,
     module: ModuleId,
-    pending: Option<&Pending>,
 ) -> Element<'a, Message> {
     Element::new(Focus {
         content: content.into(),
         role: Role::Scope(module),
-        pending: pending.cloned(),
     })
 }
 
@@ -189,7 +214,6 @@ pub fn inert<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Messag
     Element::new(Focus {
         content: content.into(),
         role: Role::Inert,
-        pending: None,
     })
 }
 
@@ -207,7 +231,6 @@ pub fn tabs<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message
     Element::new(Focus {
         content: content.into(),
         role: Role::Tabs,
-        pending: None,
     })
 }
 
@@ -221,15 +244,10 @@ enum Role {
 struct Focus<'a> {
     content: Element<'a, Message>,
     role: Role,
-    pending: Option<Pending>,
 }
 
 struct State {
     role: Role,
-    /// The serial of the last [`Pending`] key handled. A scope starts out
-    /// having handled whatever was pending when it was made, so a key meant
-    /// for a popup that has since closed is never replayed into the next.
-    handled: u64,
 }
 
 /// Where a key asks focus to go.
@@ -735,10 +753,7 @@ impl Widget<Message, Theme, Renderer> for Focus<'_> {
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(State {
-            role: self.role,
-            handled: self.pending.as_ref().map_or(0, |pending| pending.serial),
-        })
+        tree::State::new(State { role: self.role })
     }
 
     fn size(&self) -> Size<Length> {
@@ -757,8 +772,7 @@ impl Widget<Message, Theme, Renderer> for Focus<'_> {
         let state = tree.state.downcast_mut::<State>();
         if state.role != self.role {
             // Another module's popup on the same surface: nothing of the old
-            // one's focus, scroll or press state carries over, and nor does a
-            // key meant for it.
+            // one's focus, scroll or press state carries over.
             tree.state = self.state();
             tree.children = self.children();
             return;
@@ -786,12 +800,20 @@ impl Widget<Message, Theme, Renderer> for Focus<'_> {
     ) {
         let bounds = layout.bounds();
         match self.role {
-            Role::Scope(_) => self.content.as_widget_mut().operate(
-                &mut tree.children[0],
-                layout,
-                renderer,
-                operation,
-            ),
+            Role::Scope(module) => {
+                let mut mailbox = Mailbox::Open(module);
+                operation.custom(None, bounds, &mut mailbox);
+                if let Mailbox::Key(key, modifiers) = mailbox {
+                    let handled = self.handle(tree, layout, renderer, &key, modifiers);
+                    operation.custom(None, bounds, &mut Mailbox::Handled(handled.messages));
+                }
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    operation,
+                );
+            }
             Role::Inert => self.content.as_widget_mut().operate(
                 &mut tree.children[0],
                 layout,
@@ -822,20 +844,6 @@ impl Widget<Message, Theme, Renderer> for Focus<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        // A key carried over from the bar, on the first event after the
-        // rebuild that brought it: the redraw the carrying message caused.
-        if let Some(pending) = self
-            .pending
-            .take()
-            .filter(|pending| pending.serial > tree.state.downcast_ref::<State>().handled)
-        {
-            tree.state.downcast_mut::<State>().handled = pending.serial;
-            let handled = self.handle(tree, layout, renderer, &pending.key, pending.modifiers);
-            for message in handled.messages {
-                shell.publish(message);
-            }
-            shell.request_redraw();
-        }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -1072,6 +1080,7 @@ mod tests {
     /// A popup built of real widgets, driven the way the bar drives it.
     mod live {
         use super::*;
+        use cosmic::iced::advanced::widget::operation;
         use cosmic::iced::{Font, Pixels};
         use cosmic::widget;
 
@@ -1137,7 +1146,6 @@ mod tests {
         /// after every message, then handed the redraw that rebuild causes.
         struct Harness {
             content: Box<dyn Fn() -> Element<'static, Message>>,
-            keys: Keys,
             popup: Element<'static, Message>,
             tree: Tree,
             node: layout::Node,
@@ -1150,16 +1158,14 @@ mod tests {
             }
 
             fn with(content: impl Fn() -> Element<'static, Message> + 'static) -> Self {
-                let keys = Keys::default();
                 let renderer = Renderer::new(Font::DEFAULT, Pixels(14.0));
-                let mut popup = scope(content(), ModuleId::Volume, keys.pending());
+                let mut popup = scope(content(), ModuleId::Volume);
                 let mut tree = Tree::new(&popup);
                 let node = popup
                     .as_widget_mut()
                     .layout(&mut tree, &renderer, &Self::limits());
                 Self {
                     content: Box::new(content),
-                    keys,
                     popup,
                     tree,
                     node,
@@ -1171,32 +1177,48 @@ mod tests {
                 layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0))
             }
 
-            /// What the popup publishes for `key` carried from the bar.
-            fn key(&mut self, key: Key, modifiers: Modifiers) -> Vec<Message> {
-                self.keys.push(key, modifiers);
-                self.popup = scope((self.content)(), ModuleId::Volume, self.keys.pending());
+            /// What `key` carried from the bar does to `module`'s popup: the
+            /// popup is rebuilt by the update that carried it, then the runtime
+            /// runs [`deliver`]'s operation over it.
+            fn deliver(
+                &mut self,
+                module: ModuleId,
+                key: Key,
+                modifiers: Modifiers,
+            ) -> Vec<Message> {
+                self.popup = scope((self.content)(), ModuleId::Volume);
                 self.tree.diff(&mut self.popup);
                 self.node = self.popup.as_widget_mut().layout(
                     &mut self.tree,
                     &self.renderer,
                     &Self::limits(),
                 );
-                let mut messages = Vec::new();
-                let mut shell = Shell::new(&mut messages);
-                let layout = Layout::new(&self.node);
-                self.popup.as_widget_mut().update(
-                    &mut self.tree,
-                    &Event::Window(cosmic::iced::window::Event::RedrawRequested(
-                        cosmic::iced::time::Instant::now(),
-                    )),
-                    layout,
-                    mouse::Cursor::Unavailable,
-                    &self.renderer,
-                    &mut clipboard::Null,
-                    &mut shell,
-                    &layout.bounds(),
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let mut operation = operation::map(
+                    Deliver {
+                        module,
+                        key: Some((key, modifiers)),
+                        messages: Cell::new(Vec::new()),
+                    },
+                    move |messages| {
+                        let _ = sender.send(messages);
+                    },
                 );
-                messages
+                self.popup.as_widget_mut().operate(
+                    &mut self.tree,
+                    Layout::new(&self.node),
+                    &self.renderer,
+                    &mut operation,
+                );
+                assert!(matches!(
+                    operation.finish(),
+                    Outcome::None | Outcome::Some(())
+                ));
+                receiver.try_iter().flatten().collect()
+            }
+
+            fn key(&mut self, key: Key, modifiers: Modifiers) -> Vec<Message> {
+                self.deliver(ModuleId::Volume, key, modifiers)
             }
 
             fn named(&mut self, named: Named) -> Vec<Message> {
@@ -1216,8 +1238,8 @@ mod tests {
             }
         }
 
-        /// Focus moving publishes nothing: it is drawn in the frame that
-        /// handled the key.
+        /// Focus moving publishes nothing: the operation moved it before the
+        /// frame that shows it.
         fn moved(messages: &[Message]) -> bool {
             messages.is_empty()
         }
@@ -1247,38 +1269,28 @@ mod tests {
         }
 
         #[test]
-        fn a_key_is_handled_once_and_never_by_the_next_popup() {
+        fn a_key_for_another_popup_is_left_alone() {
             let _turn = open();
             let mut popup = Harness::new(false);
+            let escape = Key::Named(Named::Escape);
+            assert!(
+                popup
+                    .deliver(ModuleId::Power, escape.clone(), Modifiers::empty())
+                    .is_empty()
+            );
+            let down = Key::Named(Named::ArrowDown);
+            assert!(
+                popup
+                    .deliver(ModuleId::Power, down, Modifiers::empty())
+                    .is_empty()
+            );
+            assert_eq!(popup.focused(), None);
             assert!(matches!(
-                popup.named(Named::Escape).as_slice(),
+                popup
+                    .deliver(ModuleId::Volume, escape, Modifiers::empty())
+                    .as_slice(),
                 [Message::ClosePopup]
             ));
-            // Rebuilt by any later message, with the same key still pending.
-            let redraw = |popup: &mut Harness, module| {
-                popup.popup = scope((popup.content)(), module, popup.keys.pending());
-                popup.tree.diff(&mut popup.popup);
-                let mut messages = Vec::new();
-                let layout = Layout::new(&popup.node);
-                popup.popup.as_widget_mut().update(
-                    &mut popup.tree,
-                    &Event::Window(cosmic::iced::window::Event::RedrawRequested(
-                        cosmic::iced::time::Instant::now(),
-                    )),
-                    layout,
-                    mouse::Cursor::Unavailable,
-                    &popup.renderer,
-                    &mut clipboard::Null,
-                    &mut Shell::new(&mut messages),
-                    &layout.bounds(),
-                );
-                messages
-            };
-            assert!(redraw(&mut popup, ModuleId::Volume).is_empty(), "handled");
-            assert!(
-                redraw(&mut popup, ModuleId::Power).is_empty(),
-                "another popup"
-            );
         }
 
         #[test]

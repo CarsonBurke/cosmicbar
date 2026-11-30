@@ -316,15 +316,18 @@ macro_rules! modules {
             }
 
             /// Tell each extension whether its popup is the one on screen, so a
-            /// program only gathers popup detail while it can be seen.
-            pub fn set_popup(&mut self, open: Option<ModuleId>) {
+            /// program only gathers popup detail while it can be seen. Returns
+            /// the work a module's dismissal left to do, such as ending a scan
+            /// the popup started.
+            pub fn set_popup(&mut self, open: Option<ModuleId>) -> Task<Message> {
                 // Popup dismissal can originate at the compositor, output
                 // removal or another module. Transient gestures, destructive
                 // confirmations and settled row outcomes belong to the
                 // visible popup, not the next one.
-                if let Some(closed) = self.open.filter(|closed| open != Some(*closed)) {
-                    self.dismissed(closed);
-                }
+                let dismissed = match self.open.filter(|closed| open != Some(*closed)) {
+                    Some(closed) => self.dismissed(closed),
+                    None => Task::none(),
+                };
                 if let Some(opened) = open.filter(|opened| self.open != Some(*opened)) {
                     self.opened(opened);
                 }
@@ -332,6 +335,7 @@ macro_rules! modules {
                 for (index, state) in &mut self.extensions {
                     state.set_open(open == Some(ModuleId::Extension(*index)));
                 }
+                dismissed
             }
 
             pub fn update(&mut self, event: ModuleEvent) -> Task<Message> {
@@ -417,16 +421,19 @@ modules! {
 
 impl Modules {
     /// `id`'s popup just left the screen. Only modules holding state that
-    /// belongs to an open popup are told; their dismissals return no work.
-    fn dismissed(&mut self, id: ModuleId) {
-        let _ = match id {
+    /// belongs to an open popup are told.
+    fn dismissed(&mut self, id: ModuleId) -> Task<Message> {
+        match id {
             ModuleId::Power => self.power.update(power::Event::Dismiss),
             ModuleId::Mpris => self.mpris.update(mpris::Event::Dismiss),
             ModuleId::Notifications => self.notifications.update(notifications::Event::Closed),
             ModuleId::Network => self.network.update(network::Event::Closed),
             ModuleId::Taskbar => self.taskbar.update(taskbar::Event::Dismissed),
-            _ => return,
-        };
+            // A scan started from the popup is the popup's: it must not keep
+            // the radio busy, and the bus noisy, once nobody is looking.
+            ModuleId::Bluetooth => self.bluetooth.update(bluetooth::Event::Closed),
+            _ => Task::none(),
+        }
     }
 
     /// `id`'s popup just came on screen. The counterpart of [`Self::dismissed`],

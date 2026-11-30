@@ -344,10 +344,11 @@ impl cosmic::Application for Bar {
         // Extensions are told which popup is open here rather than at each site
         // that opens or closes one: the compositor dismisses popups on its own,
         // so the only reliable moment is after whatever just happened.
-        self.modules
+        let dismissed = self
+            .modules
             .set_popup(self.popup.as_ref().map(|popup| popup.module));
         crate::slider::set_routing(self.popup.is_some());
-        task
+        join(task, dismissed)
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -912,6 +913,19 @@ fn popup_positioner(anchor: Rectangle, size: (u32, u32), module: ModuleId) -> Sc
         constraint_adjustment: 15,
         offset: (0, 4),
         reactive: true,
+    }
+}
+
+/// Both tasks, without a batch when either is empty. `Task::batch` always
+/// builds and spawns a stream, even around two empty tasks, and this runs after
+/// every message the bar handles.
+fn join(first: Task<Message>, second: Task<Message>) -> Task<Message> {
+    // Every task constructor that does work counts one unit, so zero units is
+    // a task with nothing to run.
+    match (first.units(), second.units()) {
+        (_, 0) => first,
+        (0, _) => second,
+        _ => Task::batch([first, second]),
     }
 }
 

@@ -432,6 +432,10 @@ impl Modules {
             // A scan started from the popup is the popup's: it must not keep
             // the radio busy, and the bus noisy, once nobody is looking.
             ModuleId::Bluetooth => self.bluetooth.update(bluetooth::Event::Closed),
+            ModuleId::Tray => {
+                tray::popup_shown(false);
+                Task::none()
+            }
             _ => Task::none(),
         }
     }
@@ -439,8 +443,12 @@ impl Modules {
     /// `id`'s popup just came on screen. The counterpart of [`Self::dismissed`],
     /// for the module that needs to know someone is looking again.
     fn opened(&mut self, id: ModuleId) {
-        if id == ModuleId::Network {
-            let _ = self.network.update(network::Event::Opened);
+        match id {
+            ModuleId::Network => {
+                let _ = self.network.update(network::Event::Opened);
+            }
+            ModuleId::Tray => tray::popup_shown(true),
+            _ => {}
         }
     }
 

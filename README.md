@@ -148,8 +148,16 @@ KDE's. Watcher unregister signals remove exited apps and withdrawn items
 immediately, without polling; removing the selected item also closes its menu.
 Unavailable items do not prevent later applications from appearing.
 
-The power popup asks for confirmation before logging out, rebooting or powering
-off. Cancel or dismiss the popup to return to the normal menu.
+Log out, reboot and power off take two presses: the first turns the row into a
+confirmation, the second (on its `log out`, `reboot now` or `power off` chip)
+does it. Cancel, Escape, closing the popup or eight seconds without the second
+press put the row back. The notifications popup's `dismiss all` asks the same
+way; a right-click on the bell still dismisses everything at once.
+
+Joining or dropping a network and the power actions keep the popup open and
+answer in the row that started them: pending, then the result or the reason it
+failed. A power action that succeeds closes the popup, since it takes you away
+from the desktop.
 
 Brightness discovers internal panels and external monitors together. Open its
 popup or reload to discover newly connected displays; background DDC reads stop

@@ -76,7 +76,8 @@ pub enum Event {
         output: Option<Arc<str>>,
         forward: bool,
     },
-    /// Result of an action, so a refusal reaches the log instead of vanishing.
+    /// Result of an action. A refusal is shown in the taskbar's popup, the
+    /// one place the niri modules have to say anything.
     Acted(Result<(), String>),
 }
 
@@ -101,6 +102,9 @@ pub struct State {
     /// being handed a copy every frame.
     outputs: HashMap<Arc<str>, Range<usize>>,
     connected: bool,
+    /// The last action failed and the taskbar was told, so the next one that
+    /// works has to tell it too.
+    failing: bool,
     /// Rate limit for pointer scrolling, see [`SCROLL_INTERVAL`].
     last_cycle: Option<Instant>,
 }
@@ -192,10 +196,21 @@ impl State {
                 self.last_cycle = Some(now);
                 return focus(WorkspaceReferenceArg::Id(target));
             }
-            // No popup to show it in, so a refusal goes to the log and the
-            // next event stream snapshot restores the truth on screen.
-            Event::Acted(Err(error)) => log::warn!("workspaces: {error}"),
-            Event::Acted(Ok(())) => {}
+            // The pills have no popup of their own; the taskbar's shows it.
+            // A success only travels after a failure, so a working click
+            // costs nothing beyond itself.
+            Event::Acted(result) => {
+                let failed = result.is_err();
+                if failed || std::mem::take(&mut self.failing) {
+                    self.failing = failed;
+                    return Task::done(cosmic::Action::App(Message::Module(
+                        ModuleEvent::Taskbar(crate::modules::taskbar::Event::Ipc(
+                            crate::modules::taskbar::Source::Workspaces,
+                            result,
+                        )),
+                    )));
+                }
+            }
         }
         Task::none()
     }
@@ -588,4 +603,23 @@ fn project(event: NiriEvent) -> Option<Event> {
 /// Wrap a module event for the bar's message type.
 fn event_message(event: Event) -> Message {
     Message::Module(ModuleEvent::Workspaces(event))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn forwarded(task: &Task<Message>) -> bool {
+        // A forwarded result is a ready task; nothing else here returns one.
+        task.units() > 0
+    }
+
+    #[test]
+    fn only_a_failure_and_the_success_after_it_reach_the_taskbar() {
+        let mut state = State::default();
+        assert!(!forwarded(&state.update(Event::Acted(Ok(())))));
+        assert!(forwarded(&state.update(Event::Acted(Err("refused".into())))));
+        assert!(forwarded(&state.update(Event::Acted(Ok(())))));
+        assert!(!forwarded(&state.update(Event::Acted(Ok(())))));
+    }
 }

@@ -424,6 +424,7 @@ impl Modules {
             ModuleId::Mpris => self.mpris.update(mpris::Event::Dismiss),
             ModuleId::Notifications => self.notifications.update(notifications::Event::Closed),
             ModuleId::Network => self.network.update(network::Event::Closed),
+            ModuleId::Taskbar => self.taskbar.update(taskbar::Event::Dismissed),
             _ => return,
         };
     }

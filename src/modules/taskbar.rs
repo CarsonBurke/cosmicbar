@@ -72,15 +72,35 @@ pub enum Event {
     /// Full workspace table, for the output/workspace grouping.
     Workspaces(Arc<Vec<Workspace>>),
     WorkspaceActivated { id: u64, focused: bool },
-    /// The event stream went away; the subscription is retrying.
-    Disconnected,
+    /// The event stream went away, and why; the subscription is retrying.
+    Disconnected(String),
     /// A window was clicked: focus it (and leave the popup, if we are in one).
     Focus { id: u64, from_popup: bool },
     Close(u64),
     /// A workspace heading in the popup was clicked.
     FocusWorkspace(u64),
-    /// Result of an action, so a refusal is visible instead of silent.
-    Acted(Result<(), String>),
+    /// How a niri action asked for by `Source` went, so a refusal is visible
+    /// instead of silent: this popup is the one place the niri modules can
+    /// say anything, so the workspace pills report here too.
+    Ipc(Source, Result<(), String>),
+    /// The popup closed.
+    Dismissed,
+}
+
+/// Which module's niri request a failure belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Taskbar,
+    Workspaces,
+}
+
+impl Source {
+    fn what(self) -> &'static str {
+        match self {
+            Self::Taskbar => "window action failed",
+            Self::Workspaces => "workspace switch failed",
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -95,6 +115,12 @@ pub struct State {
     /// window arrives, never per frame: the freedesktop lookup touches the disk.
     icons: HashMap<String, AppIcon>,
     connected: bool,
+    /// Why the event stream last dropped, while it is down.
+    lost: Option<String>,
+    /// The last niri action that failed and whose module asked for it, until
+    /// that module's next action works, the stream reconnects or the popup
+    /// closes.
+    failure: Option<(Source, String)>,
 }
 
 /// One output's workspaces, in the order the bar lists them.
@@ -165,7 +191,7 @@ impl State {
                     self.learn_icon(window);
                     self.windows.insert(window.id, window.clone());
                 }
-                self.connected = true;
+                self.reconnected();
             }
             Event::Changed(window) => {
                 self.learn_icon(&window);
@@ -177,7 +203,7 @@ impl State {
                     }
                 }
                 self.windows.insert(window.id, window);
-                self.connected = true;
+                self.reconnected();
             }
             Event::Closed(id) => {
                 self.windows.remove(&id);
@@ -201,7 +227,7 @@ impl State {
             }
             Event::Workspaces(workspaces) => {
                 self.workspaces = Arc::unwrap_or_clone(workspaces);
-                self.connected = true;
+                self.reconnected();
             }
             Event::WorkspaceActivated { id, focused } => {
                 let output = self
@@ -218,7 +244,10 @@ impl State {
                     }
                 }
             }
-            Event::Disconnected => self.connected = false,
+            Event::Disconnected(reason) => {
+                self.connected = false;
+                self.lost = Some(reason);
+            }
             Event::Focus { id, from_popup } => {
                 let focus = act_task(Action::FocusWindow { id });
                 // Picking a window out of the list is the end of that
@@ -244,15 +273,31 @@ impl State {
                     Task::done(cosmic::Action::App(Message::ClosePopup)),
                 ]);
             }
-            // The popup has no room for an error line, and the next event
-            // stream update restores the truth on screen anyway.
-            Event::Acted(Err(error)) => log::warn!("taskbar: {error}"),
-            Event::Acted(Ok(())) => {}
+            Event::Ipc(source, Err(error)) => {
+                log::warn!("niri: {}: {error}", source.what());
+                self.failure = Some((source, error));
+            }
+            Event::Ipc(source, Ok(())) => {
+                if self.failure.as_ref().is_some_and(|(failed, _)| *failed == source) {
+                    self.failure = None;
+                }
+            }
+            Event::Dismissed => self.failure = None,
         }
         if reorder {
             self.reorder();
         }
         Task::none()
+    }
+
+    /// A table from the event stream arrived: niri is answering again, so
+    /// whatever failed while it was not is old news.
+    fn reconnected(&mut self) {
+        if !self.connected {
+            self.failure = None;
+        }
+        self.connected = true;
+        self.lost = None;
     }
 
     /// The strip's windows for this frame's output, in `taskbar_scope`'s
@@ -413,8 +458,22 @@ impl State {
         Some(
             card.maybe((total == 0).then(|| popup::detail("no windows on this output", ctx)))
                 .maybe((!self.connected).then(|| {
-                    popup::detail("reconnecting to niri…", ctx)
-                        .class(cosmic::theme::Text::Color(palette.peach))
+                    let mut lines = popup::lines().push(
+                        popup::detail("reconnecting to niri…", ctx)
+                            .class(cosmic::theme::Text::Color(palette.peach)),
+                    );
+                    if let Some(reason) = &self.lost {
+                        lines = lines.push(popup::detail(reason.as_str(), ctx));
+                    }
+                    lines
+                }))
+                .maybe(self.failure.as_ref().map(|(source, error)| {
+                    popup::lines()
+                        .push(
+                            popup::detail(source.what(), ctx)
+                                .class(cosmic::theme::Text::Color(palette.red)),
+                        )
+                        .push(popup::detail(error.as_str(), ctx))
                 }))
                 .build(),
         )
@@ -781,7 +840,7 @@ fn item_fill(palette: Palette, background: Option<Color>) -> crate::fill::Fill {
 /// Run one niri action off the UI thread and report the outcome back.
 fn act_task(action: Action) -> Task<Message> {
     Task::future(async move {
-        cosmic::Action::App(event_message(Event::Acted(act(action).await)))
+        cosmic::Action::App(event_message(Event::Ipc(Source::Taskbar, act(action).await)))
     })
 }
 
@@ -806,12 +865,17 @@ fn stream() -> impl Stream<Item = Message> {
         let mut attempt = 0usize;
         loop {
             let started = Instant::now();
-            match session(&mut sender).await {
+            let reason = match session(&mut sender).await {
                 Ok(Subscriber::Gone) => return,
-                Ok(Subscriber::Live) => log::debug!("niri event stream closed"),
-                Err(error) => log::debug!("niri event stream ended: {error:#}"),
-            }
-            if sender.send(event_message(Event::Disconnected)).await.is_err() {
+                Ok(Subscriber::Live) => "niri closed the event stream".to_owned(),
+                Err(error) => format!("{error:#}"),
+            };
+            log::debug!("niri event stream ended: {reason}");
+            if sender
+                .send(event_message(Event::Disconnected(reason)))
+                .await
+                .is_err()
+            {
                 return;
             }
             if started.elapsed() >= STABLE_SESSION {
@@ -882,4 +946,38 @@ fn project(event: NiriEvent) -> Option<Event> {
 /// Wrap a module event for the bar's message type.
 fn event_message(event: Event) -> Message {
     Message::Module(ModuleEvent::Taskbar(event))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_stays_until_its_module_succeeds_niri_returns_or_the_popup_closes() {
+        let mut state = State::default();
+        let _ = state.update(Event::Workspaces(Arc::new(Vec::new())));
+        let _ = state.update(Event::Ipc(Source::Workspaces, Err("refused".into())));
+        assert_eq!(
+            state.failure,
+            Some((Source::Workspaces, "refused".to_owned()))
+        );
+        // Another module's success says nothing about this failure.
+        let _ = state.update(Event::Ipc(Source::Taskbar, Ok(())));
+        assert!(state.failure.is_some());
+        let _ = state.update(Event::Ipc(Source::Workspaces, Ok(())));
+        assert!(state.failure.is_none());
+
+        let _ = state.update(Event::Ipc(Source::Taskbar, Err("refused".into())));
+        let _ = state.update(Event::Dismissed);
+        assert!(state.failure.is_none());
+
+        let _ = state.update(Event::Ipc(Source::Taskbar, Err("no socket".into())));
+        let _ = state.update(Event::Disconnected("connection reset".into()));
+        assert!(!state.connected);
+        assert_eq!(state.lost.as_deref(), Some("connection reset"));
+        let _ = state.update(Event::Windows(Arc::new(Vec::new())));
+        assert!(state.connected);
+        assert!(state.lost.is_none());
+        assert!(state.failure.is_none(), "a reconnect makes old failures moot");
+    }
 }

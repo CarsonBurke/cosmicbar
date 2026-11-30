@@ -26,6 +26,9 @@ use tokio::{
 /// Backoff between worker restarts.
 const RETRY_SECS: [u64; 8] = [1, 2, 5, 10, 30, 60, 120, 300];
 
+/// Longest running event the chip still shows as "now".
+pub(super) const LONG_SECS: i64 = 12 * 60 * 60;
+
 /// How close an event has to be before it counts as next.
 pub(super) const SOON_SECS: i64 = 60 * 60;
 
@@ -177,8 +180,9 @@ impl Snapshot {
 
     /// The event worth a glance at `now`: the soonest timed event starting
     /// within the hour, or failing that the one most recently started that
-    /// is still running. All-day events are the day's backdrop, not its next
-    /// thing, so they never count.
+    /// is still running. All-day events, and running events longer than
+    /// [`LONG_SECS`] (a conference, a "working hours" block), are the day's
+    /// backdrop, not its next thing: they would hold the chip all day.
     pub fn next(&self, now: i64) -> Option<(&Entry, Next)> {
         let timed = || self.events.iter().filter(|event| !event.all_day);
         if let Some(event) = timed()
@@ -189,7 +193,9 @@ impl Snapshot {
             return Some((event, Next::In(minutes)));
         }
         timed()
-            .filter(|event| event.start < now && now < event.end)
+            .filter(|event| {
+                event.start < now && now < event.end && event.end - event.start <= LONG_SECS
+            })
             .max_by_key(|event| event.start)
             .map(|event| (event, Next::Ongoing))
     }
@@ -452,5 +458,22 @@ mod tests {
         let (event, next) = snapshot.next(at(DAY, 18, 0)).unwrap();
         assert_eq!((event.title.as_str(), next), ("evening", Next::In(60)));
         assert!(snapshot.next(at(DAY, 17, 59)).is_none());
+    }
+
+    #[test]
+    fn a_running_multi_day_event_does_not_hold_the_chip() {
+        let snapshot = snapshot(vec![
+            entry(
+                "conference",
+                at(DAY, 9, 0),
+                at(DAY, 9, 0) + 3 * 86400,
+                false,
+                0,
+            ),
+            entry("talk", at(DAY, 14, 0), at(DAY, 15, 0), false, 0),
+        ]);
+        assert!(snapshot.next(at(DAY, 11, 0)).is_none());
+        let (event, next) = snapshot.next(at(DAY, 13, 30)).unwrap();
+        assert_eq!((event.title.as_str(), next), ("talk", Next::In(30)));
     }
 }

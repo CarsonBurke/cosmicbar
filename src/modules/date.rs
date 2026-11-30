@@ -76,7 +76,10 @@ pub struct State {
     /// This module's popup is on screen.
     open: bool,
     today: Date,
-    /// IANA name of the bar's time zone, which the worker places days in.
+    /// The bar's time zone, read once per tick, and its IANA name, which the
+    /// worker places days in. Every day boundary the popup and chip draw uses
+    /// this one zone, so they agree with the snapshot they read.
+    tz: TimeZone,
     zone: String,
     /// Pipe to the running worker stream, if one is running.
     requests: Option<Requests>,
@@ -125,6 +128,7 @@ impl State {
             next_event: false,
             open: false,
             today,
+            tz: now.time_zone().clone(),
             zone: zone_name(now.time_zone()),
             requests: None,
             agenda: None,
@@ -150,8 +154,9 @@ impl State {
             self.today = today;
             self.label = now.strftime("%m-%d").to_string();
         }
-        if now.time_zone().iana_name() != Some(self.zone.as_str()) {
-            self.zone = zone_name(now.time_zone());
+        if *now.time_zone() != self.tz {
+            self.tz = now.time_zone().clone();
+            self.zone = zone_name(&self.tz);
             moved = true;
         }
         if moved {
@@ -178,7 +183,18 @@ impl State {
     pub(crate) fn set_next_event(&mut self, enabled: bool) {
         self.next_event = enabled;
         self.request();
+        if !enabled && !self.open {
+            self.release();
+        }
         self.update_chip(jiff::Timestamp::now().as_second());
+    }
+
+    /// The worker stops when nothing on screen wants it. What it said goes
+    /// too, so reopening shows "loading" rather than hours-old events.
+    fn release(&mut self) {
+        self.requests = None;
+        self.agenda = None;
+        self.failure = None;
     }
 
     /// Called after every bar update with whether this popup is on screen.
@@ -187,11 +203,7 @@ impl State {
             self.open = open;
             self.request();
             if !open && !self.next_event {
-                // The worker stops with the popup. What it said goes too, so
-                // reopening shows "loading" rather than hours-old events.
-                self.requests = None;
-                self.agenda = None;
-                self.failure = None;
+                self.release();
             }
         }
     }
@@ -412,16 +424,18 @@ impl State {
             );
         }
 
-        let now = crate::bar::local(ctx.now_ms);
+        let zone = &self.tz;
+        let now = jiff::Timestamp::from_millisecond(ctx.now_ms)
+            .unwrap_or_else(|_| jiff::Timestamp::now())
+            .to_zoned(zone.clone());
         let today = now.date();
-        let zone = TimeZone::system();
         let (first, weeks) = month_grid(self.calendar.visible);
         let snapshot = self
             .agenda
             .as_deref()
             .filter(|snapshot| snapshot.want.zone == self.zone);
         let busy = snapshot
-            .map(|snapshot| snapshot.busy(first, weeks * 7, MAX_DOTS, &zone))
+            .map(|snapshot| snapshot.busy(first, weeks * 7, MAX_DOTS, zone))
             .unwrap_or_default();
         let mut week_rows = widget::Column::new().spacing(popup::GAP);
         for week in 0..weeks {
@@ -485,16 +499,16 @@ impl State {
             let snapshot = self.snapshot_for(next)?;
             Some(day_summary(
                 &relative_date(next, today),
-                &snapshot.on(next, &zone),
+                &snapshot.on(next, zone),
                 next,
-                &zone,
+                zone,
             ))
         });
         let selection = popup::lines()
             .push(popup::detail(status, ctx))
             .push_maybe(following.map(|summary| popup::detail(summary, ctx)));
         let body = widget::Row::new()
-            .push(self.agenda_view(&now, &zone, ctx))
+            .push(self.agenda_view(&now, zone, ctx))
             .push(calendar)
             .spacing(AGENDA_GAP)
             .width(Length::Shrink);
@@ -771,13 +785,16 @@ fn times(event: &Entry, day: Date, zone: &TimeZone) -> (String, Option<String>) 
 }
 
 /// `30m`, `1h`, `1h 30m`, `2d`.
+/// `30m`, `1h`, `1h 30m`, `25h`; days only from two of them, as `2d 3h`.
 fn duration(seconds: i64) -> String {
     let minutes = (seconds + 59) / 60;
-    match (minutes / 60, minutes % 60) {
+    let (hours, minutes) = (minutes / 60, minutes % 60);
+    match (hours, minutes) {
         (0, minutes) => format!("{minutes}m"),
-        (hours, 0) if hours < 24 => format!("{hours}h"),
-        (hours, minutes) if hours < 24 => format!("{hours}h {minutes}m"),
-        (hours, _) => format!("{}d", hours / 24),
+        (hours, 0) if hours < 48 => format!("{hours}h"),
+        (hours, minutes) if hours < 48 => format!("{hours}h {minutes}m"),
+        (hours, _) if hours % 24 == 0 => format!("{}d", hours / 24),
+        (hours, _) => format!("{}d {}h", hours / 24, hours % 24),
     }
 }
 
@@ -1141,6 +1158,16 @@ mod tests {
     }
 
     #[test]
+    fn turning_the_chip_off_while_shut_releases_the_worker() {
+        let mut state = state_at(Date::new(2026, 11, 30).unwrap());
+        state.set_next_event(true);
+        let wants = connected(&mut state);
+        state.set_next_event(false);
+        assert!(wants.has_changed().is_err(), "request channel released");
+        assert!(state.agenda.is_none() && state.chip.is_none());
+    }
+
+    #[test]
     fn midnight_moves_the_chip_window() {
         let mut state = state_at(Date::new(2026, 11, 30).unwrap());
         state.set_next_event(true);
@@ -1235,7 +1262,9 @@ mod tests {
         assert_eq!(duration(30 * 60), "30m");
         assert_eq!(duration(3600), "1h");
         assert_eq!(duration(5400), "1h 30m");
+        assert_eq!(duration(25 * 3600), "25h");
         assert_eq!(duration(2 * 86400 + 60), "2d");
+        assert_eq!(duration(2 * 86400 + 3 * 3600), "2d 3h");
         assert_eq!(countdown(Next::In(14)), "14m");
         assert_eq!(countdown(Next::In(60)), "1h");
         assert_eq!(countdown(Next::In(0)), "now");

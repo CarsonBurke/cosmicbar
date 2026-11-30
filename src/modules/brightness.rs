@@ -528,9 +528,10 @@ impl State {
             ctx.palette.fg()
         };
         Some(
-            crate::theme::label(
+            crate::theme::label_fixed(
                 glyph(percent),
                 format!("{percent}%"),
+                "100%",
                 ctx.font_size,
                 cosmic::theme::Text::Color(color),
             )
@@ -568,10 +569,14 @@ impl State {
                     popup::column()
                         .push(popup::section(heading(&display.found), ctx))
                         .push(popup::split(
-                            widget::slider(0..=100, percent, move |percent| {
-                                event_message(Event::Set(Target::One(sink.clone()), percent))
-                            })
-                            .step(1u32),
+                            popup::slider(
+                                0..=100,
+                                percent,
+                                move |percent| {
+                                    event_message(Event::Set(Target::One(sink.clone()), percent))
+                                },
+                                ctx,
+                            ),
                             [value],
                         )),
                 )

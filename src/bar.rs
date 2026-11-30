@@ -39,6 +39,10 @@ const POPUP_MIN_WIDTH: f32 = 280.0;
 pub const POPUP_MAX_WIDTH: f32 = 420.0;
 pub const CALENDAR_MAX_WIDTH: f32 = 600.0;
 const POPUP_MAX_HEIGHT: f32 = 720.0;
+/// How long after a configure a bar still drawing at scale 1 asks again: past
+/// the round trip a late preferred-scale event takes, short enough that a
+/// wrong first frame is barely seen.
+const SCALE_RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
 
 static AUTOSIZE_ID: std::sync::LazyLock<cosmic::widget::Id> =
     std::sync::LazyLock::new(|| cosmic::widget::Id::new("cosmicbar-popup"));
@@ -55,7 +59,13 @@ pub enum Message {
     /// without bound - the taskbar - need a budget, or they push the text of
     /// every other module off the bar.
     Sized(SurfaceId, f32),
+    /// How many physical pixels a bar surface draws per logical one, as the
+    /// compositor's fractional-scale protocol reported it.
+    Scaled(SurfaceId, f32),
     ClosePopup,
+    /// Close the popup if it is this module's. An answer that arrives after
+    /// the user has moved on to another popup must not close that one.
+    ClosePopupOf(ModuleId),
     Control(crate::control::Command),
     /// Popup lifecycle straight from the compositor.
     PopupEvent(cosmic::iced::event::wayland::PopupEvent, SurfaceId),
@@ -65,6 +75,9 @@ pub enum Message {
     Module(modules::ModuleEvent),
     /// Wall-clock tick: minute aligned, or per-second while a module asks.
     Tick,
+    /// A key nothing on the surface it reached took, while a popup is open.
+    /// It goes on to the popup's focused slider; see [`crate::slider::route`].
+    PopupKey(SurfaceId, cosmic::iced::keyboard::Key),
     /// The pointer left a bar surface. iced clears the hovered widget's own
     /// state when it sees this, but a `request_redraw` from that path does not
     /// reach a layer surface, so the stale lit cell stays on screen until
@@ -83,6 +96,7 @@ impl Message {
             }
             Self::OutputRemoved(_) => "OutputRemoved".into(),
             Self::Sized(_, width) => format!("Sized({width})"),
+            Self::Scaled(_, scale) => format!("Scaled({scale})"),
             Self::Rect(RectangleUpdate::Init(_)) => "Rect(Init)".into(),
             Self::Rect(RectangleUpdate::Rectangle(((_, id), Some(rect)))) => {
                 format!(
@@ -99,13 +113,36 @@ impl Message {
             }
             Self::Toggle(_, id) => format!("Toggle({})", id.name()),
             Self::ClosePopup => "ClosePopup".into(),
+            Self::ClosePopupOf(id) => format!("ClosePopupOf({})", id.name()),
             Self::Control(command) => format!("Control({command:?})"),
             Self::PopupEvent(event, id) => format!("PopupEvent({event:?}, {id:?})"),
             Self::TeardownOverdue(id) => format!("TeardownOverdue({id:?})"),
             Self::Module(event) => format!("Module({})", event.label()),
             Self::Tick => "Tick".into(),
             Self::CursorLeft => "CursorLeft".into(),
+            Self::PopupKey(_, key) => format!("PopupKey({key:?})"),
         }
+    }
+}
+
+/// What the seat's modifiers are after `event`, when it says. A surface losing
+/// the keyboard counts as none held: the release of a key held across the
+/// leave goes to whichever surface has the keyboard now, not to the bar, and a
+/// Ctrl that stayed down in our books would turn the popup's plain wheel into
+/// a slider gesture. The next surface to get the keyboard is told the real
+/// state on entry.
+fn seat_modifiers(event: &event::Event) -> Option<cosmic::iced::keyboard::Modifiers> {
+    use cosmic::iced::event::wayland::{LayerEvent, PopupEvent};
+    match event {
+        event::Event::Keyboard(cosmic::iced::keyboard::Event::ModifiersChanged(modifiers)) => {
+            Some(*modifiers)
+        }
+        event::Event::Window(cosmic::iced::window::Event::Unfocused)
+        | event::Event::PlatformSpecific(event::PlatformSpecific::Wayland(
+            WaylandEvent::Layer(LayerEvent::Unfocused, ..)
+            | WaylandEvent::Popup(PopupEvent::Unfocused, ..),
+        )) => Some(cosmic::iced::keyboard::Modifiers::empty()),
+        _ => None,
     }
 }
 
@@ -118,6 +155,12 @@ struct BarSurface {
     surface: SurfaceId,
     /// Logical width, from the compositor's configure.
     width: Option<f32>,
+    /// Physical pixels per logical pixel; see [`Message::Scaled`].
+    scale: f32,
+    /// The compositor's own scale for the surface, as last asked: 1 until it
+    /// answers otherwise. `scale` has the application's factor folded in, so
+    /// it cannot say whether the compositor has spoken yet.
+    output_scale: f32,
 }
 
 struct Popup {
@@ -236,6 +279,10 @@ impl cosmic::Application for Bar {
                 })
             }
             Message::ClosePopup => self.close_popup(),
+            Message::ClosePopupOf(module) => match &self.popup {
+                Some(popup) if popup.module == module => self.close_popup(),
+                _ => Task::none(),
+            },
             Message::PopupEvent(cosmic::iced::event::wayland::PopupEvent::Done, id) => {
                 // The compositor already destroyed it; only our state is stale.
                 if self.popup.as_ref().is_some_and(|popup| popup.id == id) {
@@ -267,12 +314,63 @@ impl cosmic::Application for Bar {
             }
             // Nothing to change: the point is the frame this message causes.
             Message::CursorLeft => Task::none(),
+            // A key the popup saw itself already reached its widgets; only one
+            // that landed on a bar surface needs carrying over.
+            Message::PopupKey(surface, key) => match &self.popup {
+                Some(popup) if popup.id != surface => crate::slider::route(key),
+                _ => Task::none(),
+            },
+            // Popups resize too; only a bar has a width or a scale to keep. A
+            // popup's first size is iced reporting its window open, which
+            // proves the surface exists and will report `Done` when destroyed.
             Message::Sized(surface, width) => {
+                match self.bars.iter_mut().find(|bar| bar.surface == surface) {
+                    Some(bar) => {
+                        bar.width = Some(width);
+                        // iced keeps a surface's fractional scale to itself:
+                        // the protocol event only updates the window's
+                        // viewport and is never forwarded as an application
+                        // event, and the `Rescaled` event exists only for
+                        // winit windows. So the bar asks, on every configure.
+                        // A new scale on a layer surface spanning its output
+                        // always comes with a new logical width (the output's
+                        // pixels did not change), so this is also every
+                        // moment it can change.
+                        let query = move || {
+                            cosmic::iced::window::scale_factor(surface).map(move |scale| {
+                                cosmic::Action::App(Message::Scaled(surface, scale))
+                            })
+                        };
+                        // The protocol does not order the preferred scale
+                        // against the first configure, and a compositor that
+                        // sends it after would leave the bar at 1 for good. A
+                        // bar still at 1 asks once more, a beat later: one
+                        // timer per configure, which is a handful a session.
+                        match bar.output_scale == 1.0 {
+                            true => Task::batch([
+                                query(),
+                                cosmic::Task::<()>::future(tokio::time::sleep(SCALE_RECHECK))
+                                    .then(move |()| query()),
+                            ]),
+                            false => query(),
+                        }
+                    }
+                    None => {
+                        if let Some(popup) = self.popup.as_mut().filter(|popup| popup.id == surface)
+                        {
+                            popup.opened = true;
+                        }
+                        Task::none()
+                    }
+                }
+            }
+            Message::Scaled(surface, scale) => {
+                // The viewport iced draws with is the protocol's scale times
+                // the application's own scale factor.
+                let factor = self.core.scale_factor();
                 if let Some(bar) = self.bars.iter_mut().find(|bar| bar.surface == surface) {
-                    bar.width = Some(width);
-                } else if let Some(popup) = self.popup.as_mut().filter(|popup| popup.id == surface)
-                {
-                    popup.opened = true;
+                    bar.output_scale = scale;
+                    bar.scale = scale * factor;
                 }
                 Task::none()
             }
@@ -294,6 +392,7 @@ impl cosmic::Application for Bar {
         // so the only reliable moment is after whatever just happened.
         self.modules
             .set_popup(self.popup.as_ref().map(|popup| popup.module));
+        crate::slider::set_routing(self.popup.is_some());
         task
     }
 
@@ -308,37 +407,58 @@ impl cosmic::Application for Bar {
 
         subscriptions.push(crate::tracked::subscription());
 
-        subscriptions.push(listen_with(|event, _status, id| match event {
-            // A layer surface learns its width from the compositor's configure,
-            // as `Opened` first and `Resized` on every change after.
-            event::Event::Window(
-                cosmic::iced::window::Event::Opened { size, .. }
-                | cosmic::iced::window::Event::Resized(size),
-            ) => Some(Message::Sized(id, size.width)),
-            event::Event::PlatformSpecific(event::PlatformSpecific::Wayland(
-                WaylandEvent::Output(output_event, output),
-            )) => match output_event {
-                OutputEvent::Created(info) => Some(Message::OutputReady(
-                    output,
-                    info.and_then(|info| info.name),
-                )),
-                OutputEvent::InfoUpdate(info) => Some(Message::OutputReady(output, info.name)),
-                OutputEvent::Removed => Some(Message::OutputRemoved(output)),
-            },
-            // The compositor dismisses a popup on its own when the grab is
-            // broken (a click elsewhere, a keybind, focus loss). Without this
-            // the bar would still believe the popup is open and the next click
-            // on the module would only "close" it.
-            event::Event::PlatformSpecific(event::PlatformSpecific::Wayland(
-                WaylandEvent::Popup(popup_event, _surface, id),
-            )) => Some(Message::PopupEvent(popup_event, id)),
-            // A cell lit under the pointer stays lit after the pointer leaves
-            // the bar: iced's own `request_redraw` does not reach a layer
-            // surface, so the bar repaints on the message instead.
-            event::Event::Mouse(cosmic::iced::mouse::Event::CursorLeft) => {
-                Some(Message::CursorLeft)
+        subscriptions.push(listen_with(|event, status, id| {
+            // Seat state for the popup's sliders, which iced never tells (see
+            // `slider`). Recorded in place: no message, no rebuild.
+            if let Some(modifiers) = seat_modifiers(&event) {
+                crate::slider::modifiers_changed(modifiers);
             }
-            _ => None,
+            match event {
+                // A key a popup's slider could use, that nothing where it
+                // landed took. Read here rather than by a listener of its own
+                // while a popup is open: every listener is handed every event,
+                // pointer motion included, on its own channel and wake. And
+                // only while a popup is open, or each arrow key on a focused
+                // bar would rebuild every surface to do nothing.
+                event::Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
+                    key, ..
+                }) if status == event::Status::Ignored
+                    && crate::slider::routing()
+                    && crate::slider::steps(&key) =>
+                {
+                    Some(Message::PopupKey(id, key))
+                }
+                // A layer surface learns its width from the compositor's configure,
+                // as `Opened` first and `Resized` on every change after.
+                event::Event::Window(
+                    cosmic::iced::window::Event::Opened { size, .. }
+                    | cosmic::iced::window::Event::Resized(size),
+                ) => Some(Message::Sized(id, size.width)),
+                event::Event::PlatformSpecific(event::PlatformSpecific::Wayland(
+                    WaylandEvent::Output(output_event, output),
+                )) => match output_event {
+                    OutputEvent::Created(info) => Some(Message::OutputReady(
+                        output,
+                        info.and_then(|info| info.name),
+                    )),
+                    OutputEvent::InfoUpdate(info) => Some(Message::OutputReady(output, info.name)),
+                    OutputEvent::Removed => Some(Message::OutputRemoved(output)),
+                },
+                // The compositor dismisses a popup on its own when the grab is
+                // broken (a click elsewhere, a keybind, focus loss). Without this
+                // the bar would still believe the popup is open and the next click
+                // on the module would only "close" it.
+                event::Event::PlatformSpecific(event::PlatformSpecific::Wayland(
+                    WaylandEvent::Popup(popup_event, _surface, id),
+                )) => Some(Message::PopupEvent(popup_event, id)),
+                // A cell lit under the pointer stays lit after the pointer leaves
+                // the bar: iced's own `request_redraw` does not reach a layer
+                // surface, so the bar repaints on the message instead.
+                event::Event::Mouse(cosmic::iced::mouse::Event::CursorLeft) => {
+                    Some(Message::CursorLeft)
+                }
+                _ => None,
+            }
         }));
 
         Subscription::batch(subscriptions)
@@ -384,14 +504,10 @@ impl Bar {
     }
 
     fn ctx_for(&self, surface: Option<SurfaceId>) -> Ctx {
-        let output = surface
+        let bar = surface
             .or_else(|| self.popup.as_ref().map(|popup| popup.parent))
-            .and_then(|surface| {
-                self.bars
-                    .iter()
-                    .find(|bar| bar.surface == surface)
-                    .and_then(|bar| bar.name.clone())
-            });
+            .and_then(|surface| self.bars.iter().find(|bar| bar.surface == surface));
+        let output = bar.and_then(|bar| bar.name.clone());
         Ctx {
             palette: self.config.palette(),
             height: self.config.height,
@@ -400,14 +516,8 @@ impl Bar {
             font_size: self.config.font_size,
             terminal: self.config.terminal.clone(),
             taskbar_scope: self.config.taskbar_scope,
-            width: surface
-                .or_else(|| self.popup.as_ref().map(|popup| popup.parent))
-                .and_then(|surface| {
-                    self.bars
-                        .iter()
-                        .find(|bar| bar.surface == surface)
-                        .and_then(|bar| bar.width)
-                }),
+            width: bar.and_then(|bar| bar.width),
+            scale: bar.map_or(1.0, |bar| bar.scale),
         }
     }
 
@@ -430,6 +540,8 @@ impl Bar {
             name,
             surface,
             width: None,
+            scale: 1.0,
+            output_scale: 1.0,
         });
 
         get_layer_surface(SctkLayerSurfaceSettings {
@@ -857,12 +969,15 @@ impl Bar {
                 _ => cell,
             };
             inner = inner.push(cell);
+            // Joined cells share one pill; the hairline is what still says
+            // they are two things. One device pixel, so every seam on the bar
+            // is the same weight at a fractional scale.
             if index != last {
-                inner = inner.push(
-                    widget::space::vertical()
-                        .width(Length::Fixed(1.0))
-                        .height(Length::Fixed(ctx.height as f32 * 0.45)),
-                );
+                inner = inner.push(crate::hairline::vertical(
+                    ctx.palette.hairline(),
+                    (ctx.height as f32 * 0.45).round(),
+                    ctx.scale,
+                ));
             }
         }
 

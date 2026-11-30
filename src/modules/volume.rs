@@ -22,7 +22,7 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use cosmic::iced::futures::{SinkExt, Stream, StreamExt};
-use cosmic::iced::{Alignment, Length, Subscription};
+use cosmic::iced::{Alignment, Subscription};
 use cosmic::widget;
 
 use libpulse_binding::callbacks::ListResult;
@@ -61,6 +61,9 @@ const MIC_MUTED: &str = "\u{f036d}";
 const STEP: u32 = 5;
 /// Ceiling, matching `volume.sh`'s `MAX=100`: no software over-amplification.
 const MAX_PCT: u32 = 100;
+/// The widest level the cell shows, so it holds its width while the level
+/// moves under the wheel.
+const WIDEST: &str = "100%";
 /// How many daemon snapshots an unreached target survives before the bar goes
 /// back to telling the truth. Guards against a device that clamps or ignores
 /// the value we asked for.
@@ -370,9 +373,10 @@ impl State {
         // waybar's `group/pulseaudio` drew the microphone first.
         if let Some(source) = self.source() {
             let pct = self.shown(Kind::Source, source.index, source.pct);
-            row = row.push(crate::theme::label(
+            row = row.push(crate::theme::label_fixed(
                 if source.mute { MIC_MUTED } else { MIC },
                 format!("{pct}%"),
+                WIDEST,
                 ctx.font_size,
                 // `.source-muted` dimmed the mic to `@hover-fg`.
                 cosmic::theme::Text::Color(if source.mute {
@@ -384,9 +388,10 @@ impl State {
         }
 
         let pct = self.shown(Kind::Sink, sink.index, sink.pct);
-        row = row.push(crate::theme::label(
+        row = row.push(crate::theme::label_fixed(
             sink.form.glyph(sink.mute, pct),
             format!("{pct}%"),
+            WIDEST,
             ctx.font_size,
             // A muted output is the state worth noticing, so it goes red
             // rather than taking waybar's flat dimming.
@@ -422,7 +427,7 @@ impl State {
             let pct = self.shown(Kind::Sink, sink.index, sink.pct);
             card = card
                 .block(popup::split(
-                    popup::title(elide(&sink.description, 30), ctx),
+                    popup::title(popup::elide(&sink.description, 30), ctx),
                     [popup::title(format!("{pct}%"), ctx)
                         .class(cosmic::theme::Text::Color(palette.accent()))
                         .into()],
@@ -451,7 +456,7 @@ impl State {
                     ))
                     .push(
                         popup::lines()
-                            .push(popup::item(elide(&source.description, 30), ctx))
+                            .push(popup::item(popup::elide(&source.description, 30), ctx))
                             .push(self.slider_row(
                                 ctx,
                                 Kind::Source,
@@ -472,7 +477,7 @@ impl State {
             let mut list = popup::column().push(popup::section("playing", ctx));
             for stream in live {
                 let label = match &stream.title {
-                    Some(title) => format!("{} · {}", stream.app, elide(title, 30)),
+                    Some(title) => format!("{} · {}", stream.app, popup::elide(title, 30)),
                     None => stream.app.clone(),
                 };
                 let meter = self.slider_row(
@@ -508,11 +513,14 @@ impl State {
         writable: bool,
     ) -> Element<'a, Message> {
         let meter: Element<'a, Message> = if writable {
-            widget::slider(0..=MAX_PCT, pct, move |pct| {
-                event_message(Event::SetVolume(kind, index, pct))
-            })
-            .step(1u32)
-            .width(Length::Fill)
+            popup::slider(
+                0..=MAX_PCT,
+                pct,
+                move |pct| event_message(Event::SetVolume(kind, index, pct)),
+                ctx,
+            )
+            // A muted device keeps its level; the slider says it is not live.
+            .muted(mute)
             .into()
         } else {
             popup::detail("fixed volume", ctx).into()
@@ -648,7 +656,7 @@ fn switch_block<'a>(
     for device in all.iter().filter(|device| device.index != current.index) {
         block = block.push(popup::row(
             popup::split(
-                popup::item(elide(&device.description, 32), ctx),
+                popup::item(popup::elide(&device.description, 32), ctx),
                 [popup::detail(format!("{}%", device.pct), ctx).into()],
             ),
             ctx.palette,
@@ -656,14 +664,6 @@ fn switch_block<'a>(
         ));
     }
     block.into()
-}
-
-fn elide(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(limit.saturating_sub(1)).collect();
-    format!("{kept}…")
 }
 
 /*----------------------------------------------------------------------------

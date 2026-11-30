@@ -3,7 +3,15 @@
 //!
 //! Everything goes through logind on D-Bus instead of `systemctl`/`loginctl`,
 //! and log out goes through niri's IPC. Choosing an available action executes
-//! it directly, except session-ending actions which ask for confirmation.
+//! it directly, except session-ending actions, whose row turns into an inline
+//! confirmation (see [`crate::confirm`]) that needs a second, deliberate press.
+//!
+//! The popup stays open while an action is in flight and shows it in the row
+//! that started it: "suspending…", then either the popup closes because the
+//! action happened, or the row says why it did not. Closing on success is
+//! deliberate for every action here - each one takes the user away from the
+//! desktop (a lock screen, a suspended or rebooting machine, a session that
+//! ended), and a menu left open behind that would greet them on return.
 //!
 //! logind exposes no signal for `CanPowerOff`/`CanHibernate`, so capabilities
 //! are queried while the popup is open (see [`State::subscription`]) and
@@ -17,8 +25,9 @@ use cosmic::iced::futures::{SinkExt, Stream};
 use cosmic::iced::{Alignment, Subscription};
 
 use crate::bar::Message;
-use crate::modules::{Ctx, ModuleEvent};
-use crate::popup::{self, Card};
+use crate::confirm::{self, Confirm, Press, Token};
+use crate::modules::{Ctx, ModuleEvent, ModuleId};
+use crate::popup::{self, Card, Outcome};
 use crate::theme::Island;
 
 /// A flat system-foreground control, matching the launcher at the other edge.
@@ -67,6 +76,39 @@ impl Action {
             Self::Hibernate => "\u{f0717}",
             Self::Reboot => "\u{f0709}",
             Self::PowerOff => "\u{f0425}",
+        }
+    }
+
+    /// The row's line while the call is out.
+    fn pending(self) -> &'static str {
+        match self {
+            Self::Lock => "locking…",
+            Self::LogOut => "logging out…",
+            Self::Suspend => "suspending…",
+            Self::Hibernate => "hibernating…",
+            Self::Reboot => "rebooting…",
+            Self::PowerOff => "powering off…",
+        }
+    }
+
+    /// What the confirm chip says: the action itself, so the second press is
+    /// made on the words.
+    fn verb(self) -> &'static str {
+        match self {
+            Self::LogOut => "log out",
+            Self::Reboot => "reboot now",
+            Self::PowerOff => "power off",
+            Self::Lock | Self::Suspend | Self::Hibernate => self.label(),
+        }
+    }
+
+    /// What confirming costs.
+    fn warning(self) -> &'static str {
+        match self {
+            Self::LogOut => "Ends the niri session. Save your work first.",
+            Self::Reboot => "Restarts the machine. Save your work first.",
+            Self::PowerOff => "Shuts the machine down. Save your work first.",
+            Self::Lock | Self::Suspend | Self::Hibernate => "",
         }
     }
 
@@ -137,29 +179,37 @@ pub struct Capabilities {
 #[derive(Debug, Clone)]
 pub enum Event {
     Capabilities(Capabilities),
+    /// A press on an action's row, or on its confirm chip once armed: for a
+    /// session-ending action the first one arms and the second one fires.
     Fire(Action),
-    Confirm,
+    /// The cancel chip, or Esc.
     Cancel,
+    /// An armed confirmation's window closed.
+    Expire(Token),
+    /// The popup closed.
     Dismiss,
-    Done(Result<(), String>),
+    Done(Action, Result<(), String>),
 }
 
 #[derive(Debug, Default)]
 pub struct State {
     capabilities: Capabilities,
-    error: Option<String>,
-    confirmation: Option<Action>,
+    confirm: Confirm<Action>,
+    /// The last action fired and how it went, shown in its row.
+    outcome: Option<(Action, Outcome)>,
 }
 
 impl State {
     /// Capabilities are only interesting while the menu is visible, so the
     /// query runs exactly then.
     pub fn subscription(&self, open: bool) -> Subscription<Message> {
-        if open {
-            Subscription::run(capabilities)
-        } else {
-            Subscription::none()
+        if !open {
+            return Subscription::none();
         }
+        Subscription::batch([
+            Subscription::run(capabilities),
+            self.confirm.escape(|| event_message(Event::Cancel)),
+        ])
     }
 
     pub fn update(&mut self, event: Event) -> Task<Message> {
@@ -168,56 +218,82 @@ impl State {
                 self.capabilities = capabilities;
                 Task::none()
             }
-            Event::Fire(action) => {
-                if action.needs_confirmation() {
-                    self.confirmation = Some(action);
-                    self.error = None;
-                    return Task::none();
+            // One action at a time: a second one fired over a suspend that
+            // is still being decided would race it.
+            Event::Fire(_) if self.pending() => Task::none(),
+            Event::Fire(action) if action.needs_confirmation() => {
+                match self.confirm.press(action) {
+                    Press::Armed(token) => {
+                        self.outcome = None;
+                        confirm::expiry(token, |token| event_message(Event::Expire(token)))
+                    }
+                    Press::Settling => Task::none(),
+                    Press::Confirmed => self.execute(action),
                 }
+            }
+            Event::Fire(action) => {
+                self.confirm.cancel();
                 self.execute(action)
             }
-            Event::Confirm => match self.confirmation.take() {
-                Some(action) => self.execute(action),
-                None => Task::none(),
-            },
-            Event::Cancel | Event::Dismiss => {
-                self.confirmation = None;
+            Event::Cancel => {
+                self.confirm.cancel();
                 Task::none()
             }
-            Event::Done(result) => {
-                if let Err(error) = &result {
-                    log::warn!("power action failed: {error}");
+            Event::Expire(token) => {
+                self.confirm.expire(token);
+                Task::none()
+            }
+            Event::Dismiss => {
+                self.confirm.cancel();
+                // A call still out keeps its row: its answer lands on the
+                // next opening if it is a refusal.
+                if !self.pending() {
+                    self.outcome = None;
                 }
-                self.error = result.err();
+                Task::none()
+            }
+            Event::Done(_, Ok(())) => {
+                self.outcome = None;
+                // It happened, and it took the user away from the desktop.
+                Task::done(cosmic::Action::App(Message::ClosePopupOf(ModuleId::Power)))
+            }
+            Event::Done(action, Err(error)) => {
+                log::warn!("power: {} failed: {error}", action.label());
+                self.outcome = Some((action, Outcome::Failed(error)));
                 Task::none()
             }
         }
+    }
+
+    fn pending(&self) -> bool {
+        self.outcome
+            .as_ref()
+            .is_some_and(|(_, outcome)| outcome.is_pending())
     }
 
     fn execute(&mut self, action: Action) -> Task<Message> {
-        self.confirmation = None;
         if !self.capability(action).usable() {
-            self.error = Some(format!("{} is no longer available", action.label()));
+            self.outcome = Some((
+                action,
+                Outcome::Failed(format!("{} is no longer available", action.label())),
+            ));
             return Task::none();
         }
-        self.error = None;
+        self.outcome = Some((action, Outcome::Pending(action.pending())));
         let interactive = self.capability(action).interactive();
-        Task::batch([
-            // Leaving the menu open over a suspend or a shutdown would
-            // be wrong; the action is decided, so the popup goes away.
-            Task::done(cosmic::Action::App(Message::ClosePopup)),
-            Task::future(async move {
-                cosmic::Action::App(event_message(Event::Done(
-                    fire(action, interactive)
-                        .await
-                        .map_err(|error| format!("{error:#}")),
-                )))
-            }),
-        ])
+        Task::future(async move {
+            cosmic::Action::App(event_message(Event::Done(
+                action,
+                fire(action, interactive)
+                    .await
+                    .map_err(|error| format!("{error:#}")),
+            )))
+        })
     }
 
     pub fn view(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
-        let color = if self.error.is_some() {
+        let failed = matches!(self.outcome, Some((_, Outcome::Failed(_))));
+        let color = if failed {
             ctx.palette.red
         } else {
             ctx.palette.fg()
@@ -238,69 +314,60 @@ impl State {
 
     pub fn popup(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         let palette = ctx.palette;
-        if let Some(action) = self.confirmation {
-            return Some(
-                Card::new()
-                    .block(popup::title(format!("{}?", action.label()), ctx))
-                    .block(popup::detail(
-                        "Save your work before ending the session.",
-                        ctx,
-                    ))
-                    .block(popup::actions([
-                        popup::chip(
-                            "Cancel",
-                            popup::Chip::Plain,
-                            ctx,
-                            Some(event_message(Event::Cancel)),
-                        ),
-                        popup::chip(
-                            action.label(),
-                            popup::Chip::Danger,
-                            ctx,
-                            Some(event_message(Event::Confirm)),
-                        ),
-                    ]))
-                    .build(),
-            );
-        }
+        let pending = self.pending();
         let mut menu = popup::column();
 
         for action in Action::MENU {
+            // The armed row is replaced in place, so the confirmation sits
+            // exactly where the press that armed it was.
+            if self.confirm.is_armed(&action) {
+                menu = menu.push(
+                    popup::confirm(
+                        format!("{}?", action.label()),
+                        action.verb(),
+                        event_message(Event::Fire(action)),
+                        event_message(Event::Cancel),
+                    )
+                    .glyph(action.glyph())
+                    .detail(action.warning())
+                    .view(ctx),
+                );
+                continue;
+            }
             let capability = self.capability(action);
             let usable = capability.usable();
             let note: Option<Element<'_, Message>> = capability
                 .note()
                 .map(|note| popup::detail(note, ctx).into());
+            let label = crate::theme::label(
+                action.glyph(),
+                action.label(),
+                ctx.body(),
+                // An action the system cannot do reads as dimmed, which the
+                // label has to carry itself: the row's own text colour never
+                // reaches it.
+                cosmic::theme::Text::Color(match usable {
+                    true => palette.fg(),
+                    false => palette.muted(),
+                }),
+            );
+            let outcome = self
+                .outcome
+                .as_ref()
+                .filter(|(fired, _)| *fired == action)
+                .map(|(_, outcome)| outcome.view(ctx));
+            let content: Element<'_, Message> = match outcome {
+                Some(outcome) => popup::lines().push(label).push(outcome).into(),
+                None => label,
+            };
             menu = menu.push(popup::row(
-                popup::split(
-                    crate::theme::label(
-                        action.glyph(),
-                        action.label(),
-                        ctx.body(),
-                        // An action the system cannot do reads as dimmed, which
-                        // the label has to carry itself: the row's own text
-                        // colour never reaches it.
-                        cosmic::theme::Text::Color(match usable {
-                            true => palette.fg(),
-                            false => palette.muted(),
-                        }),
-                    ),
-                    note,
-                ),
+                popup::split(content, note),
                 palette,
-                usable.then(|| event_message(Event::Fire(action))),
+                (usable && !pending).then(|| event_message(Event::Fire(action))),
             ));
         }
 
-        Some(
-            Card::new()
-                .block(menu)
-                .maybe(self.error.as_ref().map(|error| {
-                    popup::detail(error.as_str(), ctx)
-                        .class(cosmic::theme::Text::Color(palette.red))
-                }))
-                .build(),
-        )
+        Some(Card::new().block(menu).build())
     }
 
     pub fn fast_tick(&self, _open: bool) -> bool {
@@ -487,10 +554,11 @@ mod regression_tests {
     #[test]
     fn dismissing_confirmation_returns_to_the_action_menu() {
         let mut modules = crate::modules::Modules::default();
+        modules.set_popup(Some(ModuleId::Power));
         let _ = modules.power.update(Event::Fire(Action::PowerOff));
-        assert!(modules.power.confirmation.is_some());
+        assert!(modules.power.confirm.is_armed(&Action::PowerOff));
         modules.set_popup(None);
-        assert!(modules.power.confirmation.is_none());
+        assert_eq!(modules.power.confirm.armed(), None);
     }
 
     #[test]
@@ -498,11 +566,51 @@ mod regression_tests {
         for action in [Action::LogOut, Action::Reboot, Action::PowerOff] {
             let mut state = State::default();
             let _ = state.update(Event::Fire(action));
-            assert_eq!(state.confirmation, Some(action));
+            assert!(state.confirm.is_armed(&action));
+            assert!(state.outcome.is_none(), "arming fires nothing");
+            // A double click lands inside the settle window: still armed,
+            // still nothing fired.
+            let _ = state.update(Event::Fire(action));
+            assert!(state.confirm.is_armed(&action));
+            assert!(state.outcome.is_none());
             let _ = state.update(Event::Cancel);
-            assert_eq!(state.confirmation, None);
+            assert_eq!(state.confirm.armed(), None);
         }
         assert!(!Action::Lock.needs_confirmation());
         assert!(!Action::Suspend.needs_confirmation());
+    }
+
+    #[test]
+    fn a_fired_action_is_pending_in_its_row_and_a_failure_stays_there() {
+        let mut state = State::default();
+        let _ = state.update(Event::Fire(Action::Suspend));
+        assert!(matches!(
+            state.outcome,
+            Some((Action::Suspend, Outcome::Pending(_)))
+        ));
+        // Nothing else fires over it.
+        let _ = state.update(Event::Fire(Action::Hibernate));
+        assert!(matches!(state.outcome, Some((Action::Suspend, _))));
+        // Closing the popup mid-call keeps it, so a refusal is still shown.
+        let _ = state.update(Event::Dismiss);
+        assert!(state.pending());
+        let _ = state.update(Event::Done(Action::Suspend, Err("denied".into())));
+        assert_eq!(
+            state.outcome,
+            Some((Action::Suspend, Outcome::Failed("denied".into())))
+        );
+        let _ = state.update(Event::Dismiss);
+        assert!(state.outcome.is_none());
+    }
+
+    #[test]
+    fn an_unusable_action_fails_in_its_row_without_a_call() {
+        let mut state = State::default();
+        state.capabilities.hibernate = Capability::NotAvailable;
+        let _ = state.update(Event::Fire(Action::Hibernate));
+        assert!(matches!(
+            state.outcome,
+            Some((Action::Hibernate, Outcome::Failed(_)))
+        ));
     }
 }

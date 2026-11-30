@@ -279,11 +279,12 @@ impl State {
             .push(crate::theme::label(glyph, rest, ctx.font_size, class));
         // The battery a connected device advertises, worst one first.
         if let Some(battery) = snapshot.worst_battery() {
-            row = row.push(
-                crate::theme::text(format!("{battery}%"))
-                    .class(cosmic::theme::Text::Color(battery_color(battery, &palette)))
-                    .align_y(Alignment::Center),
-            );
+            row = row.push(crate::theme::text_fixed(
+                format!("{battery}%"),
+                "100%",
+                ctx.font_size,
+                cosmic::theme::Text::Color(battery_color(battery, &palette)),
+            ));
         }
         Some(row.into())
     }
@@ -451,7 +452,7 @@ impl State {
         };
         let mut lines = popup::lines().push(crate::theme::label(
             device_icon(device),
-            elide(name, ROW_LIMIT),
+            popup::elide(name, ROW_LIMIT).into_owned(),
             ctx.body(),
             cosmic::theme::Text::Color(color),
         ));
@@ -624,14 +625,6 @@ fn device_icon(device: &Device) -> &'static str {
         "watch" | "wearable" => ICON_WATCH,
         _ => ICON_BLUETOOTH,
     }
-}
-
-fn elide(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(limit.saturating_sub(1)).collect();
-    format!("{kept}…")
 }
 
 // ---------------------------------------------------------------- subscription

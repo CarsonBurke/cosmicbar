@@ -6,15 +6,19 @@
 
 mod bar;
 mod config;
+mod confirm;
 mod control;
 mod extension;
 mod fill;
 mod glyph;
+mod hairline;
 mod hover;
 mod modules;
 mod popup;
 mod regions;
+mod reserve;
 mod session;
+mod slider;
 mod theme;
 mod tracked;
 

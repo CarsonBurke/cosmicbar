@@ -25,8 +25,7 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::futures::channel::mpsc::{UnboundedSender, unbounded};
 use cosmic::iced::futures::{SinkExt, Stream, StreamExt};
-use cosmic::iced::{Length, Subscription};
-use cosmic::widget;
+use cosmic::iced::Subscription;
 
 use zbus::message::Message as BusMessage;
 use zbus::names::BusName;
@@ -340,7 +339,7 @@ impl State {
         // title lives in the popup, which only opens on a click.
         Some(crate::theme::label(
             player.glyph(),
-            elide(&player.identity, LABEL_LIMIT),
+            popup::elide(&player.identity, LABEL_LIMIT),
             ctx.font_size,
             // waybar's `#mpris.paused` dimmed to `@hover-fg`.
             cosmic::theme::Text::Color(match player.status {
@@ -378,7 +377,7 @@ impl State {
             let mut picker = Vec::with_capacity(self.players.len());
             for other in self.players.iter() {
                 picker.push(popup::chip(
-                    elide(&other.identity, 14),
+                    popup::elide(&other.identity, 14),
                     match other.bus == player.bus {
                         true => Chip::Accent,
                         false => Chip::Plain,
@@ -415,17 +414,17 @@ impl State {
                 None => (played / 1_000_000).clamp(0, total as i64) as u32,
             };
             let seek: Element<'_, Message> = if player.can_seek {
-                widget::slider(0..=total, at, |seconds| {
-                    event_message(Event::Scrub(seconds))
-                })
+                popup::slider(
+                    0..=total,
+                    at,
+                    |seconds| event_message(Event::Scrub(seconds)),
+                    ctx,
+                )
                 .on_release(event_message(Event::ScrubEnd))
-                .step(1u32)
-                .width(Length::Fill)
                 .into()
             } else {
-                widget::progress_bar::determinate_linear(at as f32 / total as f32)
-                    .width(Length::Fill)
-                    .into()
+                // Same track, no knob: the position is reported, not offered.
+                crate::slider::Slider::new(0..=total, at, palette).into()
             };
             let elapsed = popup::detail(clock(i64::from(at) * 1_000_000), ctx);
             card = card.block(popup::column().push(seek).push(popup::split(
@@ -568,14 +567,6 @@ fn clock(micros: i64) -> String {
             seconds % 60
         ),
     }
-}
-
-fn elide(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(limit.saturating_sub(1)).collect();
-    format!("{kept}…")
 }
 
 /*----------------------------------------------------------------------------
@@ -1126,6 +1117,7 @@ mod regression_tests {
             mpris: state,
             ..Default::default()
         };
+        modules.set_popup(Some(crate::modules::ModuleId::Mpris));
         modules.set_popup(None);
         let _ = modules.mpris.update(Event::Scrub(40));
         assert!(modules.mpris.scrub.is_some());

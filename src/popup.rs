@@ -301,6 +301,155 @@ pub fn detail<'a>(text: impl Into<Cow<'a, str>> + 'a, ctx: &Ctx) -> Text<'a> {
         .class(cosmic::theme::Text::Color(ctx.palette.muted()))
 }
 
+/// Width of the label column in a block of [`detail_row`]s. Fixed rather than
+/// shrink-to-fit: it is what puts the values of one block - load, clock and
+/// temperature; address, gateway and dns - in one column instead of each at
+/// the indent its own label happened to need.
+pub const LABEL_WIDTH: f32 = 76.0;
+
+/// One labelled reading in a popup block: an optional glyph, its label in the
+/// column every other row of the card shares, and its value.
+///
+/// Built with [`detail_row`] for a text value, or [`detail_row_with`] for a
+/// value that is a widget of its own (two rates side by side), then turned into
+/// an element wherever an element is expected.
+pub struct DetailRow<'a> {
+    glyph: Option<&'a str>,
+    label: Cow<'a, str>,
+    value: Value<'a>,
+    color: Option<Color>,
+    size: f32,
+    faint: Color,
+    muted: Color,
+}
+
+enum Value<'a> {
+    Text(Cow<'a, str>),
+    Widget(Element<'a, Message>),
+}
+
+/// A row whose value is text: `ipv4  192.168.1.4/24`.
+pub fn detail_row<'a>(
+    label: impl Into<Cow<'a, str>>,
+    value: impl Into<Cow<'a, str>>,
+    ctx: &Ctx,
+) -> DetailRow<'a> {
+    DetailRow::new(label.into(), Value::Text(value.into()), ctx)
+}
+
+/// A row whose value is already a widget, laid out in the value column.
+pub fn detail_row_with<'a>(
+    label: impl Into<Cow<'a, str>>,
+    value: impl Into<Element<'a, Message>>,
+    ctx: &Ctx,
+) -> DetailRow<'a> {
+    DetailRow::new(label.into(), Value::Widget(value.into()), ctx)
+}
+
+impl<'a> DetailRow<'a> {
+    fn new(label: Cow<'a, str>, value: Value<'a>, ctx: &Ctx) -> Self {
+        Self {
+            glyph: None,
+            label,
+            value,
+            color: None,
+            size: ctx.small(),
+            faint: ctx.palette.faint(),
+            muted: ctx.palette.muted(),
+        }
+    }
+
+    /// A nerd-font glyph before the label. It takes the value's colour,
+    /// because what it stands for is the state of that reading.
+    pub fn glyph(mut self, glyph: &'a str) -> Self {
+        self.glyph = Some(glyph);
+        self
+    }
+
+    /// The colour of the reading - a temperature's tier, a pool's share -
+    /// instead of the quiet default. Applies to the glyph and to a text value.
+    pub fn color(mut self, color: Color) -> Self {
+        self.color = Some(color);
+        self
+    }
+}
+
+impl<'a> From<DetailRow<'a>> for Element<'a, Message> {
+    fn from(row: DetailRow<'a>) -> Self {
+        let color = row.color.unwrap_or(row.muted);
+        let value: Element<'a, Message> = match row.value {
+            Value::Text(text) => crate::theme::text(text)
+                .size(row.size)
+                .class(cosmic::theme::Text::Color(color))
+                .width(Length::Fill)
+                .into(),
+            Value::Widget(widget) => widget,
+        };
+        widget::Row::new()
+            .push_maybe(row.glyph.map(|glyph| {
+                crate::theme::icon_text(glyph)
+                    .size(row.size)
+                    .class(cosmic::theme::Text::Color(color))
+            }))
+            .push(
+                crate::theme::text(row.label)
+                    .size(row.size)
+                    .class(cosmic::theme::Text::Color(row.faint))
+                    .width(Length::Fixed(LABEL_WIDTH)),
+            )
+            .push(value)
+            .align_y(Alignment::Center)
+            .spacing(ROW_GAP)
+            .into()
+    }
+}
+
+/// `text` cut to at most `limit` characters on one line, ending in `…` when
+/// anything was cut.
+///
+/// Every popup label that comes from outside the bar - a window title, an SSID,
+/// a notification summary - goes through here, because iced has no ellipsis of
+/// its own for a label that must stay on one line: left alone, a long title
+/// either wraps the row or pushes its chips off the card.
+///
+/// Line breaks become spaces, since a label that is one line by design cannot
+/// show them anyway. The cut falls on a grapheme boundary, so a flag, a family
+/// emoji or a letter with a combining accent is kept or dropped whole rather
+/// than rendered as half of itself, and trailing whitespace before the `…` is
+/// dropped so it never reads as `word …`. Borrowed when nothing changes, which
+/// is the common case on every frame.
+pub fn elide(text: &str, limit: usize) -> Cow<'_, str> {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    // A string of at most `limit` bytes has at most `limit` chars, which has
+    // at most `limit` graphemes, and that is nearly every label: the cheap
+    // counts settle it and segmentation only runs on long ones.
+    let too_long = text.len() > limit
+        && text.chars().nth(limit).is_some()
+        && text.graphemes(true).nth(limit).is_some();
+    if !too_long && !text.contains(['\n', '\r']) {
+        return Cow::Borrowed(text);
+    }
+    // One grapheme goes to the `…` itself.
+    let keep = match too_long {
+        true => limit.saturating_sub(1),
+        false => usize::MAX,
+    };
+    let mut line: String = text
+        .graphemes(true)
+        .take(keep)
+        .map(|grapheme| match grapheme {
+            "\n" | "\r" | "\r\n" => " ",
+            grapheme => grapheme,
+        })
+        .collect();
+    if too_long {
+        line.truncate(line.trim_end().len());
+        line.push('…');
+    }
+    Cow::Owned(line)
+}
+
 /// How loud an action is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chip {
@@ -462,6 +611,153 @@ fn segment<'a>(color: Color, width: Length, height: f32) -> Element<'a, Message>
             }
         }))
         .into()
+}
+
+/// A level the user can set - a volume, a brightness, a position in a track -
+/// in the bar's palette. `on_change` gets every new value along a drag; add
+/// [`Slider::on_release`] for work that should happen once per gesture, and
+/// leave `on_change` out entirely (build a [`Slider`] directly) for a track
+/// that only reports.
+pub fn slider<'a>(
+    range: std::ops::RangeInclusive<u32>,
+    value: u32,
+    on_change: impl Fn(u32) -> Message + 'a,
+    ctx: &Ctx,
+) -> crate::slider::Slider<'a> {
+    crate::slider::Slider::new(range, value, ctx.palette).on_change(on_change)
+}
+
+/// What an armed [`crate::confirm::Confirm`] draws in place of the row it
+/// guards: a red-tinted block naming the action, why it needs a second press,
+/// and the two ways out of it. The confirm chip carries the verb itself
+/// (`reboot now`), so the decision is made on the words, not on a position.
+///
+/// Rendering only: which key is armed, and what Esc, the chips and the expiry
+/// do, belong to the module that owns the `Confirm`.
+pub struct Confirmation<'a> {
+    glyph: Option<&'a str>,
+    title: Cow<'a, str>,
+    detail: Option<Cow<'a, str>>,
+    verb: Cow<'a, str>,
+    on_confirm: Message,
+    on_cancel: Message,
+}
+
+/// A confirmation titled `title` (`Reboot?`), confirmed by a chip reading
+/// `verb`.
+pub fn confirm<'a>(
+    title: impl Into<Cow<'a, str>>,
+    verb: impl Into<Cow<'a, str>>,
+    on_confirm: Message,
+    on_cancel: Message,
+) -> Confirmation<'a> {
+    Confirmation {
+        glyph: None,
+        title: title.into(),
+        detail: None,
+        verb: verb.into(),
+        on_confirm,
+        on_cancel,
+    }
+}
+
+impl<'a> Confirmation<'a> {
+    /// The guarded row's own glyph, so the block still says which row it is.
+    pub fn glyph(mut self, glyph: &'a str) -> Self {
+        self.glyph = Some(glyph);
+        self
+    }
+
+    /// What the action will cost: unsaved work, the notifications it clears.
+    pub fn detail(mut self, detail: impl Into<Cow<'a, str>>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn view(self, ctx: &Ctx) -> Element<'a, Message> {
+        let palette = ctx.palette;
+        let mut head = widget::Row::new()
+            .spacing(ROW_GAP)
+            .align_y(Alignment::Center);
+        if let Some(glyph) = self.glyph {
+            head = head.push(crate::theme::glyph_text(glyph, ctx.body()));
+        }
+        let head = head.push(item(self.title, ctx).width(Length::Fill)).push(
+            crate::theme::text("Esc")
+                .size(ctx.small() - 1.0)
+                .class(cosmic::theme::Text::Color(palette.muted()))
+                .apply(widget::container)
+                .padding([0.0, 4.0])
+                .class(crate::theme::keycap(palette)),
+        );
+        // Both ways out are the same size, side by side: neither is the
+        // default, and the one that ends something is the red one.
+        let wide = |label: Cow<'a, str>, style: Chip, message: Message| -> Element<'a, Message> {
+            widget::button::custom(
+                // Centred by the text itself: a container in between would
+                // reset the colour the chip's style gives its label.
+                crate::theme::text(label)
+                    .size(ctx.small())
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .class(style.class(palette))
+            .padding([CHIP_PAD, ROW_GAP])
+            .on_press(message)
+            .into()
+        };
+        let choices = widget::Row::new()
+            .spacing(GAP)
+            .push(wide("cancel".into(), Chip::Plain, self.on_cancel))
+            .push(wide(self.verb, Chip::Danger, self.on_confirm));
+        widget::Column::new()
+            .spacing(GAP)
+            .push(head)
+            .push_maybe(self.detail.map(|text| {
+                crate::theme::text(text)
+                    .size(ctx.small())
+                    .class(cosmic::theme::Text::Color(palette.faint()))
+            }))
+            .push(choices)
+            .apply(widget::container)
+            .padding([PAD_Y, ROW_GAP + 2.0])
+            .width(Length::Fill)
+            .class(crate::theme::confirm(palette))
+            .into()
+    }
+}
+
+/// Where an action started from a popup row has got to. The row that started
+/// it shows this under its own text, so the answer lands where the question
+/// was asked instead of the popup closing on a call that may still fail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Sent, no answer yet: `connecting…`.
+    Pending(&'static str),
+    /// Done: `connected`.
+    Succeeded(&'static str),
+    /// Refused or failed, with the reason as the service gave it.
+    Failed(String),
+}
+
+impl Outcome {
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending(_))
+    }
+
+    /// The line a row shows for it: pending in the in-progress colour the bar
+    /// uses for "connecting", success green, failure red.
+    pub fn view<'a>(&'a self, ctx: &Ctx) -> Text<'a> {
+        let (text, color) = match self {
+            Self::Pending(text) => (*text, ctx.palette.peach),
+            Self::Succeeded(text) => (*text, ctx.palette.green),
+            Self::Failed(error) => (error.as_str(), ctx.palette.red),
+        };
+        crate::theme::text(text)
+            .size(ctx.small())
+            .class(cosmic::theme::Text::Color(color))
+    }
 }
 
 /// Padding inside a row that lights up: enough that the highlight has a border
@@ -703,5 +999,52 @@ impl Widget<Message, Theme, Renderer> for PopupTransition<'_> {
             viewport,
             Vector::new(translation.x, translation.y + offset),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elide_borrows_text_that_already_fits() {
+        assert!(matches!(elide("wlan0", 5), Cow::Borrowed("wlan0")));
+        assert!(matches!(elide("", 0), Cow::Borrowed("")));
+    }
+
+    #[test]
+    fn elide_keeps_the_limit_including_the_ellipsis() {
+        assert_eq!(elide("abcdefgh", 5), "abcd…");
+        assert_eq!(elide("abcdefgh", 5).chars().count(), 5);
+        assert_eq!(elide("abcdef", 1), "…");
+        assert_eq!(elide("abcdef", 0), "…");
+    }
+
+    #[test]
+    fn elide_drops_whitespace_before_the_ellipsis() {
+        assert_eq!(elide("one two three", 5), "one…");
+    }
+
+    #[test]
+    fn elide_flattens_line_breaks_into_one_line() {
+        assert_eq!(elide("a\nb", 10), "a b");
+        assert_eq!(elide("a\r\nb\rc", 10), "a b c");
+        assert_eq!(elide("first\nsecond line", 9), "first se…");
+    }
+
+    #[test]
+    fn elide_cuts_on_grapheme_boundaries() {
+        // A family emoji is seven chars and one grapheme, and so is an `e`
+        // with a combining accent across two: neither may be split.
+        let family = "👨\u{200d}👩\u{200d}👧";
+        assert_eq!(
+            elide(&format!("{family}{family}{family}"), 2),
+            format!("{family}…")
+        );
+        assert_eq!(
+            elide("e\u{301}e\u{301}e\u{301}", 3),
+            "e\u{301}e\u{301}e\u{301}"
+        );
+        assert_eq!(elide("e\u{301}e\u{301}e\u{301}", 2), "e\u{301}…");
     }
 }

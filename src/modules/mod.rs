@@ -65,6 +65,9 @@ pub struct Ctx {
     /// Logical width of the bar this frame is drawn for, once the compositor
     /// has said. A module that can grow without bound needs a budget.
     pub width: Option<f32>,
+    /// Physical pixels per logical pixel on this frame's output, for lines
+    /// that must be exactly one device pixel wide.
+    pub scale: f32,
 }
 
 impl Ctx {
@@ -237,6 +240,9 @@ macro_rules! modules {
             /// One entry per placed extension, keyed by its name index. Built
             /// from the config by [`Modules::sync_extensions`].
             pub extensions: BTreeMap<u32, extension::State>,
+            /// The popup on screen as of the last `set_popup`, so a close is
+            /// seen once, as a transition, rather than on every update.
+            open: Option<ModuleId>,
         }
 
         impl Modules {
@@ -313,15 +319,16 @@ macro_rules! modules {
             /// program only gathers popup detail while it can be seen.
             pub fn set_popup(&mut self, open: Option<ModuleId>) {
                 // Popup dismissal can originate at the compositor, output
-                // removal or another module. Transient gestures and destructive
-                // confirmations belong to the visible popup, not the next one.
-                if open != Some(ModuleId::Power) {
-                    let _ = self.power.update(power::Event::Dismiss);
+                // removal or another module. Transient gestures, destructive
+                // confirmations and settled row outcomes belong to the
+                // visible popup, not the next one.
+                if let Some(closed) = self.open.filter(|closed| open != Some(*closed)) {
+                    self.dismissed(closed);
                 }
-                if open != Some(ModuleId::Mpris) {
-                    let _ = self.mpris.update(mpris::Event::Dismiss);
+                if let Some(opened) = open.filter(|opened| self.open != Some(*opened)) {
+                    self.opened(opened);
                 }
-                self.date.set_open(open == Some(ModuleId::Date));
+                self.open = open;
                 for (index, state) in &mut self.extensions {
                     state.set_open(open == Some(ModuleId::Extension(*index)));
                 }
@@ -409,6 +416,34 @@ modules! {
 }
 
 impl Modules {
+    /// `id`'s popup just left the screen. Only modules holding state that
+    /// belongs to an open popup are told; their dismissals return no work.
+    fn dismissed(&mut self, id: ModuleId) {
+        let _ = match id {
+            ModuleId::Power => self.power.update(power::Event::Dismiss),
+            ModuleId::Mpris => self.mpris.update(mpris::Event::Dismiss),
+            ModuleId::Notifications => self.notifications.update(notifications::Event::Closed),
+            ModuleId::Network => self.network.update(network::Event::Closed),
+            ModuleId::Taskbar => self.taskbar.update(taskbar::Event::Dismissed),
+            // The calendar narrows its watch back to what the chip needs.
+            ModuleId::Date => return self.date.set_open(false),
+            _ => return,
+        };
+    }
+
+    /// `id`'s popup just came on screen. The counterpart of [`Self::dismissed`],
+    /// for the modules that need to know someone is looking again.
+    fn opened(&mut self, id: ModuleId) {
+        match id {
+            ModuleId::Network => {
+                let _ = self.network.update(network::Event::Opened);
+            }
+            // The calendar widens its watch to the popup's month grid.
+            ModuleId::Date => self.date.set_open(true),
+            _ => {}
+        }
+    }
+
     /// A cell a module adds at the end of its island, after its neighbours:
     /// the date's next-event chip follows the time it is joined to. Clicking
     /// it opens the module's own popup.

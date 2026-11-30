@@ -140,6 +140,12 @@ impl Palette {
         self.lavender
     }
 
+    /// The seam between two cells of one island. `surface0` is one step off
+    /// the island colour, enough to divide without drawing a box.
+    pub fn hairline(&self) -> Color {
+        self.surface0
+    }
+
     pub fn muted(&self) -> Color {
         self.subtext0
     }
@@ -345,6 +351,44 @@ pub fn chip_danger(palette: Palette) -> cosmic::theme::Button {
     )
 }
 
+/// Corner of an armed confirmation block: between a row's and the card's, so
+/// it reads as the row grown into a panel rather than as a card of its own.
+const CONFIRM_RADIUS: f32 = 10.0;
+
+/// An armed confirmation ([`crate::popup::confirm`]): the card's own colour
+/// with a tenth of red in it. Enough to say "this one is different" around the
+/// red confirm chip, not so much that the text on it loses contrast.
+pub fn confirm(palette: Palette) -> cosmic::theme::Container<'static> {
+    let mix = |from: f32, to: f32| from + (to - from) * 0.10;
+    let tint = Color {
+        r: mix(palette.base.r, palette.red.r),
+        g: mix(palette.base.g, palette.red.g),
+        b: mix(palette.base.b, palette.red.b),
+        a: 1.0,
+    };
+    cosmic::theme::Container::custom(move |_theme| container::Style {
+        text_color: Some(palette.fg()),
+        background: Some(Background::Color(tint)),
+        border: Border {
+            radius: CONFIRM_RADIUS.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+/// A key named in the interface (`Esc`): outlined like a keycap, no fill.
+pub fn keycap(palette: Palette) -> cosmic::theme::Container<'static> {
+    cosmic::theme::Container::custom(move |_theme| container::Style {
+        border: Border {
+            radius: 4.0.into(),
+            width: 1.0,
+            color: palette.surface1,
+        },
+        ..Default::default()
+    })
+}
+
 /// The insertion point in a [`crate::popup::field`].
 pub fn caret(palette: Palette) -> cosmic::theme::Container<'static> {
     cosmic::theme::Container::custom(move |_theme| container::Style {
@@ -532,16 +576,6 @@ pub fn label<'a, Message: 'a>(
 /// Advance of one character in the Nerd Font's monospaced icon cell.
 const MONO_ADVANCE: f32 = 0.6;
 
-/// Approximate width of `text` at `size`, in logical pixels.
-///
-/// System text is proportional, so this estimate is intentionally conservative
-/// for popup wrapping and reservation calculations.
-const SYSTEM_ADVANCE: f32 = 0.6;
-
-pub fn text_width(text: &str, size: f32) -> f32 {
-    text.chars().count() as f32 * SYSTEM_ADVANCE * size
-}
-
 /// A bar label whose text keeps a fixed field, so the island does not resize as
 /// the digits change and shove the centre of the bar around — waybar's
 /// `min-length`, without its cost: padding the *string* to that width would put
@@ -553,30 +587,51 @@ pub fn text_width(text: &str, size: f32) -> f32 {
 /// its slack at each edge of the cell instead of piling all of it against the
 /// right one, where it read as a section with more padding than its neighbours.
 ///
-/// `widest` is the longest text the module can produce (`"100°C"` for a
-/// temperature), not a guess: too short a field and the label elides itself.
-pub fn label_fixed<'a, Message: 'a>(
+/// `widest` is the widest text the module can produce (`"100°C"` for a
+/// temperature), not a guess. It is measured in the bar's font with every digit
+/// tried (see [`crate::reserve`]), so its digits only have to be the right
+/// *count*. The glyph's share is its fixed mono cell plus the largest gap any
+/// glyph can be given, so a glyph that changes with the value (a battery
+/// filling up) does not move the width either.
+pub fn label_fixed<'a>(
     glyph: impl Into<std::borrow::Cow<'a, str>> + 'a,
     rest: impl Into<std::borrow::Cow<'a, str>> + 'a,
-    widest: &str,
+    widest: impl Into<std::borrow::Cow<'a, str>>,
     size: f32,
     class: cosmic::theme::Text,
-) -> cosmic::Element<'a, Message> {
+) -> cosmic::Element<'a, crate::bar::Message> {
     let glyph = glyph.into();
     let bearing = crate::glyph::right_bearing(&glyph) * size * GLYPH_SCALE;
     let gap = (GLYPH_GAP - bearing).max(0.0);
-    // Nerd icons retain their fixed cell advance; system text is proportional,
-    // so use the same conservative estimate as popup wrapping.
-    let widest = MONO_ADVANCE * GLYPH_SCALE * size + gap + text_width(widest, size);
     let row = cosmic::widget::Row::new()
         .push(glyph_text(glyph, size).class(class))
         .push(text(rest).size(size).class(class))
         .spacing(gap)
         .align_y(cosmic::iced::Alignment::Center);
-    cosmic::widget::container(row)
-        .width(cosmic::iced::Length::Fixed(widest.ceil()))
-        .align_x(cosmic::iced::Alignment::Center)
-        .into()
+    crate::reserve::reserve(
+        row,
+        widest,
+        bar_font(),
+        size,
+        MONO_ADVANCE * GLYPH_SCALE * size + GLYPH_GAP,
+    )
+}
+
+/// Bare text that keeps the width of `widest`, for a reading with no glyph of
+/// its own: the battery beside a bluetooth device's icon.
+pub fn text_fixed<'a>(
+    content: impl Into<std::borrow::Cow<'a, str>> + 'a,
+    widest: impl Into<std::borrow::Cow<'a, str>>,
+    size: f32,
+    class: cosmic::theme::Text,
+) -> cosmic::Element<'a, crate::bar::Message> {
+    crate::reserve::reserve(
+        text(content).size(size).class(class),
+        widest,
+        bar_font(),
+        size,
+        0.0,
+    )
 }
 
 /// A standalone glyph, sized like the ones inside labels: the cells that are

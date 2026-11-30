@@ -325,6 +325,7 @@ impl cosmic::Application for Bar {
 
 impl Bar {
     fn output_ready(&mut self, output: WlOutput, name: Option<String>) -> Task<Message> {
+        crate::session::exit_with_display(&output);
         let name = if let Some((_, known_name)) =
             self.outputs.iter_mut().find(|(known, _)| *known == output)
         {

@@ -33,7 +33,6 @@ use std::time::Duration;
 use cosmic::iced::futures::{SinkExt, Stream};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command as Process;
 use tokio::sync::mpsc;
 
 /// Ladder for an extension that exits: a program that cannot start must not be
@@ -246,7 +245,7 @@ async fn run(
     let (program, args) = command
         .split_first()
         .ok_or_else(|| anyhow::anyhow!("empty command"))?;
-    let mut child = Process::new(program)
+    let mut child = crate::command(program)
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

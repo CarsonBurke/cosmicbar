@@ -176,7 +176,9 @@ pub struct Bar {
 }
 
 impl cosmic::Application for Bar {
-    type Executor = cosmic::executor::Default;
+    /// Documentation more than configuration: libcosmic does not read this,
+    /// so `main` sizes the runtime it does build to the same single worker.
+    type Executor = cosmic::SingleThreadExecutor;
     type Flags = Config;
     type Message = Message;
     const APP_ID: &'static str = "dev.cosmicbar.Bar";

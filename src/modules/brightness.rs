@@ -1262,7 +1262,7 @@ async fn ddc_set(bus: u32, value: u32) -> anyhow::Result<()> {
 async fn ddcutil(args: &[&str]) -> anyhow::Result<String> {
     let output = tokio::time::timeout(
         DDC_TIMEOUT,
-        tokio::process::Command::new("ddcutil")
+        crate::command("ddcutil")
             .args(args)
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)

@@ -568,49 +568,119 @@ pub fn field<'a>(value: &'a str, placeholder: &'a str, ctx: &Ctx) -> Element<'a,
         .into()
 }
 
-/// A filled bar: a load, a memory pool, a run against its time limit. Built
-/// from two rounded rectangles because `progress_bar::linear` has no per-value
-/// colour, and a meter's colour is usually what it is saying.
+/// A filled bar: a load, a memory pool, a run against its time limit: a fill
+/// pill and a track pill side by side, in the meter's own colour, because
+/// `progress_bar::linear` has no per-value colour and a meter's colour is
+/// usually what it is saying.
+///
+/// One leaf widget rather than a row of two containers: the cpu popup draws
+/// one per core, and five widgets a meter is most of its layout. The split is
+/// snapped to the physical pixel grid, so a load that moves by less than a
+/// pixel draws nothing new and damages nothing.
 pub fn meter<'a>(
     fraction: f32,
     color: Color,
     palette: &Palette,
     height: f32,
 ) -> Element<'a, Message> {
-    let fraction = fraction.clamp(0.0, 1.0);
-    let filled = (fraction * 1000.0).round() as u16;
-    let mut row = widget::Row::new().width(Length::Fill);
-    if filled > 0 {
-        row = row.push(segment(color, Length::FillPortion(filled), height));
-    }
-    if filled < 1000 {
-        row = row.push(segment(
-            palette.surface1,
-            Length::FillPortion(1000 - filled),
-            height,
-        ));
-    }
-    row.height(Length::Fixed(height)).into()
+    Element::new(Meter {
+        fraction: Meter::fill(fraction),
+        fill: color,
+        track: palette.surface1,
+        height,
+    })
 }
 
-fn segment<'a>(color: Color, width: Length, height: f32) -> Element<'a, Message> {
-    widget::space::horizontal()
-        .width(Length::Fill)
-        .height(Length::Fixed(height))
-        .apply(widget::container)
-        .width(width)
-        .height(Length::Fixed(height))
-        .class(cosmic::theme::Container::custom(move |_theme| {
-            widget::container::Style {
-                background: Some(cosmic::iced::Background::Color(color)),
-                border: cosmic::iced::Border {
-                    radius: (height / 2.0).into(),
+struct Meter {
+    fraction: f32,
+    fill: Color,
+    track: Color,
+    height: f32,
+}
+
+impl Meter {
+    /// `fraction` as a fill: a reading divided by a zero limit is an empty
+    /// meter, not a broken one.
+    fn fill(fraction: f32) -> f32 {
+        match fraction.is_nan() {
+            true => 0.0,
+            false => fraction.clamp(0.0, 1.0),
+        }
+    }
+
+    /// Where the fill ends, `width` logical pixels in, at `scale` physical
+    /// pixels per logical one: on a pixel boundary, and at least a pixel in
+    /// from either end unless the meter is empty or full.
+    fn split(&self, width: f32, scale: f32) -> f32 {
+        let pixels = (width * scale).round().max(0.0);
+        let mut filled = (self.fraction * pixels).round();
+        if self.fraction > 0.0 {
+            filled = filled.max(1.0);
+        }
+        if self.fraction < 1.0 {
+            filled = filled.min(pixels - 1.0);
+        }
+        filled.clamp(0.0, pixels) / scale
+    }
+}
+
+impl Widget<Message, Theme, Renderer> for Meter {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::stateless()
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fixed(self.height))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::atomic(limits, Length::Fill, self.height)
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        use cosmic::iced::advanced::Renderer as _;
+
+        let bounds = layout.bounds();
+        let scale = match style.scale_factor as f32 {
+            scale if scale.is_finite() && scale > 0.0 => scale,
+            _ => 1.0,
+        };
+        let snap = |at: f32| (at * scale).round() / scale;
+        let (left, right) = (snap(bounds.x), snap(bounds.x + bounds.width));
+        let split = self.split(right - left, scale);
+        let pill = |x: f32, width: f32, color: Color, renderer: &mut Renderer| {
+            if width <= 0.0 {
+                return;
+            }
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle { x, width, ..bounds },
+                    border: cosmic::iced::Border {
+                        radius: (self.height / 2.0).into(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            }
-        }))
-        .into()
+                cosmic::iced::Background::Color(color),
+            );
+        };
+        pill(left, split, self.fill, renderer);
+        pill(left + split, right - left - split, self.track, renderer);
+    }
 }
 
 /// A level the user can set - a volume, a brightness, a position in a track -
@@ -1005,6 +1075,54 @@ impl Widget<Message, Theme, Renderer> for PopupTransition<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn meter_at(fraction: f32) -> Meter {
+        Meter {
+            fraction,
+            fill: Color::WHITE,
+            track: Color::BLACK,
+            height: 4.0,
+        }
+    }
+
+    #[test]
+    fn a_meter_splits_on_the_pixel_grid() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for fraction in [0.0, 0.004, 0.33, 0.5, 0.999, 1.0] {
+                let split = meter_at(fraction).split(150.0, scale) * scale;
+                assert!((split - split.round()).abs() < 1e-3, "{fraction} @ {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_meter_moves_only_when_its_fill_crosses_a_pixel() {
+        assert_eq!(
+            meter_at(0.500).split(100.0, 1.0),
+            meter_at(0.502).split(100.0, 1.0)
+        );
+        assert_ne!(
+            meter_at(0.50).split(100.0, 1.0),
+            meter_at(0.51).split(100.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn a_meter_of_nothing_draws_an_empty_track() {
+        assert_eq!(meter_at(0.0).split(0.0, 1.0), 0.0);
+        assert_eq!(meter_at(0.5).split(0.0, 1.0), 0.0);
+        assert_eq!(Meter::fill(f32::NAN), 0.0);
+        assert_eq!(Meter::fill(f32::INFINITY), 1.0);
+        assert_eq!(Meter::fill(-2.0), 0.0);
+    }
+
+    #[test]
+    fn a_meter_shows_any_load_and_any_headroom() {
+        assert_eq!(meter_at(0.0).split(100.0, 1.0), 0.0);
+        assert_eq!(meter_at(0.001).split(100.0, 1.0), 1.0);
+        assert_eq!(meter_at(0.999).split(100.0, 1.0), 99.0);
+        assert_eq!(meter_at(1.0).split(100.0, 1.0), 100.0);
+    }
 
     #[test]
     fn elide_borrows_text_that_already_fits() {

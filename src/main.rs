@@ -23,6 +23,7 @@ mod reserve;
 mod session;
 mod slider;
 mod theme;
+mod toggle;
 mod tracked;
 
 fn main() -> cosmic::iced::Result {

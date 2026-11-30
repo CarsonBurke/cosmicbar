@@ -3,9 +3,8 @@
 //! Both are canvases: a sparkline is a line with the area under it tinted,
 //! interpolated between readings, so sixty readings in a cell forty device
 //! pixels wide all count, and a gap (a slot with no reading, `NaN`) stays a
-//! gap. [`sparkline`] has the same call shape as the extension protocol's
-//! quad-column sparkline (`sparkline(values, color, height, scale)` with
-//! `.min`, `.max` and `.width`), so either can stand in for the other.
+//! gap. The extension protocol's sparklines are drawn by [`sparkline`] too,
+//! with `null` values as gaps, so a trend reads the same in either cell.
 //!
 //! Drawn through a [`Plot`]'s geometry cache, which the module owns next to
 //! the history it draws and invalidates when a reading arrives. Every other frame (another module's update, the pointer moving
@@ -109,6 +108,13 @@ pub fn sparkline(values: &[f32], color: Color, height: f32, scale: f32) -> Spark
         slots: 0,
         plot: None,
     }
+}
+
+/// A cell's sparkline: as tall as the digits beside it and twice as wide.
+/// Shared, so an extension's cell trend looks like the CPU's.
+pub fn cell_sparkline_size(font_size: f32) -> (f32, f32) {
+    let height = (font_size * 0.9).round();
+    (2.0 * height, height)
 }
 
 pub struct Sparkline<'a> {

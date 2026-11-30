@@ -67,8 +67,12 @@ pub enum Message {
     /// Wall-clock tick: minute aligned, or per-second while a module asks.
     Tick,
     /// A key nothing on the surface it reached took, while a popup is open.
-    /// It goes on to the popup's focused slider; see [`crate::slider::route`].
-    PopupKey(SurfaceId, cosmic::iced::keyboard::Key),
+    /// It goes on to the popup; see [`crate::focus`].
+    PopupKey(
+        SurfaceId,
+        cosmic::iced::keyboard::Key,
+        cosmic::iced::keyboard::Modifiers,
+    ),
     /// The pointer left a bar surface. iced clears the hovered widget's own
     /// state when it sees this, but a `request_redraw` from that path does not
     /// reach a layer surface, so the stale lit cell stays on screen until
@@ -110,7 +114,7 @@ impl Message {
             Self::Module(event) => format!("Module({})", event.label()),
             Self::Tick => "Tick".into(),
             Self::CursorLeft => "CursorLeft".into(),
-            Self::PopupKey(_, key) => format!("PopupKey({key:?})"),
+            Self::PopupKey(_, key, _) => format!("PopupKey({key:?})"),
         }
     }
 }
@@ -173,6 +177,8 @@ pub struct Bar {
     popup: Option<Popup>,
     tracker: Option<Tracker>,
     rects: HashMap<TrackedRect, Rectangle>,
+    /// The last key carried to the popup; see [`crate::focus::Keys`].
+    keys: crate::focus::Keys,
 }
 
 impl cosmic::Application for Bar {
@@ -181,7 +187,13 @@ impl cosmic::Application for Bar {
     type Message = Message;
     const APP_ID: &'static str = "dev.cosmicbar.Bar";
 
-    fn init(core: Core, config: Config) -> (Self, Task<Message>) {
+    fn init(mut core: Core, config: Config) -> (Self, Task<Message>) {
+        // libcosmic's own Tab handling runs iced's `focus_next` over every
+        // surface at once, bar cells included, and turns Esc into
+        // `on_escape`. Popups have their own keyboard model (`focus`), and the
+        // raw listener behind libcosmic's was handed every event, pointer
+        // motion included, to look for those two keys.
+        core.set_keyboard_nav(false);
         let mut modules = Modules::default();
         modules.sync_extensions(&config);
         (
@@ -195,6 +207,7 @@ impl cosmic::Application for Bar {
                 popup: None,
                 tracker: None,
                 rects: HashMap::new(),
+                keys: Default::default(),
             },
             modules::brightness::State::load_modes(),
         )
@@ -277,11 +290,14 @@ impl cosmic::Application for Bar {
             // Nothing to change: the point is the frame this message causes.
             Message::CursorLeft => Task::none(),
             // A key the popup saw itself already reached its widgets; only one
-            // that landed on a bar surface needs carrying over.
-            Message::PopupKey(surface, key) => match &self.popup {
-                Some(popup) if popup.id != surface => crate::slider::route(key),
-                _ => Task::none(),
-            },
+            // that landed on a bar surface needs carrying over. The popup's
+            // scope takes it on the redraw this message causes.
+            Message::PopupKey(surface, key, modifiers) => {
+                if self.popup.as_ref().is_some_and(|popup| popup.id != surface) {
+                    self.keys.push(key, modifiers);
+                }
+                Task::none()
+            }
             // Popups resize too; only a bar has a width or a scale to keep.
             Message::Sized(surface, width) => {
                 match self.bars.iter_mut().find(|bar| bar.surface == surface) {
@@ -346,7 +362,12 @@ impl cosmic::Application for Bar {
         // so the only reliable moment is after whatever just happened.
         self.modules
             .set_popup(self.popup.as_ref().map(|popup| popup.module));
-        crate::slider::set_routing(self.popup.is_some());
+        crate::focus::publish(
+            self.popup.is_some(),
+            self.popup
+                .as_ref()
+                .map_or_else(Default::default, |popup| self.modules.claims(popup.module)),
+        );
         task
     }
 
@@ -368,19 +389,16 @@ impl cosmic::Application for Bar {
                 crate::slider::modifiers_changed(modifiers);
             }
             match event {
-                // A key a popup's slider could use, that nothing where it
-                // landed took. Read here rather than by a listener of its own
-                // while a popup is open: every listener is handed every event,
-                // pointer motion included, on its own channel and wake. And
-                // only while a popup is open, or each arrow key on a focused
-                // bar would rebuild every surface to do nothing.
+                // A key the open popup uses, that nothing where it landed
+                // took. Read here rather than by a listener of its own while a
+                // popup is open: every listener is handed every event, pointer
+                // motion included, on its own channel and wake.
                 event::Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
-                    key, ..
-                }) if status == event::Status::Ignored
-                    && crate::slider::routing()
-                    && crate::slider::steps(&key) =>
-                {
-                    Some(Message::PopupKey(id, key))
+                    key,
+                    modifiers,
+                    ..
+                }) if status == event::Status::Ignored && crate::focus::wanted(&key, modifiers) => {
+                    Some(Message::PopupKey(id, key, modifiers))
                 }
                 // A layer surface learns its width from the compositor's configure,
                 // as `Opened` first and `Resized` on every change after.
@@ -667,9 +685,13 @@ impl Bar {
 
         autosize::autosize(
             crate::popup::transition(
-                crate::hover::guard(content)
-                    .apply(widget::container)
-                    .class(crate::theme::popup(ctx.palette)),
+                crate::hover::guard(crate::focus::scope(
+                    content,
+                    popup.module,
+                    self.keys.pending(),
+                ))
+                .apply(widget::container)
+                .class(crate::theme::popup(ctx.palette)),
                 popup.module,
             ),
             AUTOSIZE_ID.clone(),

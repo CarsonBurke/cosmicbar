@@ -373,6 +373,15 @@ impl State {
         self.snapshot.is_some()
     }
 
+    /// An armed dismiss-all cancels on Esc (see `escape` in `subscription`),
+    /// so Esc does not also close the popup.
+    pub fn claims(&self) -> crate::focus::Claims {
+        crate::focus::Claims {
+            escape: self.clear.armed().is_some(),
+            ..Default::default()
+        }
+    }
+
     pub fn popup(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         let snapshot = self.snapshot.as_ref()?;
         let palette = ctx.palette;

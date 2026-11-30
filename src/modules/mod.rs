@@ -437,6 +437,18 @@ impl Modules {
         }
     }
 
+    /// Keys `id`'s popup takes for itself while it is open, ahead of the
+    /// popup's own keyboard navigation; see [`crate::focus`]. Only modules
+    /// that read keys of their own are listed.
+    pub fn claims(&self, id: ModuleId) -> crate::focus::Claims {
+        match id {
+            ModuleId::Power => self.power.claims(),
+            ModuleId::Notifications => self.notifications.claims(),
+            ModuleId::Brightness => self.brightness.claims(),
+            _ => crate::focus::Claims::default(),
+        }
+    }
+
     /// Right-click actions. Cross-module policy, so it lives with the registry
     /// rather than in nineteen module files: a right-click does the module's one
     /// obvious verb without opening anything, mirroring the `on-click-right`

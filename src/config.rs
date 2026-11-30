@@ -55,6 +55,10 @@ pub struct Config {
     /// this bar's display, workspace by workspace, or `workspace` for only
     /// the windows of the workspace that display is showing right now.
     pub taskbar_scope: TaskbarScope,
+    /// Show the next calendar event, within the hour or running now, as a chip
+    /// at the end of the date's island. Off by default because it is the one
+    /// thing that keeps a calendar connection open while the popup is shut.
+    pub next_event: bool,
     pub left: Vec<ModuleId>,
     pub center: Vec<ModuleId>,
     pub right: Vec<ModuleId>,
@@ -116,6 +120,7 @@ impl Default for Config {
             // and had no notion of a workspace to filter by, so the whole
             // display's windows is the behaviour being replaced.
             taskbar_scope: TaskbarScope::Output,
+            next_event: false,
             // The layout this replaced: `~/.config/waybar/config.jsonc`
             // modules-left/center/right, module for module — with the workspace
             // dots moved off the left edge of the centre group, where they now

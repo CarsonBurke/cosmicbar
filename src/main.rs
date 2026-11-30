@@ -20,6 +20,7 @@ mod popup;
 mod pressure;
 mod regions;
 mod reserve;
+mod session;
 mod slider;
 mod theme;
 mod tracked;

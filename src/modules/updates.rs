@@ -438,7 +438,8 @@ async fn repo_updates() -> Result<Vec<Update>, String> {
 /// Run one command and take stdout, recognizing only documented no-update
 /// statuses rather than treating arbitrary failures as an up-to-date system.
 async fn run(program: &str, args: &[&str]) -> Result<String, String> {
-    let child = tokio::process::Command::new(program)
+    let mut command = tokio::process::Command::new(program);
+    let child = crate::session::die_with_bar(&mut command)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

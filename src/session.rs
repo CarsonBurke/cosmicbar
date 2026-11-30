@@ -18,14 +18,27 @@
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use cosmic::cctk::sctk::reexports::client::Proxy;
+use cosmic::cctk::sctk::reexports::client::backend::{WaylandError, WeakBackend};
 use cosmic::cctk::sctk::reexports::client::protocol::wl_output::WlOutput;
 
 /// Exit status when the compositor connection is lost: the same failure winit
 /// reports on that path when it gets to see it, so a service manager's restart
 /// policy treats both alike.
 const LOST_DISPLAY_STATUS: i32 = 1;
+
+/// How long a hangup waits for libwayland to name the error. A compositor that
+/// drops a client for a protocol error sends the error and then closes, so the
+/// hangup can arrive before the SCTK thread has read the error event; it
+/// usually has within a millisecond. The SCTK thread spins and logs meanwhile,
+/// so the wait ends the moment the error is known.
+const ERROR_GRACE: Duration = Duration::from_millis(100);
+const ERROR_CHECK: Duration = Duration::from_millis(1);
+
+/// The watcher only formats one log line; the default 2 MiB would be waste.
+const WATCHER_STACK: usize = 64 << 10;
 
 /// Exit as soon as the Wayland connection that `output` belongs to hangs up.
 ///
@@ -55,13 +68,16 @@ fn spawn_watcher(output: &WlOutput) -> io::Result<()> {
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
     // A duplicate, so the socket can't close or be renumbered under poll.
     let socket = backend.poll_fd().try_clone_to_owned()?;
+    // Weak: the watcher must not keep the connection's state alive by itself.
+    let backend = backend.downgrade();
     std::thread::Builder::new()
         .name("display-watch".into())
-        .spawn(move || watch(&socket))?;
+        .stack_size(WATCHER_STACK)
+        .spawn(move || watch(&socket, &backend))?;
     Ok(())
 }
 
-fn watch(socket: &OwnedFd) {
+fn watch(socket: &OwnedFd, backend: &WeakBackend) {
     let mut entry = libc::pollfd {
         fd: socket.as_raw_fd(),
         // Hangup and error are always reported; asking for nothing else keeps
@@ -89,7 +105,13 @@ fn watch(socket: &OwnedFd) {
             return;
         }
     }
-    log::error!("Wayland connection lost; exiting");
+    match connection_error(backend) {
+        Some(WaylandError::Protocol(error)) => {
+            log::error!("Wayland protocol error, compositor dropped the bar: {error}; exiting");
+        }
+        Some(error) => log::error!("Wayland connection lost: {error}; exiting"),
+        None => log::error!("Wayland connection lost; exiting"),
+    }
     // `_exit`, not `exit`: the main thread may be mid-frame, and `exit` would
     // run C atexit handlers (graphics drivers among them) underneath it. There
     // is nothing to flush (stderr is unbuffered, stdout unused) and nothing to
@@ -97,6 +119,19 @@ fn watch(socket: &OwnedFd) {
     // `die_with_bar`.
     // SAFETY: `_exit` is async-signal-safe and takes no locks.
     unsafe { libc::_exit(LOST_DISPLAY_STATUS) }
+}
+
+/// The error libwayland recorded for the connection, waiting up to
+/// [`ERROR_GRACE`] for the SCTK thread to read it off the dead socket.
+fn connection_error(backend: &WeakBackend) -> Option<WaylandError> {
+    let deadline = Instant::now() + ERROR_GRACE;
+    loop {
+        let error = backend.upgrade().and_then(|backend| backend.last_error());
+        if error.is_some() || Instant::now() >= deadline {
+            return error;
+        }
+        std::thread::sleep(ERROR_CHECK);
+    }
 }
 
 /// Make a helper the bar owns receive `SIGTERM` when the bar dies, however it
@@ -108,9 +143,11 @@ fn watch(socket: &OwnedFd) {
 /// orphaned.
 ///
 /// The kernel sends the signal when the *thread* that spawned the child exits,
-/// so spawn only from async code on the runtime's worker threads, which live as
-/// long as the bar. A `spawn_blocking` thread exits after idling and would take
-/// the helper with it.
+/// so spawn only from async code on the runtime's worker thread
+/// (`cosmic::executor::Default` runs one, for the bar's lifetime). A
+/// `spawn_blocking` thread exits after idling and would take the helper with
+/// it, and `block_in_place` hands the current worker's role to a new thread, so
+/// the old one can retire later in the same way.
 pub fn die_with_bar(command: &mut tokio::process::Command) -> &mut tokio::process::Command {
     // SAFETY: `getpid` is async-signal-safe; this runs before the fork.
     let bar = unsafe { libc::getpid() };

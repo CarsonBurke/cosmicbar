@@ -277,8 +277,9 @@ impl State {
             .align_y(Alignment::Center)
             .spacing(crate::theme::GLYPH_GAP)
             .push(crate::theme::label(glyph, rest, ctx.font_size, class));
-        // The battery a connected device advertises, worst one first.
-        if let Some(battery) = snapshot.worst_battery() {
+        // The battery a connected device advertises, worst one first, once
+        // it is low enough to act on: a headset at 80% is not news.
+        if let Some(battery) = snapshot.low_battery() {
             row = row.push(crate::theme::text_fixed(
                 format!("{battery}%"),
                 "100%",
@@ -545,6 +546,13 @@ impl Snapshot {
         self.connected().filter_map(|device| device.battery).min()
     }
 
+    /// The worst battery, only while it is at or below the warning level:
+    /// what the cell shows.
+    fn low_battery(&self) -> Option<u8> {
+        self.worst_battery()
+            .filter(|battery| *battery <= BATTERY_WARNING)
+    }
+
     fn bar_key(&self) -> BarKey {
         let Some(adapter) = self.adapter.as_ref() else {
             return BarKey::Hidden;
@@ -555,7 +563,7 @@ impl Snapshot {
         BarKey::On {
             connected: self.connected().count(),
             battery: self
-                .worst_battery()
+                .low_battery()
                 .map(|battery| (battery, battery_tier(battery))),
         }
     }
@@ -1243,6 +1251,26 @@ fn i16_of(props: &HashMap<String, OwnedValue>, key: &str) -> Option<i16> {
 #[cfg(test)]
 mod regression_tests {
     use super::*;
+
+    #[test]
+    fn the_cell_shows_a_battery_only_once_it_is_low() {
+        let snapshot = |battery| Snapshot {
+            adapter: Some(Adapter {
+                powered: true,
+                ..Adapter::default()
+            }),
+            devices: vec![Device {
+                connected: true,
+                battery: Some(battery),
+                ..Device::default()
+            }],
+        };
+        assert_eq!(snapshot(80).low_battery(), None);
+        assert_eq!(snapshot(35).low_battery(), Some(35));
+        // A battery draining from 80% to 60% is not a frame.
+        assert!(snapshot(80).bar_key() == snapshot(60).bar_key());
+        assert!(snapshot(30).bar_key() != snapshot(29).bar_key());
+    }
 
     #[tokio::test]
     async fn an_always_ready_signal_backlog_cannot_overrun_the_deadline() {

@@ -103,16 +103,16 @@ Placing a module is what starts its subscription; leaving it out costs nothing.
 | `date` | date, month grid with busy days, the day's GNOME Calendar events, optional next-event chip | system clock, Evolution Data Server |
 | `workspaces` | per-output pills, click to focus | niri IPC events |
 | `taskbar` | this output's windows | niri IPC events |
-| `cpu` | package temperature, usage, per-core popup | `/proc/stat`, hwmon |
-| `memory` | used/total, breakdown popup | `/proc/meminfo` |
-| `gpu` | temperature, utilization, per-process VRAM | NVML, or amdgpu sysfs, hwmon and DRM fdinfo |
+| `cpu` | 2-minute usage sparkline and percent, coloured by CPU pressure; temperature only near its limit; per-core popup with a 3-minute chart | `/proc/stat`, `/proc/pressure/cpu`, hwmon |
+| `memory` | meter and GiB used, coloured by memory pressure; breakdown popup with a 3-minute chart | `/proc/meminfo`, `/proc/pressure/memory` |
+| `gpu` | VRAM meter and GiB used; utilization below 90% and temperature near its limit; per-process VRAM and a 3-minute chart | NVML, or amdgpu sysfs, hwmon and DRM fdinfo |
 | `network` | link and addresses, profiles, wifi scan | NetworkManager |
-| `bluetooth` | connected count and battery, scan, connect | BlueZ |
+| `bluetooth` | connected count, battery at 35% or below, scan, connect | BlueZ |
 | `volume` | sink and source levels, device switching | libpulse |
 | `mpris` | what is playing, working transport | MPRIS2 signals |
 | `notifications` | rich notification list with inline local images and do-not-disturb | mako's D-Bus interface |
 | `tray` | tray icons with real menus | StatusNotifierItem host |
-| `updates` | pending packages, upgrade in a terminal | `checkupdates` |
+| `updates` | pending count as a badge, upgrade in a terminal | `checkupdates` |
 | `battery` | charge and time left, peripherals too | UPower |
 | `brightness` | panel and external monitor sliders, saved modes | sysfs, `ddcutil` |
 | `idle_inhibitor` | stay-awake toggle | logind inhibitor lock |

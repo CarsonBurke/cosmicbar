@@ -325,6 +325,9 @@ macro_rules! modules {
                 if let Some(closed) = self.open.filter(|closed| open != Some(*closed)) {
                     self.dismissed(closed);
                 }
+                if let Some(opened) = open.filter(|opened| self.open != Some(*opened)) {
+                    self.opened(opened);
+                }
                 self.open = open;
                 for (index, state) in &mut self.extensions {
                     state.set_open(open == Some(ModuleId::Extension(*index)));
@@ -420,8 +423,17 @@ impl Modules {
             ModuleId::Power => self.power.update(power::Event::Dismiss),
             ModuleId::Mpris => self.mpris.update(mpris::Event::Dismiss),
             ModuleId::Notifications => self.notifications.update(notifications::Event::Closed),
+            ModuleId::Network => self.network.update(network::Event::Closed),
             _ => return,
         };
+    }
+
+    /// `id`'s popup just came on screen. The counterpart of [`Self::dismissed`],
+    /// for the module that needs to know someone is looking again.
+    fn opened(&mut self, id: ModuleId) {
+        if id == ModuleId::Network {
+            let _ = self.network.update(network::Event::Opened);
+        }
     }
 
     /// Right-click actions. Cross-module policy, so it lives with the registry

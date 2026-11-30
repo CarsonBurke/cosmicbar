@@ -39,7 +39,7 @@ use zbus::{Connection, MatchRule, MessageStream, Proxy};
 
 use crate::bar::Message;
 use crate::modules::{Ctx, ModuleEvent};
-use crate::popup::{self, Card, Chip};
+use crate::popup::{self, Card, Chip, Outcome};
 use crate::theme::{Island, Palette};
 
 /// waybar drew `#network` on the `@tray` (mantle) background.
@@ -64,6 +64,12 @@ const DBUS: &str = "org.freedesktop.DBus";
 /// NMActiveConnectionState.
 const ACTIVE_ACTIVATING: u32 = 1;
 const ACTIVE_ACTIVATED: u32 = 2;
+const ACTIVE_DEACTIVATING: u32 = 3;
+const ACTIVE_DEACTIVATED: u32 = 4;
+/// How long a join may stay "connecting…" in its row before the row gives up
+/// on it. NetworkManager's own timeouts (association, DHCP) are well inside
+/// this, so reaching it means the answer got lost, not that NM is still busy.
+const ACTIVATION_LIMIT: Duration = Duration::from_secs(90);
 /// NMConnectivityState. `UNKNOWN` is what a machine with the connectivity
 /// check disabled reports, so it must not be read as "no internet".
 const CONNECTIVITY_UNKNOWN: u32 = 0;
@@ -156,9 +162,14 @@ pub enum Event {
         profile: String,
         device: String,
         specific: String,
+        /// The popup row it was pressed in, where its answer goes.
+        row: Row,
     },
     Deactivate {
         active: String,
+        /// The saved profile behind it: the row the answer belongs in, which
+        /// outlives the active connection being taken down.
+        profile: String,
     },
     Rescan,
     SetWireless(bool),
@@ -169,6 +180,15 @@ pub enum Event {
     Nmtui(String),
     /// Result of a mutation, so a failure is visible instead of silent.
     Done(Result<(), String>),
+    /// How the activation or deactivation numbered `attempt` ended.
+    Settled {
+        attempt: u64,
+        result: Result<(), String>,
+    },
+    /// The popup opened.
+    Opened,
+    /// The popup closed.
+    Closed,
 }
 
 #[derive(Debug, Default)]
@@ -177,9 +197,57 @@ pub struct State {
     available: bool,
     /// Last sampled rx/tx rate of the primary device, in bytes per second.
     rates: Option<(f64, f64)>,
-    /// Object path of the profile or active connection with a call in flight.
-    busy: Option<String>,
+    /// The last join or disconnect started from a popup row, and how far it
+    /// has got. Shown in that row; see [`Attempt`].
+    attempt: Option<Attempt>,
+    /// Source of [`Attempt::id`]s.
+    attempts: u64,
+    /// The last failure of anything else (a scan, the radio switch).
     error: Option<String>,
+}
+
+/// A connection change started from one row of the popup, so the answer lands
+/// where the press was.
+#[derive(Debug)]
+struct Attempt {
+    /// Which change this is. A slow answer to an earlier one (pressed, then a
+    /// second row pressed before NM replied) carries an older id and is
+    /// dropped instead of landing on the newer row.
+    id: u64,
+    row: Row,
+    /// The saved profile it acts on. Every row showing that profile (its saved
+    /// row, and the nearby network it joins) is inert while this is pending:
+    /// a second press on either would be the same request again.
+    profile: String,
+    /// What the row says once it worked.
+    done: &'static str,
+    outcome: Outcome,
+    /// The popup closed while this was pending, and has not opened since. A
+    /// success then has nobody waiting for it: "connected" appearing on the next opening, maybe hours
+    /// later, would be news about the past, and the row already shows the
+    /// connection as active. A failure is still kept, since nothing else says
+    /// it happened.
+    unseen: bool,
+}
+
+/// The popup row a connection change belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row<S = String> {
+    /// A saved profile, by object path.
+    Saved(S),
+    /// A nearby network, by SSID. Not by access point: the list shows one AP
+    /// per SSID, the strongest, and which one that is can change between two
+    /// snapshots while the join is pending; the name does not.
+    Nearby(S),
+}
+
+impl Row {
+    fn as_deref(&self) -> Row<&str> {
+        match self {
+            Row::Saved(path) => Row::Saved(path),
+            Row::Nearby(ssid) => Row::Nearby(ssid),
+        }
+    }
 }
 
 /// Everything the module renders, resolved by the subscription so that
@@ -344,32 +412,61 @@ impl State {
             Event::Unavailable => {
                 self.available = false;
                 self.rates = None;
-                self.busy = None;
+                self.attempt = None;
                 Task::none()
             }
             Event::Rates { rx, tx } => {
                 self.rates = Some((rx, tx));
                 Task::none()
             }
+            // The popup stays up: the row says "connecting…" and then how it
+            // went, which is the whole answer to "did that work". Closing on
+            // the press used to leave a failure to a red cell, later.
             Event::Activate {
                 profile,
                 device,
                 specific,
+                row,
             } => {
-                self.busy = Some(profile.clone());
-                self.error = None;
-                Task::batch([
-                    mutate(async move { activate(profile, device, specific).await }),
-                    close_popup(),
-                ])
+                let target = profile.clone();
+                self.start(row, target, "connecting…", "connected", async move {
+                    activate(profile, device, specific).await
+                })
             }
-            Event::Deactivate { active } => {
-                self.busy = Some(active.clone());
-                self.error = None;
-                Task::batch([
-                    mutate(async move { deactivate(active).await }),
-                    close_popup(),
-                ])
+            Event::Deactivate { active, profile } => {
+                let row = Row::Saved(profile.clone());
+                self.start(row, profile, "disconnecting…", "disconnected", async move {
+                    deactivate(active).await
+                })
+            }
+            Event::Settled { attempt: id, result } => {
+                let Some(attempt) = self.attempt.as_mut().filter(|attempt| attempt.id == id) else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(()) if attempt.unseen => self.attempt = None,
+                    Ok(()) => attempt.outcome = Outcome::Succeeded(attempt.done),
+                    Err(error) => {
+                        log::warn!("network: {error}");
+                        attempt.outcome = Outcome::Failed(error);
+                    }
+                }
+                Task::none()
+            }
+            Event::Opened => {
+                if let Some(attempt) = self.attempt.as_mut() {
+                    attempt.unseen = false;
+                }
+                Task::none()
+            }
+            Event::Closed => {
+                // A call still out keeps its row, so a failure that lands
+                // while the popup is shut is there on the next opening.
+                match self.attempt.as_mut() {
+                    Some(attempt) if attempt.outcome.is_pending() => attempt.unseen = true,
+                    _ => self.attempt = None,
+                }
+                Task::none()
             }
             Event::Rescan => match self.snapshot.as_ref().and_then(|s| s.wifi.as_ref()) {
                 Some(wifi) => {
@@ -391,11 +488,47 @@ impl State {
                 close_popup(),
             ]),
             Event::Done(result) => {
-                self.busy = None;
                 self.error = result.err();
                 Task::none()
             }
         }
+    }
+
+    /// Start a connection change from `row`, pending until `call` answers.
+    fn start(
+        &mut self,
+        row: Row,
+        profile: String,
+        pending: &'static str,
+        done: &'static str,
+        call: impl Future<Output = anyhow::Result<()>> + Send + 'static,
+    ) -> Task<Message> {
+        self.error = None;
+        self.attempts = self.attempts.wrapping_add(1);
+        let id = self.attempts;
+        self.attempt = Some(Attempt {
+            id,
+            row,
+            profile,
+            done,
+            outcome: Outcome::Pending(pending),
+            unseen: false,
+        });
+        Task::future(async move {
+            let result = call.await.map_err(|error| format!("{error:#}"));
+            cosmic::Action::App(event_message(Event::Settled {
+                attempt: id,
+                result,
+            }))
+        })
+    }
+
+    /// The outcome line for `row`, if the attempt is its.
+    fn outcome<'a>(&'a self, row: Row<&str>, ctx: &Ctx) -> Option<Element<'a, Message>> {
+        self.attempt
+            .as_ref()
+            .filter(|attempt| attempt.row.as_deref() == row)
+            .map(|attempt| attempt.outcome.view(ctx).into())
     }
 
     /// `None` hides the module: no NetworkManager, nothing to say.
@@ -550,9 +683,10 @@ impl State {
                         ctx,
                         "down",
                         Chip::Danger,
-                        active,
+                        &profile.path,
                         Event::Deactivate {
                             active: active.clone(),
+                            profile: profile.path.clone(),
                         },
                     ),
                     None => self.action(
@@ -565,17 +699,19 @@ impl State {
                             // "/" lets NetworkManager pick the device.
                             device: "/".into(),
                             specific: "/".into(),
+                            row: Row::Saved(profile.path.clone()),
                         },
                     ),
                 };
+                let name = popup::item(popup::elide(&profile.id, SSID_LIMIT), ctx).class(
+                    cosmic::theme::Text::Color(if profile.active.is_some() {
+                        palette.green
+                    } else {
+                        palette.fg()
+                    }),
+                );
                 saved = saved.push(popup::split(
-                    popup::item(popup::elide(&profile.id, SSID_LIMIT), ctx).class(
-                        cosmic::theme::Text::Color(if profile.active.is_some() {
-                            palette.green
-                        } else {
-                            palette.fg()
-                        }),
-                    ),
+                    with_outcome(name, self.outcome(Row::Saved(&profile.path), ctx)),
                     [popup::detail(kind_name(&profile.kind), ctx).into(), action],
                 ));
             }
@@ -605,6 +741,7 @@ impl State {
                                 profile: profile.clone(),
                                 device: wifi.path.clone(),
                                 specific: ap.path.clone(),
+                                row: Row::Nearby(ap.ssid.clone()),
                             },
                         ),
                         // A new SSID needs a passphrase prompt: that is nmtui's job.
@@ -633,13 +770,14 @@ impl State {
                         cosmic::theme::Text::Color(palette.muted()),
                     )
                 };
+                let name = crate::theme::label(
+                    wifi_icon(ap.strength),
+                    popup::elide(&ap.ssid, SSID_LIMIT),
+                    ctx.body(),
+                    name_class,
+                );
                 nearby = nearby.push(popup::split(
-                    crate::theme::label(
-                        wifi_icon(ap.strength),
-                        popup::elide(&ap.ssid, SSID_LIMIT),
-                        ctx.body(),
-                        name_class,
-                    ),
+                    with_outcome(name, self.outcome(Row::Nearby(&ap.ssid), ctx)),
                     [
                         popup::detail(format!("{}% · {}", ap.strength, band(ap.frequency)), ctx)
                             .into(),
@@ -659,19 +797,22 @@ impl State {
         )
     }
 
-    /// A row's own chip, inert while the call it fired is in flight: the
-    /// affordance stays where it was instead of the row reflowing around a
-    /// button that vanished.
+    /// A row's own chip for `profile`, inert while a call on that profile is
+    /// in flight: the affordance stays where it was instead of the row
+    /// reflowing around a button that vanished.
     fn action<'a>(
         &self,
         ctx: &Ctx,
         label: &'a str,
         style: Chip,
-        key: &str,
+        profile: &str,
         event: Event,
     ) -> Element<'a, Message> {
-        let idle = self.busy.as_deref() != Some(key);
-        popup::chip(label, style, ctx, idle.then(|| event_message(event)))
+        let busy = self
+            .attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.profile == profile && attempt.outcome.is_pending());
+        popup::chip(label, style, ctx, (!busy).then(|| event_message(event)))
     }
 }
 
@@ -795,6 +936,17 @@ fn event_message(event: Event) -> Message {
     Message::Module(ModuleEvent::Network(event))
 }
 
+/// A row's name with the outcome of what it started, if anything, under it.
+fn with_outcome<'a>(
+    name: impl Into<Element<'a, Message>>,
+    outcome: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    match outcome {
+        Some(outcome) => popup::lines().push(name).push(outcome).into(),
+        None => name.into(),
+    }
+}
+
 fn close_popup() -> Task<Message> {
     Task::done(cosmic::Action::App(Message::ClosePopup))
 }
@@ -859,7 +1011,6 @@ fn rate(bytes: f64) -> String {
         bytes => format!("{:.1} MB/s", bytes / 1_000_000.0),
     }
 }
-
 
 /// `+N more` when a list was cut off.
 fn more<'a>(
@@ -1539,17 +1690,78 @@ fn security(flags: u32, wpa: u32, rsn: u32) -> &'static str {
     }
 }
 
+/// Activate `profile` and wait for the answer that matters: NetworkManager's
+/// reply only says the attempt started, so this follows the active connection
+/// it created until it is up or has failed, and a failure carries NM's reason.
 async fn activate(profile: String, device: String, specific: String) -> anyhow::Result<()> {
     let bus = Bus::system().await?;
     let proxy = bus.proxy(NM_PATH, IF_MANAGER).await?;
-    let _: OwnedObjectPath = proxy
+    let active: OwnedObjectPath = proxy
         .call(
             "ActivateConnection",
             &(objpath(&profile)?, objpath(&device)?, objpath(&specific)?),
         )
         .await
         .with_context(|| format!("activating {profile}"))?;
-    Ok(())
+    match tokio::time::timeout(ACTIVATION_LIMIT, settle(&bus, active.as_str())).await {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!("no answer after {}s", ACTIVATION_LIMIT.as_secs()),
+    }
+}
+
+/// Follow the active connection at `path` until it is activated or gone.
+async fn settle(bus: &Bus, path: &str) -> anyhow::Result<()> {
+    let active = bus.proxy(path, IF_ACTIVE).await?;
+    // Listen before reading the state, so a change between the two is not
+    // missed; the read covers a connection that settled before the listen.
+    let mut changes = active.receive_signal("StateChanged").await?;
+    let state: u32 = active
+        .get_property("State")
+        .await
+        .map_err(|_| anyhow::anyhow!("the connection failed"))?;
+    if let Some(verdict) = verdict(state, None) {
+        return verdict;
+    }
+    while let Some(change) = changes.next().await {
+        let (state, reason): (u32, u32) = change.body().deserialize()?;
+        if let Some(verdict) = verdict(state, Some(reason)) {
+            return verdict;
+        }
+    }
+    anyhow::bail!("the connection failed")
+}
+
+/// Whether an active connection in `state` has finished coming up, one way or
+/// the other.
+fn verdict(state: u32, reason: Option<u32>) -> Option<anyhow::Result<()>> {
+    match state {
+        ACTIVE_ACTIVATED => Some(Ok(())),
+        ACTIVE_DEACTIVATING | ACTIVE_DEACTIVATED => Some(Err(anyhow::anyhow!(
+            "{}",
+            reason.map_or("the connection failed", failure_reason)
+        ))),
+        _ => None,
+    }
+}
+
+/// NMActiveConnectionStateReason, as a row can say it.
+fn failure_reason(reason: u32) -> &'static str {
+    match reason {
+        2 => "disconnected by request",
+        3 => "the device disconnected",
+        4 => "the VPN service stopped",
+        5 => "no valid IP configuration",
+        6 => "timed out connecting",
+        7 => "the VPN service did not start in time",
+        8 => "the VPN service failed to start",
+        9 => "no password or secrets",
+        10 => "login failed",
+        11 => "the profile was deleted",
+        12 => "a connection it depends on failed",
+        13 => "the device could not be set up",
+        14 => "the device went away",
+        _ => "the connection failed",
+    }
 }
 
 async fn deactivate(active: String) -> anyhow::Result<()> {
@@ -1744,6 +1956,116 @@ fn dict_u32(entry: &[(String, OwnedValue)], key: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_activation_settles_only_when_it_is_up_or_gone() {
+        assert!(verdict(ACTIVE_ACTIVATING, None).is_none());
+        assert!(matches!(verdict(ACTIVE_ACTIVATED, None), Some(Ok(()))));
+        let failure = verdict(ACTIVE_DEACTIVATED, Some(9)).unwrap().unwrap_err();
+        assert_eq!(failure.to_string(), "no password or secrets");
+        let unknown = verdict(ACTIVE_DEACTIVATING, Some(999)).unwrap().unwrap_err();
+        assert_eq!(unknown.to_string(), "the connection failed");
+    }
+
+    #[test]
+    fn a_join_answers_in_its_own_row_and_survives_a_close_while_pending() {
+        let mut state = State::default();
+        let _ = state.update(Event::Activate {
+            profile: "/profile/1".into(),
+            device: "/device/1".into(),
+            specific: "/ap/7".into(),
+            row: Row::Nearby("home".into()),
+        });
+        let attempt = state.attempt.as_ref().unwrap();
+        assert_eq!(attempt.row, Row::Nearby("home".into()));
+        assert!(attempt.outcome.is_pending());
+        let first = attempt.id;
+
+        // A second press replaces it; the first one's late answer is not the
+        // second's.
+        let _ = state.update(Event::Activate {
+            profile: "/profile/2".into(),
+            device: "/device/1".into(),
+            specific: "/ap/9".into(),
+            row: Row::Nearby("cafe".into()),
+        });
+        let second = state.attempt.as_ref().unwrap().id;
+        let _ = state.update(Event::Settled {
+            attempt: first,
+            result: Ok(()),
+        });
+        assert!(state.attempt.as_ref().unwrap().outcome.is_pending());
+
+        let _ = state.update(Event::Closed);
+        assert!(state.attempt.is_some(), "a pending join outlives the popup");
+        let _ = state.update(Event::Settled {
+            attempt: second,
+            result: Err("no password or secrets".into()),
+        });
+        assert_eq!(
+            state.attempt.as_ref().unwrap().outcome,
+            Outcome::Failed("no password or secrets".into())
+        );
+        let _ = state.update(Event::Closed);
+        assert!(state.attempt.is_none(), "a settled answer goes with the popup");
+    }
+
+    #[test]
+    fn a_success_is_dropped_only_when_nobody_is_there_to_see_it() {
+        let mut state = State::default();
+        let _ = state.update(Event::Activate {
+            profile: "/profile/1".into(),
+            device: "/".into(),
+            specific: "/".into(),
+            row: Row::Saved("/profile/1".into()),
+        });
+        let id = state.attempt.as_ref().unwrap().id;
+        let _ = state.update(Event::Closed);
+        let _ = state.update(Event::Settled {
+            attempt: id,
+            result: Ok(()),
+        });
+        assert!(state.attempt.is_none());
+
+        // Reopened before it answered: someone is watching again.
+        let _ = state.update(Event::Activate {
+            profile: "/profile/1".into(),
+            device: "/".into(),
+            specific: "/".into(),
+            row: Row::Saved("/profile/1".into()),
+        });
+        let id = state.attempt.as_ref().unwrap().id;
+        let _ = state.update(Event::Closed);
+        let _ = state.update(Event::Opened);
+        let _ = state.update(Event::Settled {
+            attempt: id,
+            result: Ok(()),
+        });
+        assert_eq!(
+            state.attempt.as_ref().unwrap().outcome,
+            Outcome::Succeeded("connected")
+        );
+    }
+
+    #[test]
+    fn a_disconnect_answers_in_the_profile_row() {
+        let mut state = State::default();
+        let _ = state.update(Event::Deactivate {
+            active: "/active/3".into(),
+            profile: "/profile/1".into(),
+        });
+        let attempt = state.attempt.as_ref().unwrap();
+        assert_eq!(attempt.row, Row::Saved("/profile/1".into()));
+        let id = attempt.id;
+        let _ = state.update(Event::Settled {
+            attempt: id,
+            result: Ok(()),
+        });
+        assert_eq!(
+            state.attempt.as_ref().unwrap().outcome,
+            Outcome::Succeeded("disconnected")
+        );
+    }
 
     struct NetworkManagerFixture(Arc<std::sync::atomic::AtomicU32>);
 

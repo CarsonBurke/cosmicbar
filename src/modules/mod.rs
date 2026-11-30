@@ -240,6 +240,9 @@ macro_rules! modules {
             /// One entry per placed extension, keyed by its name index. Built
             /// from the config by [`Modules::sync_extensions`].
             pub extensions: BTreeMap<u32, extension::State>,
+            /// The popup on screen as of the last `set_popup`, so a close is
+            /// seen once, as a transition, rather than on every update.
+            open: Option<ModuleId>,
         }
 
         impl Modules {
@@ -316,14 +319,13 @@ macro_rules! modules {
             /// program only gathers popup detail while it can be seen.
             pub fn set_popup(&mut self, open: Option<ModuleId>) {
                 // Popup dismissal can originate at the compositor, output
-                // removal or another module. Transient gestures and destructive
-                // confirmations belong to the visible popup, not the next one.
-                if open != Some(ModuleId::Power) {
-                    let _ = self.power.update(power::Event::Dismiss);
+                // removal or another module. Transient gestures, destructive
+                // confirmations and settled row outcomes belong to the
+                // visible popup, not the next one.
+                if let Some(closed) = self.open.filter(|closed| open != Some(*closed)) {
+                    self.dismissed(closed);
                 }
-                if open != Some(ModuleId::Mpris) {
-                    let _ = self.mpris.update(mpris::Event::Dismiss);
-                }
+                self.open = open;
                 for (index, state) in &mut self.extensions {
                     state.set_open(open == Some(ModuleId::Extension(*index)));
                 }
@@ -411,6 +413,16 @@ modules! {
 }
 
 impl Modules {
+    /// `id`'s popup just left the screen. Only modules holding state that
+    /// belongs to an open popup are told; their dismissals return no work.
+    fn dismissed(&mut self, id: ModuleId) {
+        let _ = match id {
+            ModuleId::Power => self.power.update(power::Event::Dismiss),
+            ModuleId::Mpris => self.mpris.update(mpris::Event::Dismiss),
+            _ => return,
+        };
+    }
+
     /// Right-click actions. Cross-module policy, so it lives with the registry
     /// rather than in nineteen module files: a right-click does the module's one
     /// obvious verb without opening anything, mirroring the `on-click-right`

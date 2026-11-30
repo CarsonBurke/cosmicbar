@@ -25,10 +25,25 @@
 //! rows, and a slider that swallowed them would trap the focus. A key step, like
 //! a Ctrl+wheel notch, is a whole gesture, so it is followed by `on_release` -
 //! otherwise a stepped seek bar would wait for a release that never comes.
+//!
+//! The keys rarely arrive at the slider itself, though. niri leaves keyboard
+//! focus on the bar's layer surface while a popup is open (see
+//! `popup::field`), and iced delivers a key only to the surface that has
+//! focus, so the popup's widgets never see one. The bar hands such keys on
+//! with [`route`]: a widget operation, which iced runs over every surface's
+//! widget tree, asks the focused slider for the messages the key means and
+//! returns them to the bar. Nothing is polled and nothing runs between keys.
+//!
+//! Ctrl has the same problem: iced reports a modifier change only to the
+//! focused surface, so a slider in the popup never saw Ctrl go down and the
+//! Ctrl+wheel gesture did nothing there. Modifiers belong to the seat, not to
+//! a surface, so the bar records them wherever they land (see
+//! [`modifiers_changed`]) and the slider reads that.
 
 use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use cosmic::iced::advanced::widget::operation::Focusable;
+use cosmic::iced::advanced::widget::operation::{Focusable, Outcome};
 use cosmic::iced::advanced::widget::{Operation, Tree, tree};
 use cosmic::iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, renderer};
 use cosmic::iced::keyboard::{self, key::Named};
@@ -154,12 +169,114 @@ fn value_at(start: u32, end: u32, step: u32, track: Rectangle, x: f32) -> u32 {
     (u64::from(start) + steps as u64 * u64::from(step)).min(u64::from(end)) as u32
 }
 
+/// The value `key` moves a slider at `current` to, or `None` for a key that
+/// means nothing to a slider.
+fn stepped(key: &keyboard::Key, current: u32, start: u32, end: u32, step: u32) -> Option<u32> {
+    let value = match key {
+        keyboard::Key::Named(Named::ArrowLeft) => current.saturating_sub(step),
+        keyboard::Key::Named(Named::ArrowRight) => current.saturating_add(step),
+        keyboard::Key::Named(Named::PageDown) => current.saturating_sub(step.saturating_mul(PAGE)),
+        keyboard::Key::Named(Named::PageUp) => current.saturating_add(step.saturating_mul(PAGE)),
+        keyboard::Key::Named(Named::Home) => start,
+        keyboard::Key::Named(Named::End) => end,
+        _ => return None,
+    };
+    Some(value.clamp(start, end))
+}
+
+/// Whether `key` means anything to a slider, so the bar only runs an
+/// operation over the popup for keys that can do something.
+pub fn steps(key: &keyboard::Key) -> bool {
+    stepped(key, 0, 0, 0, 1).is_some()
+}
+
+/// Hand `key` to whichever slider has keyboard focus, on any surface. The task
+/// yields the messages the slider would have published had the key reached it
+/// directly: the new value, then the end of the gesture.
+pub fn route(key: keyboard::Key) -> cosmic::app::Task<Message> {
+    cosmic::iced::advanced::widget::operate(Route {
+        key,
+        answer: Vec::new(),
+    })
+    // A stream, not a batch: a batch makes no promise about order, and the
+    // gesture's end (mpris seeks on it) must come after the value it ends.
+    .then(|messages| {
+        cosmic::app::Task::stream(futures::stream::iter(
+            messages.into_iter().map(cosmic::Action::App),
+        ))
+    })
+}
+
+/// What a focused slider and a [`Route`] operation say to each other through
+/// `Operation::custom`.
+enum Probe {
+    /// The slider asks whether the operation carries a key.
+    Asking,
+    /// The operation's answer.
+    Key(keyboard::Key),
+    /// The slider's answer: what the key published.
+    Answer(Vec<Message>),
+}
+
+struct Route {
+    key: keyboard::Key,
+    answer: Vec<Message>,
+}
+
+impl Operation<Vec<Message>> for Route {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Vec<Message>>)) {
+        operate(self);
+    }
+
+    fn custom(
+        &mut self,
+        _id: Option<&cosmic::iced::advanced::widget::Id>,
+        _bounds: Rectangle,
+        state: &mut dyn std::any::Any,
+    ) {
+        match state.downcast_mut::<Probe>() {
+            Some(probe @ Probe::Asking) => *probe = Probe::Key(self.key.clone()),
+            Some(Probe::Answer(messages)) => self.answer.append(messages),
+            _ => {}
+        }
+    }
+
+    fn finish(&self) -> Outcome<Vec<Message>> {
+        Outcome::Some(self.answer.clone())
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     dragging: bool,
     hovered: bool,
     focused: bool,
-    modifiers: keyboard::Modifiers,
+}
+
+/// Whether Ctrl is held, as last reported to any of the bar's surfaces.
+static CONTROL: AtomicBool = AtomicBool::new(false);
+
+/// Whether a popup is open, so the bar's listener knows a slider key has
+/// somewhere to go; see [`set_routing`].
+static ROUTING: AtomicBool = AtomicBool::new(false);
+
+/// Tell the key listener whether a popup is open. The listener is a plain
+/// function run off the UI thread, so it cannot read the bar's state; the bar
+/// mirrors the one bit it needs here after every update.
+pub fn set_routing(open: bool) {
+    ROUTING.store(open, Ordering::Relaxed);
+}
+
+/// Whether a key that could step a slider should be carried to the popup.
+pub fn routing() -> bool {
+    ROUTING.load(Ordering::Relaxed)
+}
+
+/// Record the seat's modifiers, from whichever surface iced reported them to.
+/// Called from the bar's event listener rather than sent as a message: Ctrl
+/// going down is not worth rebuilding every surface for.
+pub fn modifiers_changed(modifiers: keyboard::Modifiers) {
+    CONTROL.store(modifiers.control(), Ordering::Relaxed);
 }
 
 impl Focusable for State {
@@ -206,10 +323,31 @@ impl Widget<Message, Theme, Renderer> for Slider<'_> {
         operation: &mut dyn Operation,
     ) {
         // A read-only track is not a control, so it is not a focus stop.
-        if self.on_change.is_some() {
-            let state = tree.state.downcast_mut::<State>();
-            operation.focusable(None, layout.bounds(), state);
+        let Some(on_change) = self.on_change.as_ref() else {
+            return;
+        };
+        let state = tree.state.downcast_mut::<State>();
+        operation.focusable(None, layout.bounds(), state);
+        if !state.focused {
+            return;
         }
+        // A key routed from the bar: ask the operation for it, and hand back
+        // what it means. Any other operation ignores both probes.
+        let mut probe = Probe::Asking;
+        operation.custom(None, layout.bounds(), &mut probe);
+        let Probe::Key(key) = probe else {
+            return;
+        };
+        let (start, end) = (self.start(), self.end());
+        let Some(value) = stepped(&key, self.value, start, end, self.step) else {
+            return;
+        };
+        let mut messages = Vec::new();
+        if value != self.value {
+            messages.push(on_change(value));
+            messages.extend(self.on_release.clone());
+        }
+        operation.custom(None, layout.bounds(), &mut Probe::Answer(messages));
     }
 
     fn update(
@@ -286,7 +424,7 @@ impl Widget<Message, Theme, Renderer> for Slider<'_> {
                 shell.request_redraw();
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta })
-                if state.modifiers.control() && cursor.is_over(bounds) =>
+                if CONTROL.load(Ordering::Relaxed) && cursor.is_over(bounds) =>
             {
                 let y = match delta {
                     mouse::ScrollDelta::Lines { y, .. } | mouse::ScrollDelta::Pixels { y, .. } => {
@@ -305,28 +443,15 @@ impl Widget<Message, Theme, Renderer> for Slider<'_> {
                 shell.capture_event();
             }
             Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) if state.focused => {
-                let value = match key {
-                    keyboard::Key::Named(Named::ArrowLeft) => current.saturating_sub(step),
-                    keyboard::Key::Named(Named::ArrowRight) => current.saturating_add(step),
-                    keyboard::Key::Named(Named::PageDown) => {
-                        current.saturating_sub(step.saturating_mul(PAGE))
-                    }
-                    keyboard::Key::Named(Named::PageUp) => {
-                        current.saturating_add(step.saturating_mul(PAGE))
-                    }
-                    keyboard::Key::Named(Named::Home) => start,
-                    keyboard::Key::Named(Named::End) => end,
-                    _ => return,
+                let Some(value) = stepped(key, current, start, end, step) else {
+                    return;
                 };
-                if change(value.clamp(start, end), shell)
+                if change(value, shell)
                     && let Some(message) = self.on_release.clone()
                 {
                     shell.publish(message);
                 }
                 shell.capture_event();
-            }
-            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
-                state.modifiers = *modifiers;
             }
             _ => {}
         }
@@ -471,6 +596,71 @@ mod tests {
         // the end, and the end itself is still reachable.
         assert_eq!(value_at(0, 10, 4, track(), 109.0), 8);
         assert_eq!(value_at(0, 10, 4, track(), 110.0), 10);
+    }
+
+    #[test]
+    fn keys_step_within_the_range() {
+        let key = |named| keyboard::Key::Named(named);
+        assert_eq!(stepped(&key(Named::ArrowRight), 5, 0, 10, 2), Some(7));
+        assert_eq!(stepped(&key(Named::ArrowLeft), 1, 0, 10, 2), Some(0));
+        assert_eq!(stepped(&key(Named::PageUp), 5, 0, 100, 1), Some(15));
+        assert_eq!(stepped(&key(Named::PageUp), 95, 0, 100, 1), Some(100));
+        assert_eq!(stepped(&key(Named::PageDown), 25, 20, 100, 1), Some(20));
+        assert_eq!(stepped(&key(Named::Home), 50, 20, 100, 1), Some(20));
+        assert_eq!(stepped(&key(Named::End), 50, 20, 100, 1), Some(100));
+        // Up and Down move between rows, not along the slider.
+        assert_eq!(stepped(&key(Named::ArrowUp), 50, 0, 100, 1), None);
+        assert!(!steps(&key(Named::ArrowDown)));
+        assert!(steps(&key(Named::End)));
+    }
+
+    #[test]
+    fn a_routed_key_reaches_only_a_focused_slider() {
+        use cosmic::iced::advanced::widget::operation::{self, Outcome};
+        use cosmic::iced::{Font, Pixels};
+
+        let renderer = Renderer::new(Font::DEFAULT, Pixels(14.0));
+        let surface = cosmic::iced::window::Id::unique();
+        let mut slider: Element<'_, Message> = Slider::new(0..=100, 40, Palette::MOCHA)
+            .on_change(move |value| Message::Sized(surface, value as f32))
+            .on_release(Message::CursorLeft)
+            .into();
+        let mut tree = Tree::new(&slider);
+        let limits = layout::Limits::new(Size::ZERO, Size::new(200.0, 40.0));
+        let node = slider.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        // Run the way iced runs it: mapped down to a unit operation, the
+        // answer leaving through the map.
+        let mut route = |tree: &mut Tree, key| {
+            let answer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = answer.clone();
+            let mut operation = operation::map(
+                Route {
+                    key: keyboard::Key::Named(key),
+                    answer: Vec::new(),
+                },
+                move |messages| *sink.lock().unwrap() = messages,
+            );
+            slider
+                .as_widget_mut()
+                .operate(tree, Layout::new(&node), &renderer, &mut operation);
+            assert!(matches!(operation.finish(), Outcome::Some(())));
+            std::mem::take(&mut *answer.lock().unwrap())
+        };
+
+        assert!(
+            route(&mut tree, Named::ArrowRight).is_empty(),
+            "not focused"
+        );
+        tree.state.downcast_mut::<State>().focused = true;
+        let answer = route(&mut tree, Named::ArrowRight);
+        assert!(matches!(
+            answer.as_slice(),
+            [Message::Sized(_, value), Message::CursorLeft] if *value == 41.0
+        ));
+        assert!(
+            route(&mut tree, Named::ArrowUp).is_empty(),
+            "not a slider key"
+        );
     }
 
     #[test]

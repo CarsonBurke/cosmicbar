@@ -63,6 +63,9 @@ pub enum Message {
     Module(modules::ModuleEvent),
     /// Wall-clock tick: minute aligned, or per-second while a module asks.
     Tick,
+    /// A key nothing on the surface it reached took, while a popup is open.
+    /// It goes on to the popup's focused slider; see [`crate::slider::route`].
+    PopupKey(SurfaceId, cosmic::iced::keyboard::Key),
     /// The pointer left a bar surface. iced clears the hovered widget's own
     /// state when it sees this, but a `request_redraw` from that path does not
     /// reach a layer surface, so the stale lit cell stays on screen until
@@ -103,7 +106,29 @@ impl Message {
             Self::Module(event) => format!("Module({})", event.label()),
             Self::Tick => "Tick".into(),
             Self::CursorLeft => "CursorLeft".into(),
+            Self::PopupKey(_, key) => format!("PopupKey({key:?})"),
         }
+    }
+}
+
+/// What the seat's modifiers are after `event`, when it says. A surface losing
+/// the keyboard counts as none held: the release of a key held across the
+/// leave goes to whichever surface has the keyboard now, not to the bar, and a
+/// Ctrl that stayed down in our books would turn the popup's plain wheel into
+/// a slider gesture. The next surface to get the keyboard is told the real
+/// state on entry.
+fn seat_modifiers(event: &event::Event) -> Option<cosmic::iced::keyboard::Modifiers> {
+    use cosmic::iced::event::wayland::{LayerEvent, PopupEvent};
+    match event {
+        event::Event::Keyboard(cosmic::iced::keyboard::Event::ModifiersChanged(modifiers)) => {
+            Some(*modifiers)
+        }
+        event::Event::Window(cosmic::iced::window::Event::Unfocused)
+        | event::Event::PlatformSpecific(event::PlatformSpecific::Wayland(
+            WaylandEvent::Layer(LayerEvent::Unfocused, ..)
+            | WaylandEvent::Popup(PopupEvent::Unfocused, ..),
+        )) => Some(cosmic::iced::keyboard::Modifiers::empty()),
+        _ => None,
     }
 }
 
@@ -243,6 +268,12 @@ impl cosmic::Application for Bar {
             }
             // Nothing to change: the point is the frame this message causes.
             Message::CursorLeft => Task::none(),
+            // A key the popup saw itself already reached its widgets; only one
+            // that landed on a bar surface needs carrying over.
+            Message::PopupKey(surface, key) => match &self.popup {
+                Some(popup) if popup.id != surface => crate::slider::route(key),
+                _ => Task::none(),
+            },
             // Popups resize too; only a bar has a width or a scale to keep.
             Message::Sized(surface, width) => {
                 match self.bars.iter_mut().find(|bar| bar.surface == surface) {
@@ -307,6 +338,7 @@ impl cosmic::Application for Bar {
         // so the only reliable moment is after whatever just happened.
         self.modules
             .set_popup(self.popup.as_ref().map(|popup| popup.module));
+        crate::slider::set_routing(self.popup.is_some());
         task
     }
 
@@ -321,37 +353,58 @@ impl cosmic::Application for Bar {
 
         subscriptions.push(crate::tracked::subscription());
 
-        subscriptions.push(listen_with(|event, _status, id| match event {
-            // A layer surface learns its width from the compositor's configure,
-            // as `Opened` first and `Resized` on every change after.
-            event::Event::Window(
-                cosmic::iced::window::Event::Opened { size, .. }
-                | cosmic::iced::window::Event::Resized(size),
-            ) => Some(Message::Sized(id, size.width)),
-            event::Event::PlatformSpecific(event::PlatformSpecific::Wayland(
-                WaylandEvent::Output(output_event, output),
-            )) => match output_event {
-                OutputEvent::Created(info) => Some(Message::OutputReady(
-                    output,
-                    info.and_then(|info| info.name),
-                )),
-                OutputEvent::InfoUpdate(info) => Some(Message::OutputReady(output, info.name)),
-                OutputEvent::Removed => Some(Message::OutputRemoved(output)),
-            },
-            // The compositor dismisses a popup on its own when the grab is
-            // broken (a click elsewhere, a keybind, focus loss). Without this
-            // the bar would still believe the popup is open and the next click
-            // on the module would only "close" it.
-            event::Event::PlatformSpecific(event::PlatformSpecific::Wayland(
-                WaylandEvent::Popup(popup_event, _surface, id),
-            )) => Some(Message::PopupEvent(popup_event, id)),
-            // A cell lit under the pointer stays lit after the pointer leaves
-            // the bar: iced's own `request_redraw` does not reach a layer
-            // surface, so the bar repaints on the message instead.
-            event::Event::Mouse(cosmic::iced::mouse::Event::CursorLeft) => {
-                Some(Message::CursorLeft)
+        subscriptions.push(listen_with(|event, status, id| {
+            // Seat state for the popup's sliders, which iced never tells (see
+            // `slider`). Recorded in place: no message, no rebuild.
+            if let Some(modifiers) = seat_modifiers(&event) {
+                crate::slider::modifiers_changed(modifiers);
             }
-            _ => None,
+            match event {
+                // A key a popup's slider could use, that nothing where it
+                // landed took. Read here rather than by a listener of its own
+                // while a popup is open: every listener is handed every event,
+                // pointer motion included, on its own channel and wake. And
+                // only while a popup is open, or each arrow key on a focused
+                // bar would rebuild every surface to do nothing.
+                event::Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
+                    key, ..
+                }) if status == event::Status::Ignored
+                    && crate::slider::routing()
+                    && crate::slider::steps(&key) =>
+                {
+                    Some(Message::PopupKey(id, key))
+                }
+                // A layer surface learns its width from the compositor's configure,
+                // as `Opened` first and `Resized` on every change after.
+                event::Event::Window(
+                    cosmic::iced::window::Event::Opened { size, .. }
+                    | cosmic::iced::window::Event::Resized(size),
+                ) => Some(Message::Sized(id, size.width)),
+                event::Event::PlatformSpecific(event::PlatformSpecific::Wayland(
+                    WaylandEvent::Output(output_event, output),
+                )) => match output_event {
+                    OutputEvent::Created(info) => Some(Message::OutputReady(
+                        output,
+                        info.and_then(|info| info.name),
+                    )),
+                    OutputEvent::InfoUpdate(info) => Some(Message::OutputReady(output, info.name)),
+                    OutputEvent::Removed => Some(Message::OutputRemoved(output)),
+                },
+                // The compositor dismisses a popup on its own when the grab is
+                // broken (a click elsewhere, a keybind, focus loss). Without this
+                // the bar would still believe the popup is open and the next click
+                // on the module would only "close" it.
+                event::Event::PlatformSpecific(event::PlatformSpecific::Wayland(
+                    WaylandEvent::Popup(popup_event, _surface, id),
+                )) => Some(Message::PopupEvent(popup_event, id)),
+                // A cell lit under the pointer stays lit after the pointer leaves
+                // the bar: iced's own `request_redraw` does not reach a layer
+                // surface, so the bar repaints on the message instead.
+                event::Event::Mouse(cosmic::iced::mouse::Event::CursorLeft) => {
+                    Some(Message::CursorLeft)
+                }
+                _ => None,
+            }
         }));
 
         Subscription::batch(subscriptions)

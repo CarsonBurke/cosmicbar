@@ -61,6 +61,10 @@ pub struct Config {
     /// With `workspace_windows`, show the title of the window each output is
     /// showing next to its strip, on outputs wide enough to spare the room.
     pub workspace_title: bool,
+    /// Show the next calendar event, within the hour or running now, as a chip
+    /// at the end of the date's island. Off by default because it is the one
+    /// thing that keeps a calendar connection open while the popup is shut.
+    pub next_event: bool,
     pub left: Vec<ModuleId>,
     pub center: Vec<ModuleId>,
     pub right: Vec<ModuleId>,
@@ -127,6 +131,7 @@ impl Default for Config {
             // twice.
             workspace_windows: false,
             workspace_title: false,
+            next_event: false,
             // The layout this replaced: `~/.config/waybar/config.jsonc`
             // modules-left/center/right, module for module — with the workspace
             // dots moved off the left edge of the centre group, where they now

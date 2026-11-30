@@ -436,6 +436,8 @@ impl Modules {
             ModuleId::Network => self.network.update(network::Event::Closed),
             ModuleId::Taskbar => self.taskbar.update(taskbar::Event::Dismissed),
             ModuleId::Workspaces => self.workspaces.update(workspaces::Event::Dismissed),
+            // The calendar narrows its watch back to what the chip needs.
+            ModuleId::Date => return self.date.set_open(false),
             _ => return,
         };
     }
@@ -457,6 +459,7 @@ impl Modules {
             config.workspace_title,
         );
         self.taskbar.configure(needs, taskbar);
+        self.date.set_next_event(config.next_event);
     }
 
     /// One niri event, for both modules drawn from it. Both keep their own
@@ -469,10 +472,25 @@ impl Modules {
     }
 
     /// `id`'s popup just came on screen. The counterpart of [`Self::dismissed`],
-    /// for the module that needs to know someone is looking again.
+    /// for the modules that need to know someone is looking again.
     fn opened(&mut self, id: ModuleId) {
-        if id == ModuleId::Network {
-            let _ = self.network.update(network::Event::Opened);
+        match id {
+            ModuleId::Network => {
+                let _ = self.network.update(network::Event::Opened);
+            }
+            // The calendar widens its watch to the popup's month grid.
+            ModuleId::Date => self.date.set_open(true),
+            _ => {}
+        }
+    }
+
+    /// A cell a module adds at the end of its island, after its neighbours:
+    /// the date's next-event chip follows the time it is joined to. Clicking
+    /// it opens the module's own popup.
+    pub fn accessory(&self, id: ModuleId, ctx: &Ctx) -> Option<Element<'_, Message>> {
+        match id {
+            ModuleId::Date => self.date.accessory(ctx),
+            _ => None,
         }
     }
 

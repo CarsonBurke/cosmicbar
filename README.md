@@ -74,7 +74,9 @@ keybinds.
 
 `~/.config/cosmicbar/config.toml`, re-read when it changes. Every field is
 optional and shown below at its default; an unrecognised key is rejected rather
-than ignored, and the bar logs and runs on defaults. Height must be positive
+than ignored, and the bar logs and runs on defaults. The one exception is
+`next_event`, a removed option: the bar logs a warning, ignores it, and loads the
+rest of the file. Height must be positive
 and font size finite and positive. Saving applies output filters, layer and
 font changes to the running bar, including outputs that were previously hidden.
 
@@ -87,14 +89,19 @@ terminal = "kitty"
 overlay_layer = false          # true to draw over fullscreen windows
 outputs = []                   # empty = every monitor
 taskbar_scope = "output"       # or "workspace"
-workspace_windows = false      # true: workspaces hold their windows' icons
+workspace_windows = true       # unset: true unless a region places `taskbar`
 workspace_title = false        # with it, the shown window's title beside them
-next_event = false             # true for a next-event chip beside the clock
 
-left = ["launcher", "taskbar"]
-center = ["cpu", "memory", "gpu", "workspaces", "idle_inhibitor", "date", "time",
-          "network", "bluetooth", "updates", "notifications", "tray"]
-right = ["mpris", "volume", "brightness", "battery", "power"]
+left = ["launcher", "workspaces"]
+center = ["group:system", "date", "time", "tray"]
+right = ["mpris", "group:status", "battery", "power"]
+
+[groups.system]                # shipped; see Groups
+members = ["cpu", "memory", "gpu"]
+
+[groups.status]                # shipped; see Groups
+members = ["network", "bluetooth", "volume", "brightness", "notifications",
+           "idle_inhibitor", "updates"]
 
 [overflow_priority]            # lower folds first on a narrow bar; see below
 tray = 1
@@ -105,9 +112,9 @@ Placing a module is what starts its subscription; leaving it out costs nothing.
 | module | cell | fed by |
 | --- | --- | --- |
 | `time` | clock | the bar's own tick |
-| `date` | date, month grid with busy days, the day's GNOME Calendar events, optional next-event chip | system clock, Evolution Data Server |
+| `date` | date, month grid with busy days, the day's GNOME Calendar events | system clock, Evolution Data Server |
 | `workspaces` | per-output pills, or capsules of window icons, click to focus | niri IPC events |
-| `taskbar` | this output's windows | niri IPC events |
+| `taskbar` | this output's windows (opt-in; the workspace strip shows them by default) | niri IPC events |
 | `cpu` | 2-minute usage sparkline and percent, coloured by CPU pressure; temperature only near its limit; per-core popup with a 3-minute chart | `/proc/stat`, `/proc/pressure/cpu`, hwmon |
 | `memory` | meter and GiB used, coloured by memory pressure; breakdown popup with a 3-minute chart | `/proc/meminfo`, `/proc/pressure/memory` |
 | `gpu` | VRAM meter and GiB used; utilization below 90% and temperature near its limit; per-process VRAM and a 3-minute chart | NVML, or amdgpu sysfs, hwmon and DRM fdinfo |
@@ -117,7 +124,7 @@ Placing a module is what starts its subscription; leaving it out costs nothing.
 | `mpris` | what is playing with a progress line, album art, raise, working transport | MPRIS2 signals |
 | `notifications` | notifications grouped by app with arrival times, timed do-not-disturb, restore | mako's D-Bus interface |
 | `tray` | tray icons with real menus | StatusNotifierItem host |
-| `updates` | pending count as a badge, upgrade in a terminal | `checkupdates` |
+| `updates` | a glyph while updates are pending, coloured by how many; the count and an upgrade in its popup | `checkupdates` |
 | `battery` | charge and time left, peripherals too | UPower |
 | `brightness` | panel and external monitor sliders, saved modes | sysfs, `ddcutil` |
 | `idle_inhibitor` | stay-awake toggle | logind inhibitor lock |
@@ -127,13 +134,16 @@ Placing a module is what starts its subscription; leaving it out costs nothing.
 Three cells have nothing to open: `workspaces` and `idle_inhibitor` act on the
 click itself, and `time` says all it has to say in the bar.
 
-With `workspace_windows = true`, each occupied workspace is a capsule holding
+With `workspace_windows` (the default), each occupied workspace is a capsule holding
 its windows' icons in niri's column order, up to four and then `+N`; empty
 workspaces stay dots. The focused workspace is filled and the focused window
 underlined, and a window asking for attention is ringed in red. Click an icon
 to focus that window, middle-click to close it, click the capsule to switch
 workspace, and scroll to walk workspaces. Right-click opens the window list,
-grouped by workspace. The strip keeps to the taskbar's share of the bar,
+grouped by workspace, which is why the shipped layout places no taskbar.
+Left unset, `workspace_windows` is on unless a region places `taskbar`, so
+placing the taskbar brings the dots back on its own and no window shows twice;
+setting the key either way overrides that. The strip keeps to the taskbar's share of the bar,
 folding icons into `+N` evenly when it would not fit. `workspace_title = true`
 adds the title of the window each output is showing, on outputs at least
 1600 logical pixels wide. `workspaces` and `taskbar` share one niri event
@@ -153,7 +163,10 @@ further right goes first. The defaults run from `tray` (1); `mpris` and
 `updates` (2); `idle_inhibitor` and extensions (3); `cpu`, `memory` and `gpu`
 (4); `bluetooth` (5); `taskbar`, `network` and `brightness` (6); `volume`,
 `notifications` and `battery` (7); `date` and `workspaces` (8) to `time`,
-`launcher` and `power` (9). Name a module, or `extension:<name>`, under
+`launcher` and `power` (9). The shipped layout therefore gives up `tray`, then
+`mpris`, then the `system` group (4), then `battery`, the `status` group (7, as
+`volume` and `notifications` are), `date` and `workspaces`, and keeps `time`,
+`launcher` and `power` to the last. Name a module, or `extension:<name>`, under
 `[overflow_priority]` to move it. A group folds as one cell, under
 `group:<name>` or else as late as its most important member. The `⋯` cell sits
 first in the `status` group's island when there is one, else at the inner end
@@ -176,13 +189,6 @@ day costs nothing; event and calendar changes update it while it is open, and
 closing the popup stops the worker. The date follows local midnight until you
 choose one; “today” restores that behavior. The popup fits its content, with
 wrapping and scrolling for long event lists.
-
-`next_event = true` adds a chip after the clock with the next event that starts
-within the hour, or the one running now (`standup 14m`); clicking it opens the
-calendar. It is the one calendar cost outside the popup: the worker stays
-connected, idle until Evolution Data Server reports a change, and the bar's own
-minute tick moves the countdown. Off (the default), nothing calendar-related
-runs while the popup is shut.
 
 Recurring events, exceptions and timezones are resolved by Evolution Data Server.
 The `cosmicbar-calendar` Rust worker links directly to Evolution Data Server
@@ -245,15 +251,23 @@ A group draws several modules as one island with one popup. Declare it and
 place it by name:
 
 ```toml
-right = ["group:system", "group:status", "power"]
+right = ["group:media", "group:status", "power"]
 
-[groups.status]                # quick settings
-members = ["network", "bluetooth", "volume", "brightness", "notifications",
-           "idle_inhibitor", "updates"]
+[groups.status]                # replaces the shipped `status`
+members = ["network", "volume", "brightness", "updates"]
 
-[groups.system]                # tabs
-members = ["cpu", "memory", "gpu"]
+[groups.media]                 # a new group, tabs
+members = ["mpris", "tray"]
 ```
+
+Two groups ship declared: `system` (cpu, memory and gpu, as tabs) and
+`status` (network, bluetooth, volume, brightness, notifications,
+idle_inhibitor and updates, as quick settings), with the members shown in the
+config above. Placing `group:system` or `group:status` without declaring it
+places the shipped one. A `[groups.<name>]` of either name replaces that group
+whole, members and layout, and leaves the other as shipped; any other name adds
+a group. A shipped group that no region places puts nothing on the bar and
+costs nothing.
 
 Each member keeps its own cell, wheel and right-click. A left click on one, or
 `cosmicbar toggle <member>`, opens the group's popup with that member's part
@@ -266,7 +280,14 @@ other, unless set.
   opens the network list or the devices under them), sliders for the output,
   the input and each display, the brightness modes as chips, the other members
   as rows, and pending updates as a footer. The expanded member's popup opens
-  below.
+  below; the volume has no part to expand, so its cell opens the popup, or
+  closes it. The device chip beside the output and input sliders lists the
+  other devices to switch to under that slider, and folds them away when
+  pressed again, once a device is picked (focus returns to the chip after a
+  pick from the keyboard), or when the popup closes. Quick settings are the system's controls,
+  not its media: what is playing stays in the volume and mpris popups, and a
+  quick group drops an `mpris` or `extension:` member with a warning in the
+  log.
 - `tabs`: one tab per member with its bar cell as the label. The cpu, memory
   and gpu tabs chart their history with mlq jobs' starts and ends marked on it,
   over one process table (CPU, resident memory, VRAM) sorted by the tab; a

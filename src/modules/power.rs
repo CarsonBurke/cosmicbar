@@ -31,7 +31,7 @@
 //! restarts, and lifting it just before the reboot could start a job only for
 //! the reboot to kill it. The row says so before it is chosen.
 
-mod mlq;
+pub(crate) mod mlq;
 
 use std::time::Duration;
 
@@ -908,7 +908,7 @@ mod regression_tests {
     #[test]
     fn dismissing_confirmation_returns_to_the_action_menu() {
         let mut modules = crate::modules::Modules::default();
-        let _ = modules.set_popup(Some(ModuleId::Power));
+        let _ = modules.set_popup(Some(ModuleId::Power.into()));
         let _ = modules.power.update(Event::Fire(Action::PowerOff));
         assert!(modules.power.confirm.is_armed(&Action::PowerOff));
         let _ = modules.set_popup(None);
@@ -971,6 +971,7 @@ mod regression_tests {
                 .collect(),
             paused,
             leases: names.len() as u32,
+            ended: Vec::new(),
         }
     }
 

@@ -154,9 +154,11 @@ further right goes first. The defaults run from `tray` (1); `mpris` and
 (4); `bluetooth` (5); `taskbar`, `network` and `brightness` (6); `volume`,
 `notifications` and `battery` (7); `date` and `workspaces` (8) to `time`,
 `launcher` and `power` (9). Name a module, or `extension:<name>`, under
-`[overflow_priority]` to move it. The `⋯` cell sits at the inner end of the right
-region unless a region places `overflow` itself, and `cosmicbar toggle overflow`
-opens its popup.
+`[overflow_priority]` to move it. A group folds as one cell, under
+`group:<name>` or else as late as its most important member. The `⋯` cell sits
+first in the `status` group's island when there is one, else at the inner end
+of the right region, unless a region places `overflow` itself; `cosmicbar
+toggle overflow` opens its popup.
 
 If the regions still cannot fit with everything folded, each gets a separate
 horizontal scroll area. Scroll over passive cells or drag the small scrollbar
@@ -236,6 +238,40 @@ the next one, and `cosmicbar brightness-mode <name>` applies one by name. A
 display a mode doesn't name keeps its level. Modes are saved to
 `~/.config/cosmicbar/brightness-modes.toml`. That file is not watched: after
 editing it by hand, run `cosmicbar reload`.
+
+## Groups
+
+A group draws several modules as one island with one popup. Declare it and
+place it by name:
+
+```toml
+right = ["group:system", "group:status", "power"]
+
+[groups.status]                # quick settings
+members = ["network", "bluetooth", "volume", "brightness", "notifications",
+           "idle_inhibitor", "updates"]
+
+[groups.system]                # tabs
+members = ["cpu", "memory", "gpu"]
+```
+
+Each member keeps its own cell, wheel and right-click. A left click on one, or
+`cosmicbar toggle <member>`, opens the group's popup with that member's part
+expanded; another member's cell switches the part without moving the popup, and
+the same one again closes it. `cosmicbar toggle group:<name>` opens it on its
+first part. `layout` is `quick` for a group named `status` and `tabs` for any
+other, unless set.
+
+- `quick`: tiles for Wi-Fi, Bluetooth, do not disturb and stay awake (a chevron
+  opens the network list or the devices under them), sliders for the output,
+  the input and each display, the brightness modes as chips, the other members
+  as rows, and pending updates as a footer. The expanded member's popup opens
+  below.
+- `tabs`: one tab per member with its bar cell as the label. The cpu, memory
+  and gpu tabs chart their history with mlq jobs' starts and ends marked on it,
+  over one process table (CPU, resident memory, VRAM) sorted by the tab; a
+  process an mlq job launched is named by its job. Only the visible tab's
+  detail is read, and the table only while one of those tabs is open.
 
 ## Popups from a keybind
 

@@ -21,7 +21,7 @@ use cosmic::widget;
 use cosmic::{Apply, Element, Renderer, Theme};
 
 use crate::bar::Message;
-use crate::history::LEN;
+use crate::history::{LEN, PERIOD};
 use crate::modules::Ctx;
 use crate::popup;
 
@@ -34,6 +34,16 @@ const CHART_STROKE: f32 = 1.5;
 const DASHED_STROKE: f32 = 1.2;
 const DASH: [f32; 2] = [3.0, 3.0];
 const GRID_DASH: [f32; 2] = [2.0, 3.0];
+const MARK_DASH: [f32; 2] = [1.5, 2.5];
+const MARK_LABEL_SIZE: f32 = 10.0;
+/// From the rule to its label.
+const MARK_LABEL_GAP: f32 = 3.0;
+/// Rows of mark labels a chart stacks before it drops one: a job that ended
+/// as the next started puts two on one rule.
+const MARK_ROWS: usize = 3;
+/// A label's width per character, as a share of its size: a canvas cannot
+/// measure text, and this errs wide for the digits and lower case it holds.
+const MARK_CHAR_WIDTH: f32 = 0.6;
 
 /// A plot's cached geometry, owned by the module that draws it.
 #[derive(Debug, Default)]
@@ -84,6 +94,30 @@ impl<'a> Line<'a> {
             color,
             style,
         }
+    }
+}
+
+/// A moment on a history chart: a dotted rule where something happened (a
+/// job started or ended), with a word or two at its top.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mark {
+    /// Where on the chart, in slots from the oldest: a mark moves left with
+    /// the lines, a slot per reading, and the chart's cache is only redrawn
+    /// when one does.
+    pub slot: usize,
+    pub color: Color,
+    pub label: String,
+}
+
+impl Mark {
+    /// The slot `at_ms` falls in on a chart whose newest slot is `now_ms`, or
+    /// `None` outside the [`LEN`] slots it spans.
+    pub fn slot(now_ms: i64, at_ms: i64) -> Option<usize> {
+        let period = PERIOD.as_millis() as i64;
+        let age = (now_ms - at_ms + period / 2).div_euclid(period);
+        (0..LEN as i64)
+            .contains(&age)
+            .then(|| LEN - 1 - age as usize)
     }
 }
 
@@ -169,6 +203,7 @@ impl<'a> From<Sparkline<'a>> for Element<'a, Message> {
             lines: [sparkline.line],
             slots: sparkline.slots,
             grid: None,
+            marks: Vec::new(),
             // At least one device pixel, so the line never fades out.
             stroke: CELL_STROKE.max(1.0 / sparkline.scale),
             fill: CELL_FILL_ALPHA,
@@ -180,19 +215,22 @@ impl<'a> From<Sparkline<'a>> for Element<'a, Message> {
 }
 
 /// A popup's history chart: every line over the same `slots`, the newest at
-/// the right edge, on a grid at nought, half and full scale.
+/// the right edge, on a grid at nought, half and full scale, with `marks`
+/// ruled across it.
 pub fn chart<'a, const N: usize>(
     plot: &'a Plot,
     lines: [Line<'a>; N],
     slots: usize,
     grid: Color,
     height: f32,
+    marks: Vec<Mark>,
 ) -> Element<'a, Message> {
     canvas::Canvas::new(Graph {
         plot: Some(plot),
         lines,
         slots,
         grid: Some(grid),
+        marks,
         stroke: CHART_STROKE,
         fill: CHART_FILL_ALPHA,
     })
@@ -221,11 +259,13 @@ pub fn cell_meter<'a>(
 /// Height of a popup's history chart.
 pub const CHART_HEIGHT: f32 = 72.0;
 
-/// A popup block with the last three minutes of each series charted, and a
-/// legend under the chart that names each line in its own colour.
+/// A popup block with the last three minutes of each series charted, `marks`
+/// ruled across it, and a legend under the chart that names each line in its
+/// own colour.
 pub fn history<'a, const N: usize>(
     plot: &'a Plot,
     series: [(Line<'a>, &'a str); N],
+    marks: Vec<Mark>,
     ctx: &Ctx,
 ) -> Element<'a, Message> {
     let legend = series.iter().fold(
@@ -245,6 +285,7 @@ pub fn history<'a, const N: usize>(
             LEN,
             ctx.palette.hairline(),
             CHART_HEIGHT,
+            marks,
         ))
         .push(popup::split(
             legend,
@@ -260,21 +301,92 @@ struct Graph<'a, const N: usize> {
     lines: [Line<'a>; N],
     slots: usize,
     grid: Option<Color>,
+    marks: Vec<Mark>,
     stroke: f32,
     fill: f32,
 }
 
 impl<const N: usize> Graph<'_, N> {
-    /// A fingerprint of every colour drawn, to notice a palette change.
+    /// A fingerprint of every colour drawn, to notice a palette change, and
+    /// of the marks, which move a slot at a time.
     fn colors(&self) -> u64 {
-        let colors = self.lines.iter().map(|line| line.color).chain(self.grid);
-        colors.fold(0xcbf2_9ce4_8422_2325, |hash, color| {
+        let colors = self
+            .lines
+            .iter()
+            .map(|line| line.color)
+            .chain(self.grid)
+            .chain(self.marks.iter().map(|mark| mark.color));
+        let hash = colors.fold(0xcbf2_9ce4_8422_2325, |hash, color| {
             [color.r, color.g, color.b, color.a]
                 .into_iter()
                 .fold(hash, |hash, channel| {
                     (hash ^ u64::from(channel.to_bits())).wrapping_mul(0x100_0000_01b3)
                 })
+        });
+        self.marks.iter().fold(hash, |hash, mark| {
+            let hash = (hash ^ mark.slot as u64).wrapping_mul(0x100_0000_01b3);
+            mark.label.bytes().fold(hash, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+            })
         })
+    }
+
+    /// Each mark's rule, under the lines, and its label at the top, on the
+    /// side of the rule with room for it.
+    fn draw_marks(&self, frame: &mut Frame<Renderer>, width: f32, height: f32) {
+        let slots = self.slots.max(2);
+        let rules: Vec<f32> = self
+            .marks
+            .iter()
+            .map(|mark| {
+                (mark.slot.min(slots - 1) as f32 * width / (slots - 1) as f32).round() + 0.5
+            })
+            .collect();
+        let labels: Vec<(f32, f32)> = self
+            .marks
+            .iter()
+            .zip(&rules)
+            .map(|(mark, &x)| label_span(x, &mark.label, width))
+            .collect();
+        let rows = label_rows(&labels);
+        for ((mark, &x), row) in self.marks.iter().zip(&rules).zip(rows) {
+            let mut stroke = Stroke::default()
+                .with_color(Color {
+                    a: 0.8,
+                    ..mark.color
+                })
+                .with_width(1.0);
+            stroke.line_dash = LineDash {
+                segments: &MARK_DASH,
+                offset: 0,
+            };
+            frame.stroke(
+                &Path::line(Point::new(x, 0.0), Point::new(x, height)),
+                stroke,
+            );
+            let Some(row) = row else {
+                continue;
+            };
+            let right = x > width / 2.0;
+            frame.fill_text(canvas::Text {
+                content: mark.label.clone(),
+                position: Point::new(
+                    match right {
+                        true => x - MARK_LABEL_GAP,
+                        false => x + MARK_LABEL_GAP,
+                    },
+                    1.0 + row as f32 * (MARK_LABEL_SIZE + 2.0),
+                ),
+                color: mark.color,
+                size: MARK_LABEL_SIZE.into(),
+                font: crate::theme::font(false),
+                align_x: match right {
+                    true => cosmic::iced::advanced::text::Alignment::Right,
+                    false => cosmic::iced::advanced::text::Alignment::Left,
+                },
+                ..canvas::Text::default()
+            });
+        }
     }
 
     fn draw_into(&self, frame: &mut Frame<Renderer>) {
@@ -295,6 +407,7 @@ impl<const N: usize> Graph<'_, N> {
                 frame.stroke(&path, stroke);
             }
         }
+        self.draw_marks(frame, width, height);
         for line in &self.lines {
             self.draw_line(frame, line, width, height);
         }
@@ -469,9 +582,54 @@ impl<const N: usize> canvas::Program<Message, Theme, Renderer> for Graph<'_, N> 
     }
 }
 
+/// Where a mark's label lies across a chart `width` wide, as `draw_marks`
+/// places it: after its rule on the left half, before it on the right.
+fn label_span(x: f32, label: &str, width: f32) -> (f32, f32) {
+    let length = label.chars().count() as f32 * MARK_LABEL_SIZE * MARK_CHAR_WIDTH;
+    match x > width / 2.0 {
+        true => (x - MARK_LABEL_GAP - length, x),
+        false => (x, x + MARK_LABEL_GAP + length),
+    }
+}
+
+/// The row each label goes in, the first where it overlaps none already
+/// placed, or `None` past [`MARK_ROWS`]: the rule is drawn, the label is not.
+fn label_rows(spans: &[(f32, f32)]) -> Vec<Option<usize>> {
+    let mut rows: [Vec<(f32, f32)>; MARK_ROWS] = Default::default();
+    spans
+        .iter()
+        .map(|&(start, end)| {
+            let row = rows.iter().position(|row| {
+                row.iter()
+                    .all(|&(other_start, other_end)| end <= other_start || other_end <= start)
+            })?;
+            rows[row].push((start, end));
+            Some(row)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mark_labels_that_would_overlap_stack_and_the_overflow_is_dropped() {
+        let spans = [
+            (10.0, 60.0),
+            (30.0, 80.0),
+            (70.0, 90.0),
+            (0.0, 100.0),
+            (0.0, 100.0),
+        ];
+        assert_eq!(
+            label_rows(&spans),
+            [Some(0), Some(1), Some(0), Some(2), None]
+        );
+        // Either side of the middle, a label reads away from the edge.
+        assert_eq!(label_span(10.0, "ab", 100.0), (10.0, 10.0 + 3.0 + 12.0));
+        assert_eq!(label_span(90.0, "ab", 100.0), (90.0 - 3.0 - 12.0, 90.0));
+    }
 
     fn line(values: &[f32]) -> Line<'_> {
         Line::percent(values, Color::WHITE, Style::Solid)
@@ -521,6 +679,19 @@ mod tests {
         assert_eq!(bounds(&[0.0, 0.0], None, None), (0.0, 1.0));
         assert_eq!(bounds(&[f32::NAN, 7.0], None, None), (0.0, 7.0));
         assert_eq!(bounds(&[200.0], Some(0.0), Some(100.0)), (0.0, 100.0));
+    }
+
+    #[test]
+    fn a_mark_falls_in_the_slot_of_its_reading_and_leaves_with_the_history() {
+        let period = PERIOD.as_millis() as i64;
+        let now = 1_000_000;
+        assert_eq!(Mark::slot(now, now), Some(LEN - 1));
+        // Rounded to the nearest slot.
+        assert_eq!(Mark::slot(now, now - period + period / 4), Some(LEN - 2));
+        assert_eq!(Mark::slot(now, now - (LEN as i64 - 1) * period), Some(0));
+        assert_eq!(Mark::slot(now, now - LEN as i64 * period), None);
+        // Clocks disagree by a little; the future is off the chart.
+        assert_eq!(Mark::slot(now, now + period), None);
     }
 
     #[test]

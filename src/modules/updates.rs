@@ -338,6 +338,44 @@ impl State {
         )
     }
 
+    /// The quick settings' footer: how many updates wait, as a line that opens
+    /// `more` (the list), and the update chip.
+    pub fn footer(&self, ctx: &Ctx, more: Message) -> Option<Element<'_, Message>> {
+        let report = self.report.as_ref()?;
+        let palette = ctx.palette;
+        let total = report.total();
+        let (summary, color) = match &report.error {
+            Some(_) => ("update check failed".to_owned(), palette.red),
+            None if total == 0 => ("up to date".to_owned(), palette.muted()),
+            None if report.aur.is_empty() => (format!("{total} updates"), palette.fg()),
+            None => (
+                format!("{total} updates · {} aur", report.aur.len()),
+                palette.fg(),
+            ),
+        };
+        let line = popup::row(
+            popup::detail(summary, ctx).class(cosmic::theme::Text::Color(color)),
+            palette,
+            Some(more),
+        );
+        Some(
+            popup::split(
+                line,
+                (total > 0).then(|| {
+                    popup::chip(
+                        "update",
+                        Chip::Accent,
+                        ctx,
+                        Some(event_message(Event::Upgrade {
+                            terminal: ctx.terminal.clone(),
+                        })),
+                    )
+                }),
+            )
+            .into(),
+        )
+    }
+
     /// Nothing here changes per second.
     pub fn fast_tick(&self, _open: bool) -> bool {
         false

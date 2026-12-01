@@ -13,7 +13,7 @@ use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor, TemperatureT
 use nvml_wrapper::enums::device::UsedGpuMemory;
 
 use super::sysfs::RuntimeStatus;
-use super::{Detail, DeviceInfo, GpuProcess, Reading, Sample};
+use super::{Depth, Detail, DeviceInfo, GpuProcess, Reading, Sample};
 
 pub struct Session {
     nvml: Nvml,
@@ -57,7 +57,7 @@ impl Session {
     /// failure here means the device is gone. Everything in `Detail` is
     /// optional: an unsupported query hides its row instead of dropping the
     /// sample.
-    pub fn sample(&self, detailed: bool) -> Result<Reading> {
+    pub fn sample(&self, depth: Depth) -> Result<Reading> {
         if self.status.as_ref().is_some_and(RuntimeStatus::suspended) {
             return Ok(Reading::Asleep);
         }
@@ -66,7 +66,14 @@ impl Session {
         let utilization = device.utilization_rates()?;
         let memory = device.memory_info()?;
 
-        let detail = detailed.then(|| Detail {
+        let detail = match depth {
+            Depth::Cell => None,
+            // A group's process table wants VRAM per process, and nothing else.
+            Depth::Processes => Some(Detail {
+                processes: processes(&device),
+                ..Detail::default()
+            }),
+            Depth::Popup => Some(Detail {
             memory_percent: Some(utilization.memory),
             // NVML reports power in milliwatts.
             power_w: device.power_usage().ok().map(|mw| mw as f32 / 1000.0),
@@ -82,7 +89,8 @@ impl Session {
             fan_percent: device.fan_speed(0).ok(),
             processes: processes(&device),
             ..Detail::default()
-        });
+            }),
+        };
 
         Ok(Reading::Active(Sample {
             device: self.info.clone(),

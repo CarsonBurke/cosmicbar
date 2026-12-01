@@ -15,7 +15,7 @@
 //! process list opens `/proc/<pid>/statm` for every process, so that part
 //! runs on a blocking thread.
 
-mod origin;
+pub(crate) mod origin;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -145,12 +145,27 @@ pub struct State {
     used: History,
     stalled: History,
     chart: Plot,
+    /// A group's process table is on screen and lists resident memory for
+    /// every process: the popup's own ranking is not scanned.
+    table: bool,
 }
 
-/// `open` is part of the subscription's identity, so opening the popup
+/// What a poll reads beyond `/proc/meminfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Depth {
+    /// Someone is looking: every poll is sent.
+    detailed: bool,
+    /// The per-process RSS ranking.
+    processes: bool,
+}
+
+/// The depth is part of the subscription's identity, so opening the popup
 /// restarts this stream with the per-process scan switched on.
-fn stream(open: &bool) -> impl Stream<Item = Message> + use<> {
-    let detailed = *open;
+fn stream(depth: &Depth) -> impl Stream<Item = Message> + use<> {
+    let Depth {
+        detailed,
+        processes,
+    } = *depth;
     cosmic::iced::stream::channel(4, async move |mut sender| {
         let mut pressure = Pressure::memory();
         // What the last sample sent to the bar drew, while the popup is shut.
@@ -162,7 +177,7 @@ fn stream(open: &bool) -> impl Stream<Item = Message> + use<> {
             // runs while the popup is open, on a blocking thread so the
             // runtime's one worker keeps running.
             let mut sampled = read_meminfo(&mut meminfo);
-            if detailed && let Some(sample) = sampled.as_mut() {
+            if processes && let Some(sample) = sampled.as_mut() {
                 match tokio::task::spawn_blocking(top_processes).await {
                     Ok(top) => sample.top = top,
                     Err(error) => log::debug!("memory sampler failed: {error}"),
@@ -203,7 +218,16 @@ fn stream(open: &bool) -> impl Stream<Item = Message> + use<> {
 impl State {
     /// `open` selects the sampling depth: the RSS ranking is popup-only.
     pub fn subscription(&self, open: bool) -> Subscription<Message> {
-        Subscription::run_with(open, stream)
+        let depth = Depth {
+            detailed: open,
+            processes: open && !self.table,
+        };
+        Subscription::run_with(depth, stream)
+    }
+
+    /// Whether a group's process table lists this module's processes.
+    pub fn set_table(&mut self, table: bool) {
+        self.table = table;
     }
 
     pub fn update(&mut self, event: Event) -> Task<Message> {
@@ -259,6 +283,17 @@ impl State {
     }
 
     pub fn popup(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
+        self.popup_with(ctx, Vec::new(), None)
+    }
+
+    /// The popup with `marks` on its chart and `table` right under it, as a
+    /// group's tab shows it.
+    pub fn popup_with<'a>(
+        &'a self,
+        ctx: &Ctx,
+        marks: Vec<plot::Mark>,
+        table: Option<Element<'a, Message>>,
+    ) -> Option<Element<'a, Message>> {
         let sample = self.sample.as_ref()?;
         let palette = &ctx.palette;
         let percent = sample.percent();
@@ -312,8 +347,10 @@ impl State {
                         "waiting %",
                     ),
                 ],
+                marks,
                 ctx,
             ))
+            .maybe(table)
             .block(
                 popup::column()
                     .push(popup::section("breakdown", ctx))

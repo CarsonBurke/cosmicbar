@@ -160,13 +160,24 @@ pub struct State {
     temp: History,
     spark: Plot,
     chart: Plot,
+    /// A group's process table is on screen, and lists processes for all of
+    /// cpu, memory and gpu: the popup's own top list is not scanned.
+    table: bool,
 }
 
-/// One poller either way; `open` is part of the subscription's identity, so
-/// opening the popup restarts the stream with the expensive reads switched on
-/// and closing it switches them back off.
-fn stream(open: &bool) -> impl Stream<Item = Message> + use<> {
-    let detailed = *open;
+/// What a poll reads beyond the cell's numbers: the popup's detail, and
+/// within that the per-process scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Depth {
+    detailed: bool,
+    processes: bool,
+}
+
+/// One poller either way; the depth is part of the subscription's identity,
+/// so opening the popup restarts the stream with the expensive reads switched
+/// on and closing it switches them back off.
+fn stream(depth: &Depth) -> impl Stream<Item = Message> + use<> {
+    let depth = *depth;
     cosmic::iced::stream::channel(4, async move |mut sender| {
         let mut sampler = Sampler::default();
         let mut delay = Some(PRIME);
@@ -175,17 +186,17 @@ fn stream(open: &bool) -> impl Stream<Item = Message> + use<> {
             // work for the runtime's one worker. With it shut a poll is one
             // `pread` of `/proc/stat` and one per sensor, which costs less
             // than handing it to a blocking thread and waking that thread.
-            let sampled = match detailed {
+            let sampled = match depth.detailed {
                 true => {
                     tokio::task::spawn_blocking(move || {
                         let mut sampler = sampler;
-                        let sample = sampler.sample(detailed);
+                        let sample = sampler.sample(depth);
                         (sampler, sample)
                     })
                     .await
                 }
                 false => {
-                    let sample = sampler.sample(false);
+                    let sample = sampler.sample(depth);
                     Ok((sampler, sample))
                 }
             };
@@ -224,7 +235,16 @@ impl State {
     /// `open` selects the sampling depth, so the per-process scan only runs
     /// while someone is looking at it.
     pub fn subscription(&self, open: bool) -> Subscription<Message> {
-        Subscription::run_with(open, stream)
+        let depth = Depth {
+            detailed: open,
+            processes: open && !self.table,
+        };
+        Subscription::run_with(depth, stream)
+    }
+
+    /// Whether a group's process table lists this module's processes.
+    pub fn set_table(&mut self, table: bool) {
+        self.table = table;
     }
 
     pub fn update(&mut self, event: Event) -> Task<Message> {
@@ -303,6 +323,17 @@ impl State {
     }
 
     pub fn popup(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
+        self.popup_with(ctx, Vec::new(), None)
+    }
+
+    /// The popup with `marks` on its chart and `table` right under it, as a
+    /// group's tab shows it.
+    pub fn popup_with<'a>(
+        &'a self,
+        ctx: &Ctx,
+        marks: Vec<plot::Mark>,
+        table: Option<Element<'a, Message>>,
+    ) -> Option<Element<'a, Message>> {
         let sample = self.sample.as_ref()?;
         let palette = &ctx.palette;
         let usage_color = attention(sample, palette);
@@ -335,8 +366,10 @@ impl State {
                     "package °C",
                 ),
             ],
+            marks,
             ctx,
         ));
+        card = card.maybe(table);
 
         if !sample.cores.is_empty() {
             card = card.block(
@@ -558,7 +591,7 @@ impl Sampler {
     /// `None` on the very first call: a jiffy counter has no meaning until
     /// there is something to subtract it from. `detailed` adds the popup-only
     /// reads, which are the expensive ones.
-    fn sample(&mut self, detailed: bool) -> Option<Sample> {
+    fn sample(&mut self, Depth { detailed, processes }: Depth) -> Option<Sample> {
         if self.stat.is_none() {
             self.stat = Text::open(Path::new("/proc/stat")).ok();
         }
@@ -579,7 +612,7 @@ impl Sampler {
         if self.prev.len() != now.len() {
             // First poll, or a cpu was hotplugged; wait for a matching pair.
             self.prev = now;
-            if detailed {
+            if processes {
                 self.prev_procs = read_process_times(self.uid());
             }
             return None;
@@ -610,7 +643,10 @@ impl Sampler {
                 mhz_avg,
                 mhz_max,
                 model: self.model(),
-                top: self.read_top(total_delta, threads),
+                top: match processes {
+                    true => self.read_top(total_delta, threads),
+                    false => Vec::new(),
+                },
             }
         });
 

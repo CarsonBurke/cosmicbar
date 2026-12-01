@@ -1676,8 +1676,8 @@ mod regression_tests {
             )
             .await
             .unwrap();
-        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
-        assert_eq!(snapshot.bar_key(), BarKey::On { connected: 1, battery: Some((80, 0)) });
+        // A battery at 80% is not drawn, so it is not a frame either.
+        assert!(next_snapshot(&mut receiver, Duration::from_millis(500)).await.is_none());
         changed(&service, HEADSET, IF_BATTERY, "Percentage", OwnedValue::from(30u8)).await;
         let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
         assert_eq!(snapshot.bar_key(), BarKey::On { connected: 1, battery: Some((30, 1)) });

@@ -138,17 +138,24 @@ impl Snapshot {
             .filter(|name| !name.is_empty())
     }
 
+    /// The events overlapping `day`, in the snapshot's order.
+    fn overlapping(&self, day: Date, zone: &TimeZone) -> impl Iterator<Item = &Entry> {
+        let bounds = bounds(day, zone);
+        self.events.iter().filter(move |event| {
+            bounds.is_some_and(|(start, end)| event.overlaps(start, end))
+        })
+    }
+
+    /// Whether anything happens on `day`: [`Snapshot::on`] without collecting
+    /// or sorting the list.
+    pub fn any_on(&self, day: Date, zone: &TimeZone) -> bool {
+        self.overlapping(day, zone).next().is_some()
+    }
+
     /// The day's events in agenda order: all-day first, then by start, end and
     /// title, so the list reads top to bottom like the day does.
     pub fn on(&self, day: Date, zone: &TimeZone) -> Vec<&Entry> {
-        let Some((start, end)) = bounds(day, zone) else {
-            return Vec::new();
-        };
-        let mut events: Vec<_> = self
-            .events
-            .iter()
-            .filter(|event| event.overlaps(start, end))
-            .collect();
+        let mut events: Vec<_> = self.overlapping(day, zone).collect();
         events.sort_by(|a, b| {
             (!a.all_day, a.start, a.end, &a.title).cmp(&(!b.all_day, b.start, b.end, &b.title))
         });

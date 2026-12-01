@@ -31,7 +31,7 @@
 //! restarts, and lifting it just before the reboot could start a job only for
 //! the reboot to kill it. The row says so before it is chosen.
 
-mod mlq;
+pub(crate) mod mlq;
 
 use std::time::Duration;
 
@@ -971,6 +971,7 @@ mod regression_tests {
                 .collect(),
             paused,
             leases: names.len() as u32,
+            ended: Vec::new(),
         }
     }
 

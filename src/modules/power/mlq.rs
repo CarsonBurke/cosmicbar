@@ -1,5 +1,6 @@
 //! What the machine-wide ML queue (mlq) has running, read straight from its
-//! daemon while a power confirmation needs to know.
+//! daemon while a power confirmation needs to know, or while the system
+//! group's chart marks when jobs started and ended.
 //!
 //! mlqd speaks length-prefixed JSON on a unix socket (big-endian `u32` length,
 //! then the body). A `subscribe` request turns the connection into a stream of
@@ -56,6 +57,22 @@ pub struct Queue {
     /// job's lease outlives its state flip by the time its process group
     /// takes to exit.
     pub leases: u32,
+    /// The finished jobs the daemon still reports, newest first: what a
+    /// history chart marks as an end.
+    pub ended: Vec<Ended>,
+}
+
+/// A job that has finished, as the status snapshot keeps it for a while.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ended {
+    pub id: i64,
+    pub name: String,
+    /// Wall-clock milliseconds.
+    pub finished_ms: i64,
+    /// When its last attempt started, if this stream saw it running.
+    pub started_ms: Option<i64>,
+    /// It exited cleanly: `succeeded`, as opposed to failed or cancelled.
+    pub succeeded: bool,
 }
 
 impl Queue {
@@ -118,10 +135,23 @@ impl StatusJob {
 
 /// Fold a status reply into a [`Queue`], with start times already learned.
 fn queue(status: Status, started: &HashMap<i64, i64>) -> Queue {
-    let mut running: Vec<Job> = status
-        .jobs
+    let (running, ended): (Vec<StatusJob>, Vec<StatusJob>) =
+        status.jobs.into_iter().partition(StatusJob::holds_a_slot);
+    let mut ended: Vec<Ended> = ended
         .into_iter()
-        .filter(StatusJob::holds_a_slot)
+        .filter_map(|job| {
+            Some(Ended {
+                finished_ms: job.finished_at?,
+                started_ms: started.get(&job.id).copied(),
+                succeeded: job.state == "succeeded",
+                id: job.id,
+                name: job.name,
+            })
+        })
+        .collect();
+    ended.sort_by_key(|job| std::cmp::Reverse(job.finished_ms));
+    let mut running: Vec<Job> = running
+        .into_iter()
         .map(|job| Job {
             started_ms: started.get(&job.id).copied(),
             id: job.id,
@@ -134,6 +164,7 @@ fn queue(status: Status, started: &HashMap<i64, i64>) -> Queue {
         running,
         paused: status.paused,
         leases: status.active_leases,
+        ended,
     }
 }
 
@@ -276,7 +307,9 @@ pub fn watch() -> impl Stream<Item = Option<Queue>> {
                             slot.insert(at);
                         }
                     }
-                    starts.retain(|id, _| status.jobs.iter().any(|job| job.id == *id && job.holds_a_slot()));
+                    // Kept while the daemon still lists the job, so a job that
+                    // ends keeps the start it was seen with.
+                    starts.retain(|id, _| status.jobs.iter().any(|job| job.id == *id));
                     if sender.send(Some(queue(status, &starts))).await.is_err() {
                         return Ok(());
                     }
@@ -324,6 +357,9 @@ mod tests {
         let queue = queue(snapshot, &starts);
         let names: Vec<&str> = queue.running.iter().map(|job| job.name.as_str()).collect();
         assert_eq!(names, ["early", "late", "spawning"]);
+        assert_eq!(queue.ended.len(), 1);
+        assert_eq!((queue.ended[0].id, queue.ended[0].finished_ms), (5, 9));
+        assert!(queue.ended[0].succeeded);
         assert_eq!(queue.running[1].limit_ms, Some(3_600_000));
         assert!(queue.paused);
         assert!(!queue.drained());

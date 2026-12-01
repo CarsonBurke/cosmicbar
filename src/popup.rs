@@ -476,6 +476,24 @@ pub fn elide(text: &str, limit: usize) -> Cow<'_, str> {
     Cow::Owned(line)
 }
 
+/// `text` held to one line, cut with `…` wherever the width it is laid out in
+/// runs out.
+///
+/// [`elide`] counts characters, which is the right bound for a label whose
+/// space grows with the card. A label in a box whose width and height are both
+/// fixed - a quick-settings tile - needs the cut where the pixels end instead:
+/// twenty characters of a proportional font can be any width, and text that
+/// wraps there spills a second line the box then clips through the middle.
+/// Pass it through [`elide`] first when it may hold line breaks: each line
+/// would be drawn, and cut, on its own.
+pub fn one_line(text: Text<'_>) -> Text<'_> {
+    use cosmic::iced::advanced::text::EllipsizeHeightLimit;
+    use cosmic::iced::widget::text::{Ellipsize, Wrapping};
+
+    text.wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+}
+
 /// How loud an action is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chip {

@@ -452,6 +452,14 @@ fn tile_view<'a>(
         true => (palette.crust, palette.crust.scale_alpha(0.7)),
         false => (palette.fg(), palette.faint()),
     };
+    // Both lines are cut where the tile's width runs out, not at a character
+    // count: the tile is a fixed height, so a detail that wrapped would show
+    // the top half of its second line. `elide` only flattens line breaks here,
+    // and hands the detail back as it was when there are none.
+    let detail = match popup::elide(&tile.detail, usize::MAX) {
+        Cow::Borrowed(_) => tile.detail,
+        Cow::Owned(line) => Cow::Owned(line),
+    };
     let label = widget::Row::new()
         .push(
             crate::theme::icon_text(tile.glyph)
@@ -460,11 +468,12 @@ fn tile_view<'a>(
         )
         .push(
             popup::lines()
-                .push(popup::item(tile.name, ctx).class(cosmic::theme::Text::Color(text)))
-                .push(
-                    popup::detail(popup::elide(&tile.detail, 22).into_owned(), ctx)
-                        .class(cosmic::theme::Text::Color(faint)),
-                ),
+                .push(popup::one_line(
+                    popup::item(tile.name, ctx).class(cosmic::theme::Text::Color(text)),
+                ))
+                .push(popup::one_line(
+                    popup::detail(detail, ctx).class(cosmic::theme::Text::Color(faint)),
+                )),
         )
         .spacing(popup::ROW_GAP)
         .align_y(Alignment::Center)

@@ -17,8 +17,7 @@
 //! rather than by percent used: every core busy is a machine doing its job,
 //! tasks queueing for a core is the one that has fallen behind. The package
 //! temperature follows, yellow within ten degrees of its limit and red at it.
-//! The popup charts
-//! the last three minutes of both.
+//! The popup charts the last three minutes of both.
 //!
 //! The hwmon device is resolved by name rather than by path: waybar hardcodes
 //! `/sys/class/hwmon/hwmon4/temp1_input`, and hwmon numbering is discovery

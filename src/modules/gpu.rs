@@ -19,9 +19,9 @@
 //! The cell leads with VRAM, a meter and the GiB in use, because running out
 //! of it is what kills a job; utilization is pinned at 100% for the length of
 //! a training run and says nothing then, so it only appears once it drops
-//! below 90%. The hottest sensor's temperature is always there, yellow within
-//! ten degrees of the limit the device publishes for it (NVML's slowdown
-//! point, amdgpu's `_crit`) and red at it.
+//! below 90%. The temperature is always there, the one the popup charts,
+//! yellow once any sensor is within ten degrees of the limit the device
+//! publishes for it (NVML's slowdown point, amdgpu's `_crit`) and red at it.
 //! The popup charts utilization, VRAM and temperature over three minutes.
 //!
 //! A backend holds handles and resolved paths, so it is created inside the
@@ -569,10 +569,14 @@ impl State {
             )
         });
         // Always there: a reading that comes and goes moves every cell after
-        // it, and its absence says nothing a glance can trust.
+        // it, and its absence says nothing a glance can trust. The number is
+        // the one the popup titles and charts, and its colour the sensor
+        // nearest its limit, so a hotspot running hot shows without the
+        // number jumping between sensors.
         let temp = {
-            let (temp, limit) = sample.hottest();
-            let color = match level(temp, limit) {
+            let (hottest, limit) = sample.hottest();
+            let temp = sample.temp_c;
+            let color = match level(hottest, limit) {
                 Level::Normal => palette.fg(),
                 Level::Warning => palette.yellow,
                 Level::Critical => palette.red,

@@ -303,7 +303,7 @@ input[type=range].muted-sl::-moz-range-progress { background:var(--ov); }
 <table class="t">
 <tr><th>phase</th><th>work</th><th>where</th></tr>
 <tr><td>1 · foundation <span class="tag p1">do first</span></td><td>
-<b>Keyboard</b>: switch the bar surface to Exclusive keyboard interactivity while a keybind-opened popup is up, and back to OnDemand when it closes. Esc, arrow keys, Enter and a focus ring in <code>popup.rs</code>.<br>
+<b>Keyboard</b>: switch the bar surface to Exclusive keyboard interactivity while a popup is up, and back to None when it closes. Esc, arrow keys, Enter and a focus ring in <code>popup.rs</code>.<br>
 <b>Shared kit</b>: a palette-themed slider (replacing the stock COSMIC slider in volume, brightness and mpris), one <code>elide</code> (there are 10 copies, including in cosmicbar-mlq) and one <code>LABEL_WIDTH</code> (4 copies).<br>
 <b>Layout</b>: reserved widths for every numeric cell, visible hairlines between joined cells, and hairlines and separators snapped to whole physical pixels (1px logical is 1.67 physical at this scale, so it renders unevenly).<br>
 <b>Actions</b>: pending, then the result, in the row that caused it (network, power). One inline confirm primitive, shared by power and notifications, and exposed to extensions in phase 4.<br>

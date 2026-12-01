@@ -103,9 +103,8 @@ mod tests {
 
     #[test]
     fn owners_keep_their_own_values() {
-        let directory =
-            std::env::temp_dir().join(format!("cosmicbar-persist-{}", std::process::id()));
-        let path = directory.join("nested/state.toml");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("nested/state.toml");
         store_at(&path, "notifications", Some(&Dnd { until_ms: 5 })).unwrap();
         store_at(&path, "power", Some(&7_i64)).unwrap();
         assert_eq!(
@@ -124,19 +123,15 @@ mod tests {
 
         // A value of the wrong shape reads as nothing rather than failing.
         assert_eq!(load_from::<Dnd>(&path, "power"), None);
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn a_corrupt_file_starts_over_instead_of_wedging() {
-        let directory =
-            std::env::temp_dir().join(format!("cosmicbar-corrupt-{}", std::process::id()));
-        let path = directory.join("state.toml");
-        std::fs::create_dir_all(&directory).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.toml");
         std::fs::write(&path, "this is = = not toml").unwrap();
         assert_eq!(load_from::<i64>(&path, "power"), None);
         store_at(&path, "power", Some(&1_i64)).unwrap();
         assert_eq!(load_from::<i64>(&path, "power"), Some(1));
-        std::fs::remove_dir_all(directory).unwrap();
     }
 }

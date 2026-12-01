@@ -237,8 +237,8 @@ mod tests {
 
     #[test]
     fn prune_keeps_the_most_recent() {
-        let directory = std::env::temp_dir().join(format!("cosmicbar-art-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path();
         let now = std::time::SystemTime::now();
         for (index, name) in ["old", "mid", "new"].iter().enumerate() {
             let path = directory.join(format!("{name}.png"));
@@ -250,9 +250,8 @@ mod tests {
                 .set_modified(now - Duration::from_secs(100 - index as u64 * 10))
                 .unwrap();
         }
-        prune(&directory, 2).unwrap();
+        prune(directory, 2).unwrap();
         assert!(!directory.join("old.png").exists());
         assert!(directory.join("mid.png").exists() && directory.join("new.png").exists());
-        std::fs::remove_dir_all(directory).unwrap();
     }
 }

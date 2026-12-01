@@ -4,8 +4,10 @@
 //! module but cannot open anything. A line-oriented unix socket lets a niri
 //! bind drive the bar's popups directly.
 
+use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -57,12 +59,56 @@ impl Command {
     }
 }
 
+/// The bar's socket for the display this process is on: one bar per display,
+/// so a nested session's binds reach the nested bar.
 pub fn socket_path() -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
-    dir.join(format!("cosmicbar-{display}.sock"))
+    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let runtime = set("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    // libwayland's own default.
+    let display = set("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
+    runtime.join(socket_name(&runtime, Path::new(&display)))
+}
+
+/// The socket's file name for `display`.
+///
+/// libwayland reads `WAYLAND_DISPLAY` as a socket name in the runtime dir
+/// unless it is an absolute path. An absolute path into the runtime dir is the
+/// same display as its bare name, so it gets the same socket, or a keybind and
+/// a bar that spell it differently would never meet. Any other path has its
+/// slashes escaped, as a file name cannot hold them.
+fn socket_name(runtime: &Path, display: &Path) -> OsString {
+    let display = display.strip_prefix(runtime).unwrap_or(display);
+    let mut name = b"cosmicbar-".to_vec();
+    for &byte in display.as_os_str().as_bytes() {
+        match byte {
+            b'%' => name.extend_from_slice(b"%25"),
+            b'/' => name.extend_from_slice(b"%2F"),
+            byte => name.push(byte),
+        }
+    }
+    name.extend_from_slice(b".sock");
+    OsString::from_vec(name)
+}
+
+/// Listen on `path`, taking it over from a bar that died without removing it.
+///
+/// Binding first and probing only when the name is taken keeps a live bar's
+/// socket safe: the old order (probe whatever is there, then bind) connected
+/// to a live bar on every start, which it logged as an empty command, and then
+/// failed to bind with nothing but an error line, leaving the new bar deaf
+/// while every keybind went to the old one.
+fn bind(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
+    match tokio::net::UnixListener::bind(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            anyhow::ensure!(
+                std::os::unix::net::UnixStream::connect(path).is_err(),
+                "another cosmicbar is already listening there; this one takes no commands"
+            );
+            std::fs::remove_file(path).context("removing a stale socket")?;
+            Ok(tokio::net::UnixListener::bind(path)?)
+        }
+        bound => Ok(bound?),
+    }
 }
 
 /// Send one command to a running bar.
@@ -80,17 +126,23 @@ pub fn send(line: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn read_command(stream: tokio::net::UnixStream) -> anyhow::Result<Command> {
+/// The command a client sent, or `None` for a connection closed without a
+/// byte: another bar starting on this display checks the socket is live that
+/// way, and that is not an error.
+async fn read_command(stream: tokio::net::UnixStream) -> anyhow::Result<Option<Command>> {
     let mut reader = BufReader::new(stream.take(MAX_COMMAND_BYTES as u64));
     let mut line = Vec::new();
     tokio::time::timeout(COMMAND_TIMEOUT, reader.read_until(b'\n', &mut line))
         .await
         .context("control command timed out")??;
+    if line.is_empty() {
+        return Ok(None);
+    }
     anyhow::ensure!(
         line.len() < MAX_COMMAND_BYTES || line.ends_with(b"\n"),
         "command is too long"
     );
-    Command::parse(std::str::from_utf8(&line)?.trim())
+    Command::parse(std::str::from_utf8(&line)?.trim()).map(Some)
 }
 
 async fn serve(
@@ -114,7 +166,8 @@ async fn serve(
                 let mut sender = sender.clone();
                 connections.spawn(async move {
                     match read_command(stream).await {
-                        Ok(command) => { let _ = sender.send(Message::Control(command)).await; }
+                        Ok(Some(command)) => { let _ = sender.send(Message::Control(command)).await; }
+                        Ok(None) => log::debug!("control socket: connection closed without a command"),
                         Err(error) => log::warn!("control socket: {error:#}"),
                     }
                 });
@@ -129,16 +182,10 @@ pub fn subscription() -> Subscription<Message> {
     Subscription::run(|| {
         cosmic::iced::stream::channel(4, async move |sender| {
             let path = socket_path();
-            // A socket left behind by a crashed bar would block binding.
-            if std::fs::metadata(&path).is_ok()
-                && std::os::unix::net::UnixStream::connect(&path).is_err()
-            {
-                let _ = std::fs::remove_file(&path);
-            }
-            let listener = match tokio::net::UnixListener::bind(&path) {
+            let listener = match bind(&path) {
                 Ok(listener) => listener,
                 Err(error) => {
-                    log::error!("control socket {}: {error}", path.display());
+                    log::error!("control socket {}: {error:#}", path.display());
                     return;
                 }
             };
@@ -187,8 +234,48 @@ mod tests {
         writer.write_all(b"\n").await.unwrap();
         assert_eq!(
             received.await.unwrap().unwrap(),
-            Command::Toggle(ModuleId::Network)
+            Some(Command::Toggle(ModuleId::Network))
         );
+    }
+
+    #[tokio::test]
+    async fn a_connection_closed_without_a_byte_is_no_command() {
+        let (reader, writer) = tokio::net::UnixStream::pair().unwrap();
+        drop(writer);
+        assert_eq!(read_command(reader).await.unwrap(), None);
+    }
+
+    #[test]
+    fn an_absolute_display_names_the_same_socket_as_its_bare_name() {
+        let runtime = Path::new("/run/user/1000");
+        let name = |display: &str| socket_name(runtime, Path::new(display));
+        assert_eq!(name("wayland-1"), "cosmicbar-wayland-1.sock");
+        assert_eq!(name("/run/user/1000/wayland-1"), "cosmicbar-wayland-1.sock");
+        // Elsewhere, still one file name, and not one a bare name can collide
+        // with.
+        assert_eq!(name("/tmp/w%1"), "cosmicbar-%2Ftmp%2Fw%251.sock");
+        assert_eq!(
+            name("/run/user/10000/w"),
+            "cosmicbar-%2Frun%2Fuser%2F10000%2Fw.sock"
+        );
+    }
+
+    #[tokio::test]
+    async fn binding_replaces_a_dead_socket_and_leaves_a_live_one() {
+        let dir = std::env::temp_dir().join(format!("cosmicbar-bind-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.sock");
+        // A socket file nobody listens on, as a bar that was killed leaves.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+        let live = bind(&path).expect("a stale socket is taken over");
+        // A second bar on the same display neither steals it nor removes it.
+        let error = bind(&path).unwrap_err().to_string();
+        assert!(error.contains("already listening"), "{error}");
+        let (stream, _) = live.accept().await.unwrap();
+        assert_eq!(read_command(stream).await.unwrap(), None, "the probe");
+        drop(live);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

@@ -220,6 +220,19 @@ pub fn scroll<'a>(content: Element<'a, Message>, max_height: f32) -> Element<'a,
             left: PAD_X,
         })
         .width(Length::Fill)
+        .apply(|content| scroll_bare(content.into(), max_height))
+}
+
+/// A whole card that scrolls once it is taller than `max_height`, and is
+/// exactly as tall as its content until then: see [`scroll`]. The card pads
+/// its own blocks, so the thumb floats in their right inset as it does in a
+/// list.
+pub fn scroll_card<'a>(card: Element<'a, Message>, max_height: f32) -> Element<'a, Message> {
+    scroll_bare(card, max_height)
+}
+
+fn scroll_bare<'a>(content: Element<'a, Message>, max_height: f32) -> Element<'a, Message> {
+    content
         .apply(widget::scrollable)
         .direction(scrollbar())
         // `Minimal` paints the thumb and nothing else. The default,

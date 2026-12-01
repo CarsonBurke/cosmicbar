@@ -909,12 +909,22 @@ impl Bar {
             true => ModuleId::Overflow,
             false => module,
         };
-        self.tracker.get(&(parent, cell)).unwrap_or(Rectangle {
-            x: 0.0,
-            y: 0.0,
-            width: 1.0,
-            height: self.config.height as f32,
-        })
+        // A group has no cell of its own, only its members': asked for by
+        // name (`cosmicbar toggle group:status`), it opens under the first.
+        self.tracker
+            .get(&(parent, cell))
+            .or_else(|| {
+                self.config
+                    .members(cell)
+                    .iter()
+                    .find_map(|&member| self.tracker.get(&(parent, member)))
+            })
+            .unwrap_or(Rectangle {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: self.config.height as f32,
+            })
     }
 
     /// Open `cell`'s popup on `parent`, or close it if it is open. A group's
@@ -922,6 +932,13 @@ impl Bar {
     /// again it closes it, and another member of the same group only moves
     /// what is expanded.
     fn toggle_popup(&mut self, parent: SurfaceId, cell: ModuleId, grab: bool) -> Task<Message> {
+        // Every config declares the shipped groups, placed or not; a popup for
+        // one that is not on the bar would anchor to nothing and show modules
+        // the bar does not run.
+        if matches!(cell, ModuleId::Group(_)) && !self.config.wants(cell) {
+            log::debug!("{} is not placed; no popup", cell.name());
+            return Task::none();
+        }
         let (module, asked) = match self.config.group_of(cell) {
             Some(group) => (group, Some(cell)),
             None => (cell, None),
@@ -1128,8 +1145,8 @@ impl Bar {
         let ctx = self.ctx_for(Some(surface));
         let height = Length::Fixed(self.config.height as f32);
 
-        // One slot per cell and per accessory it may add, a group's members
-        // each a cell, and one for the `⋯` cell.
+        // One slot per cell, a group's members each a cell, and one for the
+        // `⋯` cell.
         let cells: usize = self
             .config
             .left
@@ -1138,7 +1155,7 @@ impl Bar {
             .chain(&self.config.right)
             .map(|&id| self.config.members(id).len().max(1))
             .sum();
-        let capacity = 2 * cells + 1;
+        let capacity = cells + 1;
         let mut fold = crate::overflow::Fold::new(
             self.folded(surface),
             capacity,
@@ -1228,8 +1245,6 @@ impl Bar {
             .height(height);
 
         let mut group: Vec<(ModuleId, usize, Element<'a, Message>)> = Vec::new();
-        // Accessory cells, held back to close the island they belong to.
-        let mut trailing: Vec<(ModuleId, usize, Element<'a, Message>)> = Vec::new();
         let mut group_island = None;
         // The fold id of the last cell drawn, for a slot's `after`.
         let mut last = None;
@@ -1249,22 +1264,10 @@ impl Bar {
                     id: fold_id,
                     island,
                     priority,
-                    trailing: false,
                     after,
                 }) else {
                     continue;
                 };
-                let accessory = self.modules.accessory(id, ctx).and_then(|accessory| {
-                    let slot = fold.slot(crate::overflow::Slot {
-                        region,
-                        id: fold_id,
-                        island,
-                        priority,
-                        trailing: true,
-                        after: None,
-                    })?;
-                    Some((slot, accessory))
-                });
                 let shown = match fold_id {
                     ModuleId::Overflow => !fold.current.is_empty(),
                     id => !fold.folded(id),
@@ -1276,11 +1279,6 @@ impl Bar {
                     let cell = self.cell(surface, island.opened(), id, content, radius, ctx);
                     let probe = fold.probe(slot, cell);
                     fold.hide(probe);
-                    if let Some((slot, accessory)) = accessory {
-                        let cell = self.cell(surface, island.opened(), id, accessory, radius, ctx);
-                        let probe = fold.probe(slot, cell);
-                        fold.hide(probe);
-                    }
                     continue;
                 }
                 // A `Join` continues the island to its left; anything else
@@ -1292,7 +1290,6 @@ impl Bar {
                 let joins =
                     after.is_some_and(|after| last == Some(after)) || island.joins(group_island);
                 if !joins && !group.is_empty() {
-                    group.append(&mut trailing);
                     row = row.push(self.island_group(
                         surface,
                         group_island,
@@ -1306,13 +1303,9 @@ impl Bar {
                 }
                 last = Some(fold_id);
                 group.push((id, slot, content));
-                if let Some((slot, accessory)) = accessory {
-                    trailing.push((id, slot, accessory));
-                }
             }
         }
         if !group.is_empty() {
-            group.append(&mut trailing);
             row = row.push(self.island_group(surface, group_island, group, ctx, fold));
         }
 
@@ -1385,8 +1378,6 @@ impl Bar {
         let height = Length::Fixed(self.config.height as f32);
         let last = members.len().saturating_sub(1);
         let island = island.unwrap_or(crate::theme::Island::Flat);
-        // Built-in modules already given a tracked cell in this island.
-        let mut tracked_ids = 0u64;
         let mut inner = widget::Row::new().align_y(Alignment::Center).height(height);
 
         for (index, (id, slot, content)) in members.into_iter().enumerate() {
@@ -1406,20 +1397,13 @@ impl Bar {
                 ],
                 (false, false) => [0.0; 4],
             };
-            // A module's accessory cell repeats its id; the popup anchors to
-            // the module's own cell, and one key has to mean one rectangle.
-            let track = id.bit().is_none_or(|bit| {
-                let first = tracked_ids & (1 << bit) == 0;
-                tracked_ids |= 1 << bit;
-                first
-            });
             let cell = self.cell(surface, island, id, content, radius, ctx);
             // Track the visible cell, including its region's scroll
             // translation. Only a cell that can open a popup is tracked: the
             // rectangle is read in exactly one place, to anchor that popup,
             // and the tracker reports changed geometry and the geometry
             // behind a click.
-            let cell = match track && self.has_popup(surface, id) {
+            let cell = match self.has_popup(surface, id) {
                 true => self.tracker.container((surface, id), cell),
                 false => cell,
             };
@@ -1824,6 +1808,13 @@ mod tests {
         let id = h.id();
         assert_eq!((h.module(), h.expanded()), (Some(pair), Some(A)));
         assert_eq!(h.toggle(pair), (vec![Sent::Destroy(id)], true));
+    }
+
+    #[tokio::test]
+    async fn a_shipped_group_that_is_not_placed_opens_nothing() {
+        let (mut h, _) = grouped();
+        assert_eq!(h.toggle(ModuleId::group("status")), (vec![], false));
+        assert_eq!(h.module(), None);
     }
 
     #[tokio::test]

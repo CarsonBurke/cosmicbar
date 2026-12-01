@@ -98,10 +98,6 @@ pub struct Slot {
     pub id: ModuleId,
     pub island: Island,
     pub priority: u8,
-    /// A module's accessory cell (see [`crate::modules::Modules::accessory`]):
-    /// always inside the island of the module it belongs to, and folded with
-    /// it.
-    pub trailing: bool,
     /// Welds onto the island before it exactly when the cell drawn right
     /// before it is this one: how a group holding the `⋯` cell shares its
     /// pill with it while it shows, and opens its own when it does not.
@@ -166,9 +162,8 @@ fn width(slots: &[Slot], widths: &[f32], spacing: Spacing, shown: impl Fn(usize)
             if slot.region != region || !shown(index) {
                 continue;
             }
-            let joins = slot.trailing
-                || slot.after.is_some_and(|after| last == Some(after))
-                || slot.island.joins(open);
+            let joins =
+                slot.after.is_some_and(|after| last == Some(after)) || slot.island.joins(open);
             last = Some(slot.id);
             if any {
                 width += if joins {
@@ -566,7 +561,6 @@ mod tests {
             id,
             island,
             priority,
-            trailing: false,
             after: None,
         }
     }
@@ -645,25 +639,6 @@ mod tests {
         // Bluetooth now opens the island and updates still joins it; the `⋯`
         // cell has no region of its own here, so only the network cell goes.
         assert_eq!(required(&slots, &widths, &rank, 1, SPACING), 61.0);
-    }
-
-    #[test]
-    fn an_accessory_stays_in_its_modules_island_and_folds_with_it() {
-        let slots = vec![
-            slot(1, ModuleId::Time, Island::Start, 9),
-            slot(1, ModuleId::Date, Island::Flat, 8),
-            Slot {
-                trailing: true,
-                ..slot(1, ModuleId::Date, Island::Flat, 8)
-            },
-        ];
-        let widths = [40.0, 50.0, 30.0];
-        let rank = rank(&slots);
-        // A flat module opens no island to weld onto, but its accessory is
-        // still welded to it: 40 + 6 + 50 + 1 + 30.
-        assert_eq!(required(&slots, &widths, &rank, 0, SPACING), 127.0);
-        // One fold takes both cells.
-        assert_eq!(required(&slots, &widths, &rank, 1, SPACING), 40.0);
     }
 
     #[test]

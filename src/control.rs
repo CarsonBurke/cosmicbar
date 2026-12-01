@@ -260,12 +260,43 @@ mod tests {
         );
     }
 
+    /// Leave a stream socket file at `path` that refuses connections.
+    ///
+    /// Bound but never listening, rather than a listener that is dropped:
+    /// other tests spawn processes concurrently, and a child forked while a
+    /// listener is open holds its descriptor until it execs, so for that
+    /// window the "dead" socket still accepts connections and the take-over
+    /// sees a live bar. A socket that never listened refuses whoever holds it.
+    fn dead_socket(path: &Path) {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: plain syscalls on a descriptor owned here and closed by
+        // `OwnedFd`; `addr` is a zeroed `sockaddr_un` with a path that fits.
+        unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+            let fd = OwnedFd::from_raw_fd(fd);
+            let mut addr: libc::sockaddr_un = std::mem::zeroed();
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            let bytes = path.as_os_str().as_bytes();
+            assert!(bytes.len() < addr.sun_path.len(), "socket path too long");
+            for (slot, &byte) in addr.sun_path.iter_mut().zip(bytes) {
+                *slot = byte as libc::c_char;
+            }
+            let bound = libc::bind(
+                std::os::fd::AsRawFd::as_raw_fd(&fd),
+                (&raw const addr).cast(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            );
+            assert_eq!(bound, 0, "bind: {}", std::io::Error::last_os_error());
+        }
+    }
+
     #[tokio::test]
     async fn binding_replaces_a_dead_socket_and_leaves_a_live_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.sock");
         // A socket file nobody listens on, as a bar that was killed leaves.
-        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        dead_socket(&path);
         assert!(path.exists());
         let live = bind(&path).expect("a stale socket is taken over");
         // A second bar on the same display neither steals it nor removes it.

@@ -573,7 +573,6 @@ mod tests {
                         id,
                         island: Island::Start,
                         priority,
-                        trailing: false,
                         after: None,
                     })
                     .unwrap();
@@ -589,7 +588,6 @@ mod tests {
                     id: ModuleId::Overflow,
                     island: Island::Start,
                     priority: u8::MAX,
-                    trailing: false,
                     after: None,
                 })
                 .unwrap();

@@ -561,6 +561,44 @@ pub fn glyph_chip<'a>(
     )
 }
 
+/// nf-md-chevron_right and nf-md-chevron_down: what a disclosure shows
+/// folded and open.
+pub const CHEVRON_CLOSED: &str = "\u{f0142}";
+pub const CHEVRON_OPEN: &str = "\u{f0140}";
+
+/// A chip that shows or hides what belongs under it, its chevron saying which:
+/// the device beside a quick-settings slider, opening the devices it could be
+/// instead. Always pressable; it is the only way to fold the list back.
+///
+/// `id` names the chip, so focus can be put back on it once what it showed
+/// has folded away.
+pub fn disclosure<'a>(
+    label: impl Into<Cow<'a, str>> + 'a,
+    open: bool,
+    id: widget::Id,
+    ctx: &Ctx,
+    on_press: Message,
+) -> Element<'a, Message> {
+    widget::button::custom(
+        widget::Row::new()
+            .push(crate::theme::text(label).size(ctx.small()))
+            .push(
+                crate::theme::icon_text(match open {
+                    true => CHEVRON_OPEN,
+                    false => CHEVRON_CLOSED,
+                })
+                .size(ctx.small()),
+            )
+            .spacing(4.0)
+            .align_y(Alignment::Center),
+    )
+    .id(id)
+    .class(Chip::Plain.class(ctx.palette))
+    .padding([CHIP_PAD, ROW_GAP])
+    .on_press(on_press)
+    .into()
+}
+
 /// Standard external-app action for popup headers: an unobtrusive
 /// open-in-new glyph, always plain rather than a primary call to action.
 pub fn popout<'a>(ctx: &Ctx, on_press: Option<Message>) -> Element<'a, Message> {

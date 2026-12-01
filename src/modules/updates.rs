@@ -44,7 +44,7 @@ const ICON: &str = "\u{f0120}";
 /// nf-md-server_remove: the glyph waybar used for "cannot fetch updates".
 const ICON_OFFLINE: &str = "\u{f0491}";
 
-/// Above this many updates the count takes waybar's warning colour, above the
+/// Above this many updates the glyph takes waybar's warning colour, above the
 /// second its critical colour. waybar's own CSS set `warning` to `@yellow` and
 /// `critical` to `@red`; the thresholds are this module's.
 const WARN_AT: usize = 25;
@@ -186,9 +186,6 @@ impl State {
 
     /// `None` hides the module: a fully updated system has nothing to say. A
     /// failed check stays visible, because that is the state you want to see.
-    ///
-    /// The cell is the glyph alone; how many packages are waiting is the
-    /// popup's business, and the colour already says how far behind you are.
     pub fn view(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         let report = self.report.as_ref()?;
         let palette = ctx.palette;
@@ -206,33 +203,20 @@ impl State {
         if total == 0 {
             return None;
         }
-        // The count rides on a badge, so a glance says how much is waiting
-        // and not only that something is. The badge takes the colour; the
-        // glyph stays plain.
-        let badge = match total {
-            _ if self.checking => palette.surface1,
+        // The glyph is only here when something is waiting, so its being
+        // there is the news; its colour says how far behind the system is,
+        // and dims while a check is running. The count itself is the popup's
+        // and the status group's footer's: a number on the bar is one more
+        // thing to read that rarely changes what you do.
+        let color = match total {
+            _ if self.checking => palette.muted(),
             total if total >= CRITICAL_AT => palette.red,
             total if total >= WARN_AT => palette.yellow,
             _ => palette.accent(),
         };
-        let digits = match self.checking {
-            true => palette.fg(),
-            false => palette.crust,
-        };
         Some(
-            cosmic::widget::Row::new()
-                .push(
-                    crate::theme::glyph_only(ICON, ctx.font_size)
-                        .class(cosmic::theme::Text::Color(palette.fg()))
-                        .align_y(Alignment::Center),
-                )
-                .push(crate::theme::badge(
-                    total.to_string(),
-                    ctx.font_size,
-                    badge,
-                    digits,
-                ))
-                .spacing(2)
+            crate::theme::glyph_only(ICON, ctx.font_size)
+                .class(cosmic::theme::Text::Color(color))
                 .align_y(Alignment::Center)
                 .into(),
         )

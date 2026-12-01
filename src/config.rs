@@ -57,15 +57,25 @@ pub struct Config {
     /// the windows of the workspace that display is showing right now.
     pub taskbar_scope: TaskbarScope,
     /// Draw each workspace as a capsule holding its windows' icons, in column
-    /// order, instead of a dot. The separate `taskbar` module keeps working.
+    /// order, instead of a dot. The separate `taskbar` module keeps working,
+    /// for a layout that places it instead. Resolved from
+    /// [`Config::windows_asked`] by [`Config::indexed`].
+    #[serde(skip)]
     pub workspace_windows: bool,
+    /// `workspace_windows` as the file sets it. Left unset, it is on unless a
+    /// region places the `taskbar`: the strip holds each workspace's windows,
+    /// and beside a taskbar every window would show twice.
+    #[serde(rename = "workspace_windows")]
+    windows_asked: Option<bool>,
     /// With `workspace_windows`, show the title of the window each output is
     /// showing next to its strip, on outputs wide enough to spare the room.
     pub workspace_title: bool,
-    /// Show the next calendar event, within the hour or running now, as a chip
-    /// at the end of the date's island. Off by default because it is the one
-    /// thing that keeps a calendar connection open while the popup is shut.
-    pub next_event: bool,
+    /// Removed: the next-event chip beside the clock, which said less than
+    /// the calendar popup's agenda. Accepted and ignored, with a warning from
+    /// [`Config::load`], so a config written for it still loads instead of
+    /// falling back to the defaults wholesale.
+    #[serde(rename = "next_event")]
+    removed_next_event: Option<serde::de::IgnoredAny>,
     pub left: Vec<ModuleId>,
     pub center: Vec<ModuleId>,
     pub right: Vec<ModuleId>,
@@ -77,7 +87,10 @@ pub struct Config {
     /// default; see [`crate::overflow::default_priority`].
     pub overflow_priority: HashMap<ModuleId, u8>,
     /// Modules drawn as one island with one popup. A region places one by
-    /// name, as `group:<name>`; see [`Group`].
+    /// name, as `group:<name>`; see [`Group`]. The shipped `system` and
+    /// `status` groups ([`default_groups`]) are always declared: a
+    /// `[groups.<name>]` of the same name replaces one, and any other name is
+    /// added beside them.
     pub groups: BTreeMap<String, Group>,
     /// Every declared group with its members resolved, in name order. Derived
     /// from `groups` with the placed mask, for the same reason.
@@ -135,6 +148,17 @@ pub enum GroupLayout {
     Tabs,
 }
 
+impl GroupLayout {
+    /// Whether a quick-settings group can hold `member`. Quick settings are
+    /// the system's switches and levels: what is playing and what another
+    /// program draws have popups of their own, and a quick group's popup would
+    /// show theirs as its expanded part. Such a member is dropped from the
+    /// group, with a warning, so it can never leak into that popup.
+    pub fn quick_holds(member: ModuleId) -> bool {
+        !matches!(member, ModuleId::Mpris | ModuleId::Extension(_))
+    }
+}
+
 /// A declared group, as the bar uses it.
 #[derive(Debug, Clone)]
 pub struct Resolved {
@@ -175,35 +199,24 @@ impl Default for Config {
             // and had no notion of a workspace to filter by, so the whole
             // display's windows is the behaviour being replaced.
             taskbar_scope: TaskbarScope::Output,
-            // Opt-in: the dots are the waybar behaviour being replaced, and a
-            // layout that places the taskbar as well would show every window
-            // twice.
-            workspace_windows: false,
+            // Resolved by `indexed`: on, as no taskbar is placed.
+            workspace_windows: true,
+            windows_asked: None,
             workspace_title: false,
-            next_event: false,
-            // The layout this replaced: `~/.config/waybar/config.jsonc`
-            // modules-left/center/right, module for module — with the workspace
-            // dots moved off the left edge of the centre group, where they now
-            // sit between the machine readings and the clock.
-            left: vec![ModuleId::Launcher, ModuleId::Taskbar],
+            removed_next_event: None,
+            // The machine readings and the clock in the middle, the switches
+            // and levels as one quick-settings island on the right, each group
+            // a popup of its own; see `default_groups`.
+            left: vec![ModuleId::Launcher, ModuleId::Workspaces],
             center: vec![
-                ModuleId::Cpu,
-                ModuleId::Memory,
-                ModuleId::Gpu,
-                ModuleId::Workspaces,
-                ModuleId::IdleInhibitor,
+                ModuleId::group(SYSTEM),
                 ModuleId::Date,
                 ModuleId::Time,
-                ModuleId::Network,
-                ModuleId::Bluetooth,
-                ModuleId::Updates,
-                ModuleId::Notifications,
                 ModuleId::Tray,
             ],
             right: vec![
                 ModuleId::Mpris,
-                ModuleId::Volume,
-                ModuleId::Brightness,
+                ModuleId::group(STATUS),
                 ModuleId::Battery,
                 ModuleId::Power,
             ],
@@ -211,12 +224,47 @@ impl Default for Config {
             // shipped bar spawns none.
             extensions: Vec::new(),
             overflow_priority: HashMap::new(),
-            groups: BTreeMap::new(),
+            groups: default_groups(),
             resolved: Vec::new(),
             placed: 0,
         }
         .indexed()
     }
+}
+
+/// Name of the shipped tabs group of machine readings.
+const SYSTEM: &str = "system";
+/// Name of the shipped quick-settings group.
+const STATUS: &str = "status";
+
+/// The groups every config declares unless it declares one of the same name:
+/// what the shipped layout places, and what a layout of the user's own can
+/// place by name without writing the members out.
+fn default_groups() -> BTreeMap<String, Group> {
+    BTreeMap::from([
+        (
+            SYSTEM.to_owned(),
+            Group {
+                members: vec![ModuleId::Cpu, ModuleId::Memory, ModuleId::Gpu],
+                layout: None,
+            },
+        ),
+        (
+            STATUS.to_owned(),
+            Group {
+                members: vec![
+                    ModuleId::Network,
+                    ModuleId::Bluetooth,
+                    ModuleId::Volume,
+                    ModuleId::Brightness,
+                    ModuleId::Notifications,
+                    ModuleId::IdleInhibitor,
+                    ModuleId::Updates,
+                ],
+                layout: None,
+            },
+        ),
+    ])
 }
 
 impl Config {
@@ -235,6 +283,13 @@ impl Config {
             Ok(text) => match Self::parse(&text) {
                 Ok(config) => {
                     log::info!("loaded {}", path.display());
+                    if config.removed_next_event.is_some() {
+                        log::warn!(
+                            "{}: `next_event` was removed (the calendar popup's agenda \
+                             replaces it); ignoring it",
+                            path.display()
+                        );
+                    }
                     Self::indexed(config)
                 }
                 Err(error) => {
@@ -251,7 +306,12 @@ impl Config {
     }
 
     fn parse(text: &str) -> anyhow::Result<Self> {
-        let config: Self = toml::from_str(text)?;
+        let mut config: Self = toml::from_str(text)?;
+        // A `groups` table in the file replaces the default map wholesale, so
+        // the shipped groups it does not name by name come back here.
+        for (name, group) in default_groups() {
+            config.groups.entry(name).or_insert(group);
+        }
         // The layer protocol represents the exclusive zone as a signed i32,
         // and zero height is invalid when top and bottom are not both anchored.
         anyhow::ensure!(
@@ -504,16 +564,38 @@ impl Config {
         self.resolved = self
             .groups
             .iter()
-            .map(|(name, group)| Resolved {
-                id: ModuleId::group(name),
-                layout: group.layout.unwrap_or(match name.as_str() {
-                    "status" => GroupLayout::Quick,
+            .map(|(name, group)| {
+                let layout = group.layout.unwrap_or(match name.as_str() {
+                    STATUS => GroupLayout::Quick,
                     _ => GroupLayout::Tabs,
-                }),
-                members: group.members.clone(),
+                });
+                let mut members = group.members.clone();
+                if layout == GroupLayout::Quick {
+                    members.retain(|&member| {
+                        let held = GroupLayout::quick_holds(member);
+                        if !held {
+                            log::warn!(
+                                "group `{name}`: quick settings cannot hold `{}`; place it on \
+                                 its own",
+                                member.name()
+                            );
+                        }
+                        held
+                    });
+                }
+                Resolved {
+                    id: ModuleId::group(name),
+                    layout,
+                    members,
+                }
             })
             .collect();
         self.placed = self.mask();
+        // The strip takes the taskbar's place on the left rather than sitting
+        // beside it, unless the file says otherwise.
+        self.workspace_windows = self
+            .windows_asked
+            .unwrap_or_else(|| !self.wants(ModuleId::Taskbar));
         self
     }
 
@@ -614,6 +696,152 @@ mod tests {
             unreachable!()
         };
         assert!(modules.extensions.contains_key(&index));
+    }
+
+    #[test]
+    fn ships_the_workspace_strip_left_and_two_groups() {
+        let shipped = Config::default();
+        let empty = Config::from_toml("").unwrap();
+        let system = ModuleId::group("system");
+        let status = ModuleId::group("status");
+        for config in [&shipped, &empty] {
+            assert!(config.workspace_windows);
+            assert_eq!(config.left, [ModuleId::Launcher, ModuleId::Workspaces]);
+            assert_eq!(
+                config.center,
+                [system, ModuleId::Date, ModuleId::Time, ModuleId::Tray]
+            );
+            assert_eq!(
+                config.right,
+                [ModuleId::Mpris, status, ModuleId::Battery, ModuleId::Power]
+            );
+            assert_eq!(
+                config.members(system),
+                [ModuleId::Cpu, ModuleId::Memory, ModuleId::Gpu]
+            );
+            assert_eq!(
+                config.members(status),
+                [
+                    ModuleId::Network,
+                    ModuleId::Bluetooth,
+                    ModuleId::Volume,
+                    ModuleId::Brightness,
+                    ModuleId::Notifications,
+                    ModuleId::IdleInhibitor,
+                    ModuleId::Updates,
+                ]
+            );
+            assert_eq!(config.group(system).unwrap().layout, GroupLayout::Tabs);
+            assert_eq!(config.group(status).unwrap().layout, GroupLayout::Quick);
+            // The taskbar is opt-in now; the strip on the left replaces it.
+            assert!(!config.wants(ModuleId::Taskbar));
+            assert!(config.wants(ModuleId::Workspaces) && config.wants(ModuleId::Updates));
+            assert_eq!(config.group_of(ModuleId::Gpu), Some(system));
+        }
+    }
+
+    #[test]
+    fn the_workspace_strip_holds_windows_unless_a_taskbar_already_does() {
+        let windows = |text: &str| Config::from_toml(text).unwrap().workspace_windows;
+        assert!(windows(r#"left = ["workspaces"]"#));
+        assert!(!windows(r#"left = ["workspaces", "taskbar"]"#));
+        // Said outright, it is what the file says either way.
+        assert!(windows(
+            "left = [\"workspaces\", \"taskbar\"]\nworkspace_windows = true"
+        ));
+        assert!(!windows("workspace_windows = false"));
+    }
+
+    #[test]
+    fn a_declared_group_replaces_the_shipped_one_of_its_name_only() {
+        let config = Config::from_toml(
+            r#"
+            left = ["group:mine"]
+            center = ["group:system"]
+            right = ["group:status"]
+            [groups.status]
+            members = ["volume", "battery"]
+            [groups.mine]
+            members = ["time"]
+            "#,
+        )
+        .unwrap();
+        let status = ModuleId::group("status");
+        // Replaced by name, members and all: nothing of the shipped one stays.
+        assert_eq!(
+            config.members(status),
+            [ModuleId::Volume, ModuleId::Battery]
+        );
+        assert!(!config.wants(ModuleId::Network));
+        assert_eq!(config.group(status).unwrap().layout, GroupLayout::Quick);
+        // Not declared, so placing it by name places the shipped one.
+        assert_eq!(
+            config.members(ModuleId::group("system")),
+            [ModuleId::Cpu, ModuleId::Memory, ModuleId::Gpu]
+        );
+        assert!(config.wants(ModuleId::Gpu));
+        // A new name is added beside the shipped groups.
+        assert_eq!(config.members(ModuleId::group("mine")), [ModuleId::Time]);
+        assert_eq!(config.groups().len(), 3);
+    }
+
+    #[test]
+    fn shipped_groups_left_unplaced_put_nothing_on_the_bar() {
+        let config = Config::from_toml(
+            r#"
+            left = []
+            center = ["time"]
+            right = []
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.modules().collect::<Vec<_>>(), [ModuleId::Time]);
+        assert!(!config.wants(ModuleId::Volume) && !config.wants(ModuleId::Cpu));
+        assert_eq!(config.group_of(ModuleId::Volume), None);
+    }
+
+    #[test]
+    fn quick_settings_hold_no_media_or_extensions() {
+        let config = Config::from_toml(
+            r#"
+            right = ["group:status", "group:media"]
+            [groups.status]
+            members = ["mpris", "volume", "extension:mlq"]
+            [groups.media]
+            members = ["mpris", "extension:mlq"]
+            [[extensions]]
+            name = "mlq"
+            command = ["mlq-cell"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.members(ModuleId::group("status")),
+            [ModuleId::Volume]
+        );
+        // A tabs group shows each member's own popup as a tab, so it may.
+        assert_eq!(
+            config.members(ModuleId::group("media")),
+            [ModuleId::Mpris, ModuleId::extension("mlq")]
+        );
+    }
+
+    #[test]
+    fn a_config_written_for_the_next_event_chip_still_loads() {
+        for value in ["true", "false", "\"yes\""] {
+            let config = Config::from_toml(&format!("next_event = {value}\nheight = 30"))
+                .unwrap_or_else(|error| panic!("next_event = {value}: {error}"));
+            assert!(config.removed_next_event.is_some());
+            assert_eq!(config.height, 30, "the rest of the file still applies");
+        }
+        assert!(
+            Config::from_toml("height = 30")
+                .unwrap()
+                .removed_next_event
+                .is_none()
+        );
+        // Any other unknown key is still a mistake worth refusing.
+        assert!(Config::parse("next_events = true").is_err());
     }
 
     #[test]

@@ -1,10 +1,8 @@
 //! Date, with a real calendar in its popup instead of a pango tooltip.
 //!
 //! Events come from GNOME Calendar's Evolution Data Server calendars through
-//! the `cosmicbar-calendar` worker (see [`agenda`]). It runs while the popup is
-//! open and, only when `next_event` is set, all the time for the bar's
-//! next-event chip; with it unset nothing calendar-related runs in the
-//! background.
+//! the `cosmicbar-calendar` worker (see [`agenda`]). It runs only while the
+//! popup is open: nothing calendar-related runs in the background.
 
 mod agenda;
 
@@ -31,8 +29,6 @@ pub const ISLAND: Island = Island::Join;
 
 /// nf-md-calendar-month
 const ICON: &str = "\u{f0e17}";
-/// nf-md-calendar-clock
-const NEXT_ICON: &str = "\u{f00f0}";
 
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -71,39 +67,31 @@ pub struct State {
     follows_visible_day: bool,
     copied: Option<Date>,
     error: Option<String>,
-    /// Config `next_event`: keep the worker running for the bar's chip.
-    next_event: bool,
     /// This module's popup is on screen.
     open: bool,
     today: Date,
     /// The bar's time zone, read once per tick, and its IANA name, which the
-    /// worker places days in. Every day boundary the popup and chip draw uses
-    /// this one zone, so they agree with the snapshot they read.
+    /// worker places days in. Every day boundary the popup draws uses this
+    /// one zone, so it agrees with the snapshot it reads.
     tz: TimeZone,
     zone: String,
     /// Pipe to the running worker stream, if one is running.
     requests: Option<Requests>,
     /// Latest answer from the running worker.
     agenda: Option<Arc<Snapshot>>,
-    /// Why the worker is restarting. The last answer stays for the chip: a
-    /// backend restart should not blank the bar.
+    /// Why the worker is restarting. The last answer stays: a backend
+    /// restart should not blank an open agenda.
     failure: Option<String>,
-    /// The cell's text and the chip's title and countdown, rebuilt when the
-    /// clock ticks or an answer arrives rather than on every frame the bar
-    /// draws: a hover repaints the bar, and that should not reformat dates
-    /// or rescan the agenda.
+    /// The cell's text, rebuilt when the day changes rather than on every
+    /// frame the bar draws: a hover repaints the bar, and that should not
+    /// reformat the date.
     label: String,
-    chip: Option<(String, String)>,
-    /// The minute `chip` was computed for, so the bar's per-second tick (while
-    /// some other module shows seconds) does not rescan the agenda.
-    chip_minute: i64,
 }
 
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("State")
             .field("calendar", &self.calendar)
-            .field("next_event", &self.next_event)
             .field("open", &self.open)
             .field("connected", &self.requests.is_some())
             .finish_non_exhaustive()
@@ -125,7 +113,6 @@ impl State {
             follows_visible_day: true,
             copied: None,
             error: None,
-            next_event: false,
             open: false,
             today,
             tz: now.time_zone().clone(),
@@ -134,8 +121,6 @@ impl State {
             agenda: None,
             failure: None,
             label: now.strftime("%m-%d").to_string(),
-            chip: None,
-            chip_minute: i64::MIN,
         }
     }
 
@@ -162,34 +147,9 @@ impl State {
         if moved {
             self.request();
         }
-        let now = now.timestamp().as_second();
-        if now.div_euclid(60) != self.chip_minute {
-            self.update_chip(now);
-        }
     }
 
-    /// Recompute the chip for `now`, in Unix seconds.
-    fn update_chip(&mut self, now: i64) {
-        self.chip_minute = now.div_euclid(60);
-        self.chip = match self.snapshot_for(self.today) {
-            Some(snapshot) if self.next_event => snapshot
-                .next(now)
-                .map(|(event, next)| (elide(&event.title, CHIP_TITLE_LIMIT), countdown(next))),
-            _ => None,
-        };
-    }
-
-    /// Config `next_event`. Off, the worker runs only while the popup is open.
-    pub(crate) fn set_next_event(&mut self, enabled: bool) {
-        self.next_event = enabled;
-        self.request();
-        if !enabled && !self.open {
-            self.release();
-        }
-        self.update_chip(jiff::Timestamp::now().as_second());
-    }
-
-    /// The worker stops when nothing on screen wants it. What it said goes
+    /// The worker stops when the popup closes. What it said goes
     /// too, so reopening shows "loading" rather than hours-old events.
     fn release(&mut self) {
         self.requests = None;
@@ -202,28 +162,23 @@ impl State {
         if self.open != open {
             self.open = open;
             self.request();
-            if !open && !self.next_event {
+            if !open {
                 self.release();
             }
         }
     }
 
-    /// What the worker should be watching: the popup's grid, plus one more day
-    /// for the "tomorrow" summary, while it is open, and today and tomorrow for
-    /// the chip, whose hour ahead can cross midnight.
+    /// What the worker should be watching while the popup is open: its grid,
+    /// plus one more day for the "tomorrow" summary.
     fn want(&self) -> Option<Want> {
-        let mut ranges = Vec::with_capacity(2);
-        if self.open {
-            let (first, weeks) = month_grid(self.calendar.visible);
-            let days = i64::try_from(weeks * 7 + 1).unwrap_or(43);
-            ranges.push((first, first.checked_add(days.days()).ok()?));
+        if !self.open {
+            return None;
         }
-        if self.next_event {
-            ranges.push((self.today, self.today.checked_add(2.days()).ok()?));
-        }
-        (!ranges.is_empty()).then(|| Want {
+        let (first, weeks) = month_grid(self.calendar.visible);
+        let days = i64::try_from(weeks * 7 + 1).unwrap_or(43);
+        Some(Want {
             zone: self.zone.clone(),
-            ranges,
+            ranges: vec![(first, first.checked_add(days.days()).ok()?)],
         })
     }
 
@@ -246,7 +201,7 @@ impl State {
     pub fn subscription(&self, open: bool) -> Subscription<Message> {
         // Without a named zone the worker cannot place days; the popup says so
         // instead of restarting a worker that can only fail.
-        if (open || self.next_event) && !self.zone.is_empty() {
+        if open && !self.zone.is_empty() {
             Subscription::run(agenda_stream)
         } else {
             Subscription::none()
@@ -271,7 +226,6 @@ impl State {
                     }
                     Update::Failed(error) => self.failure = Some(error),
                 }
-                self.update_chip(jiff::Timestamp::now().as_second());
                 Task::none()
             }
             Event::PrevMonth => {
@@ -330,30 +284,6 @@ impl State {
         self.agenda
             .as_deref()
             .filter(|snapshot| snapshot.want.zone == self.zone && snapshot.want.covers(day))
-    }
-
-    /// The bar's next-event chip: the event starting within the hour, or the
-    /// one running now. Drawn after the cells of this module's island, so it
-    /// follows the time when date and time are joined.
-    pub fn accessory(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
-        let (title, countdown) = self.chip.as_ref()?;
-        Some(
-            widget::Row::new()
-                .push(crate::theme::label(
-                    NEXT_ICON,
-                    title.as_str(),
-                    ctx.font_size,
-                    cosmic::theme::Text::Default,
-                ))
-                .push(
-                    crate::theme::text(countdown.as_str())
-                        .size(ctx.font_size)
-                        .class(cosmic::theme::Text::Color(ctx.palette.muted())),
-                )
-                .spacing(crate::theme::GLYPH_GAP)
-                .align_y(Alignment::Center)
-                .into(),
-        )
     }
 
     fn move_month(&mut self, months: i64) {
@@ -559,7 +489,8 @@ impl State {
                 count = Some(events.len());
                 let now_secs = now.timestamp().as_second();
                 let is_today = selected == today;
-                // The badge goes on the event the bar's chip would show.
+                // The badge goes on the next event: the one starting within
+                // the hour, or else the one running now.
                 let next = is_today.then(|| snapshot.next(now_secs)).flatten();
                 // Today's now-line sits after everything already started, once
                 // there is a timed event for it to be between.
@@ -627,8 +558,8 @@ impl State {
     }
 }
 
-/// One worker stream for as long as the popup is open, or for as long as the
-/// bar runs with `next_event` set. Dropping it kills the worker.
+/// One worker stream for as long as the popup is open. Dropping it kills the
+/// worker.
 fn agenda_stream() -> impl Stream<Item = Message> + use<> {
     agenda::watch().map(|update| event_message(Event::Agenda(AgendaUpdate(update))))
 }
@@ -796,7 +727,7 @@ fn duration(seconds: i64) -> String {
     }
 }
 
-/// The countdown on the chip and the agenda's tag.
+/// The countdown on the agenda's tag.
 fn countdown(next: Next) -> String {
     match next {
         Next::In(0) | Next::Ongoing => "now".to_owned(),
@@ -841,20 +772,6 @@ fn day_summary(label: &str, events: &[&Entry], day: Date, zone: &TimeZone) -> St
     }
 }
 
-/// At most `limit` characters, the last of them an ellipsis when cut. The bar
-/// has a budget for a chip; an event title does not.
-fn elide(text: &str, limit: usize) -> String {
-    match text.char_indices().nth(limit) {
-        Some(_) => {
-            let mut kept: String = text.chars().take(limit.saturating_sub(1)).collect();
-            kept.truncate(kept.trim_end().len());
-            kept.push('…');
-            kept
-        }
-        None => text.to_owned(),
-    }
-}
-
 /// IANA name of a zone, or empty for one without (a bare offset), which the
 /// worker reports as an unknown zone instead of guessing.
 fn zone_name(zone: &TimeZone) -> String {
@@ -872,8 +789,6 @@ const NOW_DOT: f32 = 7.0;
 /// Calendars marked under one day of the grid, as dots.
 const MAX_DOTS: usize = 3;
 const DOT_SIZE: f32 = 3.0;
-/// Characters of an event title on the bar's chip.
-const CHIP_TITLE_LIMIT: usize = 24;
 const DAY_RADIUS: f32 = 7.0;
 const CALENDAR_APP: &str = "gnome-calendar";
 
@@ -1104,20 +1019,11 @@ mod tests {
     }
 
     #[test]
-    fn nothing_runs_while_shut_unless_the_chip_is_on() {
+    fn nothing_runs_while_the_popup_is_shut() {
         let mut state = state_at(Date::new(2026, 11, 30).unwrap());
         assert!(state.want().is_none());
-
-        state.set_next_event(true);
-        let want = state.want().unwrap();
-        assert_eq!(want.zone, ZONE);
-        assert_eq!(
-            want.ranges,
-            [(
-                Date::new(2026, 11, 30).unwrap(),
-                Date::new(2026, 12, 2).unwrap()
-            )]
-        );
+        state.set_open(true);
+        assert_eq!(state.want().unwrap().zone, ZONE);
     }
 
     #[test]
@@ -1126,7 +1032,7 @@ mod tests {
         let mut wants = connected(&mut state);
         assert!(
             !wants.has_changed().unwrap(),
-            "shut and chip off: no request"
+            "shut: no request"
         );
 
         state.set_open(true);
@@ -1149,76 +1055,31 @@ mod tests {
         let december = wants.borrow_and_update().clone().unwrap();
         assert_eq!(december.ranges[0].0, Date::new(2026, 11, 30).unwrap());
 
-        // Closing with the chip off drops the worker and what it said.
+        // Closing drops the worker and what it said.
         state.set_open(false);
         assert!(wants.has_changed().is_err(), "request channel released");
         assert!(state.agenda.is_none());
     }
 
     #[test]
-    fn turning_the_chip_off_while_shut_releases_the_worker() {
+    fn midnight_moves_an_open_grid_into_the_new_month() {
         let mut state = state_at(Date::new(2026, 11, 30).unwrap());
-        state.set_next_event(true);
-        let wants = connected(&mut state);
-        state.set_next_event(false);
-        assert!(wants.has_changed().is_err(), "request channel released");
-        assert!(state.agenda.is_none() && state.chip.is_none());
-    }
-
-    #[test]
-    fn midnight_moves_the_chip_window() {
-        let mut state = state_at(Date::new(2026, 11, 30).unwrap());
-        state.set_next_event(true);
+        state.set_open(true);
         let mut wants = connected(&mut state);
         wants.borrow_and_update();
 
         state.sync_today(&noon(Date::new(2026, 11, 30).unwrap()));
         assert!(!wants.has_changed().unwrap(), "same day, no request");
         state.sync_today(&noon(Date::new(2026, 12, 1).unwrap()));
+        // December 2026 starts on a Tuesday: five weeks from Nov 30 to Jan 3,
+        // plus the day after.
         assert_eq!(
             wants.borrow_and_update().clone().unwrap().ranges,
             [(
-                Date::new(2026, 12, 1).unwrap(),
-                Date::new(2026, 12, 3).unwrap()
+                Date::new(2026, 11, 30).unwrap(),
+                Date::new(2027, 1, 5).unwrap()
             )]
         );
-    }
-
-    #[test]
-    fn the_chip_follows_the_clock_between_frames() {
-        let day = Date::new(2026, 11, 30).unwrap();
-        let mut state = state_at(day);
-        state.set_next_event(true);
-        drop(connected(&mut state));
-        let snapshot: Snapshot = serde_json::from_value(serde_json::json!({
-            "zone": ZONE,
-            "ranges": [["2026-11-30", "2026-12-02"]],
-            "calendars": [{"name": "Work"}],
-            "events": [{
-                "title": "standup", "start": stamp(day, 12, 40), "end": stamp(day, 12, 55),
-                "all_day": false, "calendar": 0,
-            }],
-        }))
-        .unwrap();
-        drop(
-            state.update(Event::Agenda(AgendaUpdate(Update::Snapshot(Arc::new(
-                snapshot,
-            ))))),
-        );
-
-        let at = |hour, minute| day.at(hour, minute, 0, 0).in_tz(ZONE).unwrap();
-        state.sync_today(&at(11, 30));
-        assert_eq!(state.chip, None, "more than an hour away");
-        state.sync_today(&at(12, 26));
-        assert_eq!(state.chip, Some(("standup".into(), "14m".into())));
-        state.sync_today(&at(12, 50));
-        assert_eq!(state.chip, Some(("standup".into(), "now".into())));
-        state.sync_today(&at(12, 55));
-        assert_eq!(state.chip, None, "over");
-
-        state.set_next_event(false);
-        state.sync_today(&at(12, 40));
-        assert_eq!(state.chip, None, "the chip is opt-in");
     }
 
     #[test]
@@ -1288,13 +1149,6 @@ mod tests {
             day_summary("tomorrow", &[], day, &zone),
             "tomorrow: no events"
         );
-    }
-
-    #[test]
-    fn chip_titles_are_cut_with_an_ellipsis() {
-        assert_eq!(elide("standup", 24), "standup");
-        assert_eq!(elide("quarterly planning review", 12), "quarterly p…");
-        assert_eq!(elide("日本語のイベント名です", 5), "日本語の…");
     }
 
     #[test]

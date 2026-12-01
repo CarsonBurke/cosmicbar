@@ -402,6 +402,12 @@ macro_rules! modules {
                         .collect();
                     dismissed = gone.into_iter().map(|id| self.dismissed(id)).collect();
                     new.into_iter().for_each(|id| self.opened(id));
+                    // Lists disclosed in a popup belong to it: the next one
+                    // opens folded, whichever member it opens on. Moving
+                    // between members of one group keeps them.
+                    if before.map(|open| open.id) != open.map(|open| open.id) {
+                        self.volume.collapse();
+                    }
                     let table = self.group.table(open);
                     self.cpu.set_table(table);
                     self.memory.set_table(table);
@@ -577,7 +583,7 @@ impl Modules {
             ModuleId::Network => self.network.update(network::Event::Closed),
             ModuleId::Taskbar => self.taskbar.update(taskbar::Event::Dismissed),
             ModuleId::Workspaces => self.workspaces.update(workspaces::Event::Dismissed),
-            // The calendar narrows its watch back to what the chip needs.
+            // Nothing calendar-related runs while the popup is shut.
             ModuleId::Date => {
                 self.date.set_open(false);
                 Task::none()
@@ -610,7 +616,6 @@ impl Modules {
             config.workspace_title,
         );
         self.taskbar.configure(needs, taskbar);
-        self.date.set_next_event(config.next_event);
         self.group.configure(config);
     }
 
@@ -635,16 +640,6 @@ impl Modules {
             ModuleId::Tray => tray::popup_shown(true),
             ModuleId::Launcher => self.launcher.opened(),
             _ => {}
-        }
-    }
-
-    /// A cell a module adds at the end of its island, after its neighbours:
-    /// the date's next-event chip follows the time it is joined to. Clicking
-    /// it opens the module's own popup.
-    pub fn accessory(&self, id: ModuleId, ctx: &Ctx) -> Option<Element<'_, Message>> {
-        match id {
-            ModuleId::Date => self.date.accessory(ctx),
-            _ => None,
         }
     }
 

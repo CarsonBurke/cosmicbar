@@ -188,6 +188,13 @@ pub enum Event {
     /// the default, so a right-click on it cannot name an index.
     MuteDefault,
     SetDefault(Kind, String),
+    /// The quick settings' device chip beside a slider: show or hide the
+    /// devices that slider could point at instead.
+    Disclose(Kind),
+    /// A device was picked from `Kind`'s list, from the keyboard when a
+    /// control had keyboard focus at the time: fold the list away and, for
+    /// the keyboard, hand focus back to the chip that opened it.
+    Picked(Kind, bool),
     /// A command reached the pulse thread; the daemon's own event carries the
     /// resulting state, so there is nothing to apply here.
     Sent,
@@ -214,6 +221,36 @@ pub struct State {
     /// Fractional wheel travel not yet worth a step.
     wheel: f32,
     error: Option<String>,
+    /// Which quick-settings sliders have their device list open under them.
+    /// Popup state: collapsed again whenever the popup closes.
+    disclosed: Disclosed,
+}
+
+/// The output's and the input's device lists in the quick settings, each
+/// open or not on its own: opening one does not move the other's slider out
+/// from under the pointer, or the keyboard focus off its chip.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Disclosed {
+    sink: bool,
+    source: bool,
+}
+
+impl Disclosed {
+    fn get(self, kind: Kind) -> bool {
+        match kind {
+            Kind::Sink => self.sink,
+            Kind::Source => self.source,
+            Kind::Stream => false,
+        }
+    }
+
+    fn set(&mut self, kind: Kind, open: bool) {
+        match kind {
+            Kind::Sink => self.sink = open,
+            Kind::Source => self.source = open,
+            Kind::Stream => {}
+        }
+    }
 }
 
 impl State {
@@ -325,7 +362,41 @@ impl State {
                 }),
                 None => Task::none(),
             },
-            Event::SetDefault(kind, name) => send(Command::Default { kind, name }),
+            // A pick from a disclosed list is the list's answer: it folds
+            // away, and the chip above it names the new device. Whether the
+            // pick came from the keyboard is read off the popup before the
+            // list folds, while the row that was pressed still holds the
+            // focus a keyboard press leaves on it (a click leaves none).
+            Event::SetDefault(kind, name) => {
+                let picked = match self.disclosed.get(kind) {
+                    true => cosmic::iced::advanced::widget::operate(
+                        cosmic::iced::advanced::widget::operation::focusable::count(),
+                    )
+                    .map(move |count| {
+                        cosmic::Action::App(event_message(Event::Picked(
+                            kind,
+                            count.focused.is_some(),
+                        )))
+                    }),
+                    false => Task::none(),
+                };
+                Task::batch([send(Command::Default { kind, name }), picked])
+            }
+            Event::Picked(kind, keyboard) => {
+                self.disclosed.set(kind, false);
+                match keyboard {
+                    true => cosmic::iced::advanced::widget::operate(
+                        cosmic::iced::advanced::widget::operation::focusable::focus(
+                            chip_id(kind).clone(),
+                        ),
+                    ),
+                    false => Task::none(),
+                }
+            }
+            Event::Disclose(kind) => {
+                self.disclosed.set(kind, !self.disclosed.get(kind));
+                Task::none()
+            }
             Event::Sent => {
                 self.error = None;
                 Task::none()
@@ -442,7 +513,7 @@ impl State {
             if self.sinks.len() > 1 {
                 card = card.block(switch_block(
                     ctx,
-                    "switch to",
+                    Some("switch to"),
                     Kind::Sink,
                     sink,
                     &self.sinks,
@@ -478,7 +549,7 @@ impl State {
             if self.sources.len() > 1 {
                 card = card.block(switch_block(
                     ctx,
-                    "switch to",
+                    Some("switch to"),
                     Kind::Source,
                     source,
                     &self.sources,
@@ -490,67 +561,72 @@ impl State {
     }
 
     /// Output and input as the quick settings show them: one slider each with
-    /// its mute toggle and level, and the device's name, which opens `more`:
-    /// the rest of this popup, below the sliders.
-    pub fn levels(&self, ctx: &Ctx, more: Message) -> Vec<Element<'_, Message>> {
+    /// its mute toggle and level, and the device's name. With more than one
+    /// device of that kind the name is a disclosure: pressing it lists the
+    /// others under the slider, and pressing it again folds them away.
+    ///
+    /// Each kind is one column whose first child is the slider's row, so
+    /// opening a list grows the column below the row and leaves the chip
+    /// where it was in the widget tree: a chip pressed from the keyboard
+    /// keeps its focus. What is playing stays in the volume's own popup;
+    /// quick settings are the system's levels, not its media.
+    pub fn levels(&self, ctx: &Ctx) -> Vec<Element<'_, Message>> {
         if !self.connected {
             return Vec::new();
         }
-        [(Kind::Sink, self.sink()), (Kind::Source, self.source())]
-            .into_iter()
-            .filter_map(|(kind, device)| {
-                let device = device?;
-                let pct = self.shown(kind, device.index, device.pct);
-                Some(
-                    widget::Row::new()
-                        .push(self.slider_row(ctx, kind, device.index, pct, device.mute, true))
-                        .push(crate::theme::text_fixed(
-                            pct.to_string(),
-                            "100",
-                            ctx.small(),
-                            cosmic::theme::Text::Color(ctx.palette.muted()),
-                        ))
-                        .push(popup::chip(
-                            popup::elide(&device.description, DEVICE_CHIP),
-                            Chip::Plain,
-                            ctx,
-                            Some(more.clone()),
-                        ))
-                        .spacing(popup::GAP)
-                        .align_y(Alignment::Center)
-                        .into(),
-                )
-            })
-            .collect()
+        let mut levels: Vec<Element<'_, Message>> = [
+            (Kind::Sink, self.sink(), &self.sinks),
+            (Kind::Source, self.source(), &self.sources),
+        ]
+        .into_iter()
+        .filter_map(|(kind, device, all)| {
+            let device = device?;
+            let pct = self.shown(kind, device.index, device.pct);
+            let name = popup::elide(&device.description, DEVICE_CHIP);
+            let switchable = all.len() > 1;
+            let open = switchable && self.disclosed.get(kind);
+            let name: Element<'_, Message> = match switchable {
+                true => popup::disclosure(
+                    name,
+                    open,
+                    chip_id(kind).clone(),
+                    ctx,
+                    event_message(Event::Disclose(kind)),
+                ),
+                // Nothing to switch to: a name, not a control.
+                false => popup::detail(name, ctx).into(),
+            };
+            let row = widget::Row::new()
+                .push(self.slider_row(ctx, kind, device.index, pct, device.mute, true))
+                .push(crate::theme::text_fixed(
+                    pct.to_string(),
+                    "100",
+                    ctx.small(),
+                    cosmic::theme::Text::Color(ctx.palette.muted()),
+                ))
+                .push(name)
+                .spacing(popup::GAP)
+                .align_y(Alignment::Center);
+            Some(
+                popup::column()
+                    .push(row)
+                    .push_maybe(open.then(|| switch_block(ctx, None, kind, device, all)))
+                    .into(),
+            )
+        })
+        .collect();
+        levels.extend(self.error_line(ctx));
+        levels
     }
 
-    /// What the popup holds besides the two levels: which device each goes
-    /// to, and what is playing. The quick settings' expanded section.
-    pub fn mixer(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
-        if !self.connected {
-            return None;
-        }
-        let mut card = Card::new();
-        // No output and input sections above these here, so each list says
-        // which kind of device it holds.
-        for (heading, kind, current, all) in [
-            ("switch output to", Kind::Sink, self.sink(), &self.sinks),
-            ("switch input to", Kind::Source, self.source(), &self.sources),
-        ] {
-            if let Some(current) = current.filter(|_| all.len() > 1) {
-                card = card.block(switch_block(ctx, heading, kind, current, all));
-            }
-        }
-        if self.streams.iter().all(|stream| stream.corked) {
-            card = card.block(popup::detail("nothing is playing", ctx));
-        }
-        Some(self.playing(card, ctx).build())
+    /// Popup state that must not outlive the popup: the disclosed lists.
+    pub fn collapse(&mut self) {
+        self.disclosed = Disclosed::default();
     }
 
     /// The streams that are playing, each with its own level, and the last
-    /// error, closing `card`.
+    /// error, closing the volume popup's `card`.
     fn playing<'a>(&'a self, mut card: Card<'a>, ctx: &Ctx) -> Card<'a> {
-        let palette = ctx.palette;
         let live: Vec<&AppStream> = self.streams.iter().filter(|s| !s.corked).collect();
         if !live.is_empty() {
             let mut list = popup::column().push(popup::section("playing", ctx));
@@ -573,9 +649,16 @@ impl State {
             // the bar's, so this is the block that scrolls.
             card = card.list(list);
         }
-        card.maybe(self.error.as_ref().map(|error| {
-            popup::detail(error.as_str(), ctx).class(cosmic::theme::Text::Color(palette.red))
-        }))
+        card.maybe(self.error_line(ctx))
+    }
+
+    /// The last command the audio server refused, if it still stands.
+    fn error_line(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
+        self.error.as_ref().map(|error| {
+            popup::detail(error.as_str(), ctx)
+                .class(cosmic::theme::Text::Color(ctx.palette.red))
+                .into()
+        })
     }
 
     fn slider_row<'a>(
@@ -696,6 +779,18 @@ impl State {
     }
 }
 
+/// The quick settings' device chip of `kind`, by id, so a keyboard pick from
+/// its list can put focus back on it once the list has folded away.
+fn chip_id(kind: Kind) -> &'static widget::Id {
+    static SINK: LazyLock<widget::Id> = LazyLock::new(|| widget::Id::new("volume-sink-chip"));
+    static SOURCE: LazyLock<widget::Id> =
+        LazyLock::new(|| widget::Id::new("volume-source-chip"));
+    match kind {
+        Kind::Source => &SOURCE,
+        Kind::Sink | Kind::Stream => &SINK,
+    }
+}
+
 /// Wrap a module event for the bar's message type.
 fn event_message(event: Event) -> Message {
     Message::Module(ModuleEvent::Volume(event))
@@ -721,14 +816,18 @@ fn stream_at(streams: &[AppStream], index: u32) -> Option<&AppStream> {
 
 /// The devices of one kind the bar could point at instead. They are a menu, so
 /// they are rows: a line that answers a click has to say so before the click.
+///
+/// `heading` names the list where nothing above it does; a list disclosed
+/// under its own device's chip needs none.
 fn switch_block<'a>(
     ctx: &Ctx,
-    heading: &'static str,
+    heading: Option<&'static str>,
     kind: Kind,
     current: &'a Device,
     all: &'a [Device],
 ) -> Element<'a, Message> {
-    let mut block = popup::column().push(popup::section(heading, ctx));
+    let mut block =
+        popup::column().push_maybe(heading.map(|heading| popup::section(heading, ctx)));
     for device in all.iter().filter(|device| device.index != current.index) {
         block = block.push(popup::row(
             popup::split(
@@ -1419,5 +1518,49 @@ mod regression_tests {
             state.error.as_deref(),
             Some("Audio server refused the volume change")
         );
+    }
+
+    #[test]
+    fn a_device_chip_discloses_its_own_list_and_presses_again_to_fold_it() {
+        let mut state = State::default();
+        assert_eq!(state.disclosed, Disclosed::default(), "collapsed by default");
+        drop(state.update(Event::Disclose(Kind::Sink)));
+        assert!(state.disclosed.get(Kind::Sink));
+        // The input's list opens on its own, leaving the output's as it was.
+        drop(state.update(Event::Disclose(Kind::Source)));
+        assert!(state.disclosed.get(Kind::Sink) && state.disclosed.get(Kind::Source));
+        drop(state.update(Event::Disclose(Kind::Sink)));
+        assert!(!state.disclosed.get(Kind::Sink) && state.disclosed.get(Kind::Source));
+        // A pick folds its own list, from the pointer or the keyboard.
+        drop(state.update(Event::Picked(Kind::Source, false)));
+        assert!(!state.disclosed.get(Kind::Source));
+        drop(state.update(Event::Disclose(Kind::Sink)));
+        drop(state.update(Event::Picked(Kind::Sink, true)));
+        assert!(!state.disclosed.get(Kind::Sink));
+        // Streams have no list to disclose.
+        drop(state.update(Event::Disclose(Kind::Stream)));
+        assert!(!state.disclosed.get(Kind::Stream));
+    }
+
+    #[test]
+    fn disclosed_lists_fold_when_the_popup_closes_but_not_between_members() {
+        use crate::modules::{ModuleId, Open};
+        let mut modules = crate::modules::Modules::default();
+        let status = ModuleId::group("status");
+        drop(modules.set_popup(Some(Open::from(status))));
+        drop(modules.volume.update(Event::Disclose(Kind::Source)));
+        drop(modules.set_popup(Some(Open {
+            id: status,
+            expanded: Some(ModuleId::Network),
+        })));
+        assert!(modules.volume.disclosed.get(Kind::Source), "same popup");
+        drop(modules.set_popup(None));
+        assert_eq!(modules.volume.disclosed, Disclosed::default());
+
+        // Opening another popup straight from this one folds them too.
+        drop(modules.set_popup(Some(Open::from(status))));
+        drop(modules.volume.update(Event::Disclose(Kind::Sink)));
+        drop(modules.set_popup(Some(Open::from(ModuleId::Date))));
+        assert_eq!(modules.volume.disclosed, Disclosed::default());
     }
 }

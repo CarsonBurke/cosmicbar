@@ -45,6 +45,9 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::Subscription;
 
+/// Config and control name of [`ModuleId::Overflow`].
+const OVERFLOW: &str = "overflow";
+
 /// Horizontal padding inside an island, in logical pixels.
 pub const ISLAND_PADDING: f32 = 10.0;
 
@@ -150,6 +153,9 @@ macro_rules! modules {
             /// A module whose cell and popup come from another process. The
             /// payload identifies its config name; see [`ModuleId::extension`].
             Extension(u32),
+            /// The `⋯` cell that holds what a narrow bar folds away. Drawn by
+            /// the bar itself, not a module; see [`crate::overflow`].
+            Overflow,
         }
 
         impl ModuleId {
@@ -162,7 +168,7 @@ macro_rules! modules {
             /// named by the config, so there is no fixed set to index into.
             pub fn bit(self) -> Option<u32> {
                 match self {
-                    Self::Extension(_) => None,
+                    Self::Extension(_) | Self::Overflow => None,
                     id => Self::ALL.iter().position(|other| *other == id).map(|at| at as u32),
                 }
             }
@@ -176,6 +182,7 @@ macro_rules! modules {
                     Self::Extension(index) => {
                         std::borrow::Cow::Owned(format!("extension:{}", interned(index)))
                     }
+                    Self::Overflow => std::borrow::Cow::Borrowed(OVERFLOW),
                 }
             }
 
@@ -191,6 +198,9 @@ macro_rules! modules {
                     // with no entry simply draws nothing.
                     return (!rest.is_empty()).then(|| Self::extension(rest));
                 }
+                if name == OVERFLOW {
+                    return Some(Self::Overflow);
+                }
                 Self::ALL.iter().copied().find(|id| id.name() == name)
             }
 
@@ -202,6 +212,9 @@ macro_rules! modules {
                 if let Some(rest) = name.strip_prefix("extension:") {
                     return interned_index(rest).map(Self::Extension);
                 }
+                if name == OVERFLOW {
+                    return Some(Self::Overflow);
+                }
                 Self::ALL.iter().copied().find(|id| id.name() == name)
             }
 
@@ -210,6 +223,7 @@ macro_rules! modules {
                 match self {
                     $(Self::$variant => $module::ISLAND,)*
                     Self::Extension(_) => extension::ISLAND,
+                    Self::Overflow => Island::Start,
                 }
             }
         }
@@ -353,6 +367,7 @@ macro_rules! modules {
                     ModuleId::Extension(index) => {
                         self.extensions.get(&index)?.view(ctx)
                     }
+                    ModuleId::Overflow => None,
                 }
             }
 
@@ -363,6 +378,7 @@ macro_rules! modules {
                 match id {
                     $(ModuleId::$variant => self.$module.popup(ctx),)*
                     ModuleId::Extension(index) => self.extensions.get(&index)?.popup(ctx),
+                    ModuleId::Overflow => None,
                 }
             }
 
@@ -374,6 +390,7 @@ macro_rules! modules {
                         .extensions
                         .get(&index)
                         .is_some_and(extension::State::has_popup),
+                    ModuleId::Overflow => false,
                 }
             }
 

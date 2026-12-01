@@ -3,8 +3,11 @@
 //! Each region has its own horizontal scroll viewport. If content cannot fit,
 //! large regions share a width cap while small regions keep their natural size;
 //! scrolling reveals the rest without painting or clicking into a neighbour.
+//!
+//! Scrolling is the last resort: given a [`Fold`], the widget first decides
+//! which cells a narrow bar should fold away (see [`crate::overflow`]).
 
-use cosmic::iced::advanced::widget::{Operation, Tree};
+use cosmic::iced::advanced::widget::{Operation, Tree, tree};
 use cosmic::iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
 use cosmic::iced::widget::scrollable::{Direction, Scrollbar};
 use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector};
@@ -13,10 +16,37 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::bar::Message;
+use crate::overflow::{Fold, Sent};
 
-const GAP: f32 = 6.0;
+/// Between two regions.
+pub const GAP: f32 = 6.0;
+/// Between two islands of one region.
+pub const ISLAND_GAP: f32 = 6.0;
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn regions<'a>(content: [Element<'a, Message>; 3], height: f32) -> Element<'a, Message> {
+    build(content, height, None)
+}
+
+/// [`regions`], folding cells away before it scrolls. `fold` carries the
+/// cells to measure and where to send a new plan.
+pub fn folding<'a>(
+    content: [Element<'a, Message>; 3],
+    height: f32,
+    fold: Fold<'a>,
+) -> Element<'a, Message> {
+    build(content, height, Some(fold))
+}
+
+fn build<'a>(
+    content: [Element<'a, Message>; 3],
+    height: f32,
+    mut fold: Option<Fold<'a>>,
+) -> Element<'a, Message> {
+    let hidden = fold
+        .as_mut()
+        .map(|fold| std::mem::take(&mut fold.hidden))
+        .unwrap_or_default();
     let captures: [Rc<Cell<bool>>; 3] = std::array::from_fn(|_| Rc::new(Cell::new(false)));
     Element::new(Regions {
         children: content
@@ -42,16 +72,20 @@ pub fn regions<'a>(content: [Element<'a, Message>; 3], height: f32) -> Element<'
                 }
                 .into()
             })
+            .chain(hidden)
             .collect(),
         height,
         captures,
+        fold,
     })
 }
 
 struct Regions<'a> {
+    /// The three regions, then the cells only measured: see [`Fold::hidden`].
     children: Vec<Element<'a, Message>>,
     height: f32,
     captures: [Rc<Cell<bool>>; 3],
+    fold: Option<Fold<'a>>,
 }
 
 // The pinned Scrollable captures a wheel when it initializes its transaction,
@@ -216,6 +250,14 @@ fn placement(width: f32, natural: [f32; 3]) -> Placement {
 }
 
 impl Widget<Message, Theme, Renderer> for Regions<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Sent>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Sent::default())
+    }
+
     fn size(&self) -> Size<Length> {
         Size::new(Length::Fill, Length::Fixed(self.height))
     }
@@ -244,6 +286,24 @@ impl Widget<Message, Theme, Renderer> for Regions<'_> {
             .zip(&mut tree.children)
             .map(|(child, state)| child.as_widget_mut().layout(state, renderer, &measure))
             .collect();
+        // Every cell has just been laid out at its natural width, folded ones
+        // included, so this is the one moment the fold can be decided from
+        // real widths. The constrained pass below may shrink some of them.
+        if let Some(fold) = &self.fold {
+            debug_assert!(
+                {
+                    let shown: Vec<f32> = nodes[..3].iter().map(|node| node.size().width).collect();
+                    let count = shown.iter().filter(|width| **width > 0.0).count();
+                    let measured = shown.iter().sum::<f32>() + GAP * count.saturating_sub(1) as f32;
+                    (fold.required_now() - measured).abs() < 0.5
+                },
+                "the overflow width model disagrees with the laid-out regions"
+            );
+            tree.state
+                .downcast_ref::<Sent>()
+                .offer(fold, fold.decide(size.width));
+        }
+        nodes.truncate(3);
         let natural = std::array::from_fn(|index| nodes[index].size().width);
         let placement = placement(size.width, natural);
         for (index, ((child, state), node)) in self
@@ -433,7 +493,7 @@ impl Widget<Message, Theme, Renderer> for Regions<'_> {
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         overlay::from_children(
-            &mut self.children,
+            &mut self.children[..3],
             tree,
             layout,
             renderer,
@@ -477,6 +537,99 @@ mod tests {
             &mut Shell::new(messages),
             &Rectangle::new(Point::ORIGIN, node.size()),
         );
+    }
+
+    /// The bar's own shape in miniature: each cell probed, the folded ones
+    /// measured off-screen, and the plan sent once, when it changes.
+    #[test]
+    fn layout_measures_every_cell_and_reports_a_changed_fold_once() {
+        use crate::modules::ModuleId;
+        use crate::overflow::{Fold, Reporter, Slot, Spacing};
+        use crate::theme::Island;
+
+        let renderer = Renderer::new(cosmic::iced::Font::DEFAULT, cosmic::iced::Pixels(16.0));
+        let (reporter, mut plans) = Reporter::channel();
+        let surface = cosmic::iced::window::Id::unique();
+        let spacing = Spacing {
+            island: ISLAND_GAP,
+            hairline: 1.0,
+            region: GAP,
+        };
+        // Left: launcher 40. Right: tray 30 and volume 50 as two islands, and
+        // the `⋯` cell (20) measured off-screen: 40 + 6 + 30 + 6 + 50 = 132.
+        let cells = [
+            (0, ModuleId::Launcher, 9, 40.0),
+            (2, ModuleId::Tray, 1, 30.0),
+            (2, ModuleId::Volume, 7, 50.0),
+        ];
+        let build = |current: &'static [ModuleId], width: f32| {
+            let mut fold = Fold::new(current, 4, spacing);
+            fold.report = Some((reporter.clone(), surface));
+            let mut rows: [Vec<Element<'static, Message>>; 3] = Default::default();
+            for (region, id, priority, cell) in cells {
+                let slot = fold
+                    .slot(Slot {
+                        region,
+                        id,
+                        island: Island::Start,
+                        priority,
+                    })
+                    .unwrap();
+                let probe = fold.probe(slot, button(cell, Message::ClosePopup));
+                match current.contains(&id) {
+                    true => fold.hide(probe),
+                    false => rows[region as usize].push(probe),
+                }
+            }
+            let slot = fold
+                .slot(Slot {
+                    region: 2,
+                    id: ModuleId::Overflow,
+                    island: Island::Start,
+                    priority: u8::MAX,
+                })
+                .unwrap();
+            let overflow = fold.probe(slot, button(20.0, Message::ClosePopup));
+            match current.is_empty() {
+                true => fold.hide(overflow),
+                false => rows[2].insert(0, overflow),
+            }
+            let rows =
+                rows.map(|cells| widget::Row::with_children(cells).spacing(ISLAND_GAP).into());
+            let mut content = folding(rows, 24.0, fold);
+            let mut tree = Tree::new(&content);
+            let node = content.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, 24.0)),
+            );
+            // The layout repeats before the bar applies anything, as it does
+            // when another message lands first.
+            let _ = content.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, 24.0)),
+            );
+            node
+        };
+
+        let _ = build(&[], 200.0);
+        assert!(plans.try_recv().is_err(), "a fitting bar sends nothing");
+        let _ = build(&[], 125.0);
+        assert_eq!(plans.try_recv().unwrap(), (surface, vec![ModuleId::Tray]));
+        assert!(plans.try_recv().is_err(), "the same plan goes once");
+        // Folded: 40 + 6 + 20 + 6 + 50 = 122 fits in 125, and the tray is
+        // measured off-screen: not drawn, not in the layout.
+        let node = build(&[ModuleId::Tray], 125.0);
+        assert!(plans.try_recv().is_err());
+        assert_eq!(node.children().len(), 3);
+        assert_eq!(node.children()[2].size().width, 76.0);
+        // Room for the tray but not the slack keeps it folded; with the
+        // slack it comes back.
+        let _ = build(&[ModuleId::Tray], 140.0);
+        assert!(plans.try_recv().is_err());
+        let _ = build(&[ModuleId::Tray], 132.0 + crate::overflow::SLACK);
+        assert_eq!(plans.try_recv().unwrap(), (surface, vec![]));
     }
 
     #[test]

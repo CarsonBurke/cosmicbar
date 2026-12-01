@@ -75,6 +75,9 @@ pub enum Message {
     /// something else repaints. Turning the event into a message is that
     /// something else.
     CursorLeft,
+    /// A bar's layout found that a different set of cells should fold into
+    /// its `⋯` cell; see [`crate::overflow`].
+    Fold(crate::overflow::Update),
 }
 
 impl Message {
@@ -111,6 +114,8 @@ impl Message {
             Self::Tick => "Tick".into(),
             Self::CursorLeft => "CursorLeft".into(),
             Self::PopupKey(_, key) => format!("PopupKey({key:?})"),
+            Self::Fold(crate::overflow::Update::Init(_)) => "Fold(Init)".into(),
+            Self::Fold(crate::overflow::Update::Plan(_, plan)) => format!("Fold({plan:?})"),
         }
     }
 }
@@ -151,6 +156,9 @@ struct BarSurface {
     /// answers otherwise. `scale` has the application's factor folded in, so
     /// it cannot say whether the compositor has spoken yet.
     output_scale: f32,
+    /// Cells folded into the `⋯` cell, in fold order, as the regions widget
+    /// last decided for this bar's width.
+    folded: Vec<ModuleId>,
 }
 
 struct Popup {
@@ -173,6 +181,8 @@ pub struct Bar {
     popup: Option<Popup>,
     tracker: Option<Tracker>,
     rects: HashMap<TrackedRect, Rectangle>,
+    /// Where the bars' layouts send fold plans, once its subscription is up.
+    fold_reporter: Option<crate::overflow::Reporter>,
 }
 
 impl cosmic::Application for Bar {
@@ -195,6 +205,7 @@ impl cosmic::Application for Bar {
                 popup: None,
                 tracker: None,
                 rects: HashMap::new(),
+                fold_reporter: None,
             },
             modules::brightness::State::load_modes(),
         )
@@ -215,6 +226,16 @@ impl cosmic::Application for Bar {
             Message::OutputRemoved(output) => {
                 self.outputs.retain(|(known, _)| *known != output);
                 self.remove_bar(&output)
+            }
+            Message::Fold(crate::overflow::Update::Init(reporter)) => {
+                self.fold_reporter = Some(reporter);
+                Task::none()
+            }
+            Message::Fold(crate::overflow::Update::Plan(surface, plan)) => {
+                if let Some(bar) = self.bars.iter_mut().find(|bar| bar.surface == surface) {
+                    bar.folded = plan;
+                }
+                Task::none()
             }
             Message::Rect(RectangleUpdate::Init(tracker)) => {
                 self.tracker = Some(tracker);
@@ -336,7 +357,7 @@ impl cosmic::Application for Bar {
         let stale = self
             .popup
             .as_ref()
-            .is_some_and(|popup| !self.modules.has_popup(popup.module));
+            .is_some_and(|popup| !self.has_popup(popup.parent, popup.module));
         let task = match stale {
             true => Task::batch([task, self.close_popup()]),
             false => task,
@@ -360,6 +381,7 @@ impl cosmic::Application for Bar {
         subscriptions.push(Config::watch());
 
         subscriptions.push(crate::tracked::subscription());
+        subscriptions.push(crate::overflow::subscription());
 
         subscriptions.push(listen_with(|event, status, id| {
             // Seat state for the popup's sliders, which iced never tells (see
@@ -495,6 +517,7 @@ impl Bar {
             width: None,
             scale: 1.0,
             output_scale: 1.0,
+            folded: Vec::new(),
         });
 
         get_layer_surface(SctkLayerSurfaceSettings {
@@ -592,13 +615,19 @@ impl Bar {
             .popup
             .as_ref()
             .is_some_and(|popup| popup.module == module && popup.parent == parent);
-        if already_open || !self.modules.has_popup(module) {
+        if already_open || !self.has_popup(parent, module) {
             return self.close_popup();
         }
 
+        // A folded cell is not on the bar, and the rectangle it last reported
+        // is where it used to be: its popup hangs from the `⋯` cell instead.
+        let anchor_cell = match self.folded(parent).contains(&module) {
+            true => ModuleId::Overflow,
+            false => module,
+        };
         let anchor = self
             .rects
-            .get(&(parent, module))
+            .get(&(parent, anchor_cell))
             .copied()
             .unwrap_or(Rectangle {
                 x: 0.0,
@@ -653,13 +682,16 @@ impl Bar {
 
     fn view_popup(&self, popup: &Popup) -> Element<'_, Message> {
         let ctx = self.ctx_for(Some(popup.parent));
-        let content = self.modules.popup(popup.module, &ctx);
+        let content = match popup.module {
+            ModuleId::Overflow => self.overflow_popup(popup.parent, &ctx),
+            module => self.modules.popup(module, &ctx),
+        };
         // The two must agree: `has_popup` is what makes the cell clickable and
         // what keeps this surface up, so a module answering `true` and then
         // building nothing would leave an empty card on screen.
         debug_assert_eq!(
             content.is_some(),
-            self.modules.has_popup(popup.module),
+            self.has_popup(popup.parent, popup.module),
             "{}: has_popup disagrees with popup()",
             popup.module.name()
         );
@@ -684,24 +716,123 @@ impl Bar {
         .into()
     }
 
+    /// Whether `id` has a popup to open from `surface`: the `⋯` cell has one
+    /// while that bar folds something, any other cell when its module does.
+    fn has_popup(&self, surface: SurfaceId, id: ModuleId) -> bool {
+        match id {
+            ModuleId::Overflow => !self.folded(surface).is_empty(),
+            id => self.modules.has_popup(id),
+        }
+    }
+
+    /// The cells `surface` has folded into its `⋯` cell.
+    fn folded(&self, surface: SurfaceId) -> &[ModuleId] {
+        self.bars
+            .iter()
+            .find(|bar| bar.surface == surface)
+            .map_or(&[], |bar| &bar.folded)
+    }
+
+    /// The `⋯` popup: each folded cell as it would read on the bar, with its
+    /// name. A row opens that cell's popup, hung from the `⋯` cell, and a
+    /// right-click does the cell's own verb, as on the bar.
+    fn overflow_popup<'a>(&'a self, parent: SurfaceId, ctx: &Ctx) -> Option<Element<'a, Message>> {
+        let folded = self.folded(parent);
+        if folded.is_empty() {
+            return None;
+        }
+        let mut list = crate::popup::column();
+        let mut listed: Vec<ModuleId> = Vec::with_capacity(folded.len());
+        for id in self.config.modules() {
+            if !folded.contains(&id) || listed.contains(&id) {
+                continue;
+            }
+            listed.push(id);
+            let Some(content) = self.modules.view(id, ctx) else {
+                continue;
+            };
+            let line = widget::Row::new()
+                .push(content)
+                .push(widget::space::horizontal().width(Length::Fill))
+                .push(crate::popup::detail(crate::overflow::name(id), ctx))
+                .spacing(crate::popup::ROW_GAP)
+                .align_y(Alignment::Center);
+            let row = crate::popup::row(
+                line,
+                ctx.palette,
+                self.modules
+                    .has_popup(id)
+                    .then_some(Message::Toggle(parent, id)),
+            );
+            list = list.push(match self.modules.right_click(id) {
+                Some(message) => modules::pointer::Pointer::new(row).on_right(message).wrap(),
+                None => row,
+            });
+        }
+        Some(
+            crate::popup::Card::new()
+                .block(crate::popup::section("folded to fit", ctx))
+                .list(list)
+                .build(),
+        )
+    }
+
     fn view_bar(&self, surface: SurfaceId) -> Element<'_, Message> {
         let ctx = self.ctx_for(Some(surface));
         let height = Length::Fixed(self.config.height as f32);
 
+        // One slot per placement, and one for the `⋯` cell.
+        let capacity =
+            self.config.left.len() + self.config.center.len() + self.config.right.len() + 1;
+        let mut fold = crate::overflow::Fold::new(
+            self.folded(surface),
+            capacity,
+            crate::overflow::Spacing {
+                island: crate::regions::ISLAND_GAP,
+                hairline: crate::hairline::width(ctx.scale),
+                region: crate::regions::GAP,
+            },
+        );
+        fold.report = self
+            .fold_reporter
+            .clone()
+            .map(|reporter| (reporter, surface));
+        // The `⋯` cell goes where the config places it, or else at the inner
+        // end of the right region, beside the status cells it mostly holds.
+        let implicit = (!self.config.wants(ModuleId::Overflow)).then_some(ModuleId::Overflow);
+        let regions = [
+            self.region(
+                surface,
+                0,
+                self.config.left.iter().copied(),
+                &ctx,
+                &mut fold,
+            ),
+            self.region(
+                surface,
+                1,
+                self.config.center.iter().copied(),
+                &ctx,
+                &mut fold,
+            ),
+            self.region(
+                surface,
+                2,
+                implicit
+                    .into_iter()
+                    .chain(self.config.right.iter().copied()),
+                &ctx,
+                &mut fold,
+            ),
+        ];
+
         crate::hover::guard(
-            crate::regions::regions(
-                [
-                    self.region(surface, &self.config.left, &ctx),
-                    self.region(surface, &self.config.center, &ctx),
-                    self.region(surface, &self.config.right, &ctx),
-                ],
-                self.config.height as f32,
-            )
-            .apply(widget::container)
-            .class(crate::theme::bar(ctx.palette))
-            .padding([0.0, 8.0])
-            .width(Length::Fill)
-            .height(height),
+            crate::regions::folding(regions, self.config.height as f32, fold)
+                .apply(widget::container)
+                .class(crate::theme::bar(ctx.palette))
+                .padding([0.0, 8.0])
+                .width(Length::Fill)
+                .height(height),
         )
     }
 
@@ -709,47 +840,80 @@ impl Bar {
     /// joins the one its left neighbour opened, in which case the two are welded
     /// into a single rounded pill with a hairline between them — what the waybar
     /// powerline glyphs were imitating.
+    ///
+    /// Every cell is registered with `fold`, and a folded one is built all the
+    /// same and handed to it to be measured instead of placed.
     fn region<'a>(
         &'a self,
         surface: SurfaceId,
-        ids: &'a [ModuleId],
+        region: u8,
+        ids: impl Iterator<Item = ModuleId>,
         ctx: &Ctx,
+        fold: &mut crate::overflow::Fold<'a>,
     ) -> Element<'a, Message> {
         let height = Length::Fixed(self.config.height as f32);
         let mut row = widget::Row::new()
-            .spacing(6)
+            .spacing(crate::regions::ISLAND_GAP)
             .align_y(Alignment::Center)
             .height(height);
 
-        let mut group: Vec<(ModuleId, Element<'a, Message>)> = Vec::new();
+        let mut group: Vec<(ModuleId, usize, Element<'a, Message>)> = Vec::new();
         let mut group_island = None;
 
-        for &id in ids {
-            let Some(content) = self.modules.view(id, ctx) else {
+        for id in ids {
+            let content = match id {
+                // Once only: a second placement would be a second count of
+                // the same cells.
+                ModuleId::Overflow if fold.slots.iter().any(|slot| slot.id == id) => None,
+                ModuleId::Overflow => Some(crate::overflow::cell(fold.current.len(), ctx)),
+                id => self.modules.view(id, ctx),
+            };
+            let Some(content) = content else {
                 continue;
             };
             let island = id.island();
+            let Some(slot) = fold.slot(crate::overflow::Slot {
+                region,
+                id,
+                island,
+                priority: crate::overflow::priority(&self.config, id),
+            }) else {
+                continue;
+            };
+            let shown = match id {
+                ModuleId::Overflow => !fold.current.is_empty(),
+                id => !fold.folded(id),
+            };
+            if !shown {
+                // Padded and wrapped as on the bar, so the width it records is
+                // the width it would take there.
+                let radius = [crate::theme::ISLAND_RADIUS; 4];
+                let cell = self.cell(surface, island.opened(), id, content, radius, ctx);
+                let probe = fold.probe(slot, cell);
+                fold.hide(probe);
+                continue;
+            }
             // A `Join` continues the island to its left; anything else closes it
             // and opens its own. There has to be an island to continue: first in
             // the region, or after a module that paints none, a `Join` opens one
             // rather than losing its background to a neighbour that has none.
-            let joins = island == crate::theme::Island::Join
-                && group_island == Some(crate::theme::Island::Start);
+            let joins = island.joins(group_island);
             if !joins && !group.is_empty() {
                 row = row.push(self.island_group(
                     surface,
                     group_island,
                     std::mem::take(&mut group),
                     ctx,
+                    fold,
                 ));
             }
             if !joins {
                 group_island = Some(island.opened());
             }
-            group.push((id, content));
+            group.push((id, slot, content));
         }
         if !group.is_empty() {
-            row = row.push(self.island_group(surface, group_island, group, ctx));
+            row = row.push(self.island_group(surface, group_island, group, ctx, fold));
         }
 
         row.into()
@@ -759,20 +923,16 @@ impl Bar {
         &'a self,
         surface: SurfaceId,
         island: Option<crate::theme::Island>,
-        members: Vec<(ModuleId, Element<'a, Message>)>,
+        members: Vec<(ModuleId, usize, Element<'a, Message>)>,
         ctx: &Ctx,
+        fold: &crate::overflow::Fold<'a>,
     ) -> Element<'a, Message> {
         let height = Length::Fixed(self.config.height as f32);
         let last = members.len().saturating_sub(1);
-        // What the cells sit on, so a hover lifts away from it instead of
-        // painting one flat colour that vanishes on the lighter roles.
-        let island_bg = island
-            .unwrap_or(crate::theme::Island::Flat)
-            .color(&ctx.palette)
-            .unwrap_or_else(|| ctx.palette.bar_bg());
+        let island = island.unwrap_or(crate::theme::Island::Flat);
         let mut inner = widget::Row::new().align_y(Alignment::Center).height(height);
 
-        for (index, (id, content)) in members.into_iter().enumerate() {
+        for (index, (id, slot, content)) in members.into_iter().enumerate() {
             let radius = match (index == 0, index == last) {
                 (true, true) => [crate::theme::ISLAND_RADIUS; 4],
                 (true, false) => [
@@ -789,70 +949,8 @@ impl Bar {
                 ],
                 (false, false) => [0.0; 4],
             };
-            // A state test, not a build: laying out one bar frame must not
-            // construct the popup contents of every module on the bar.
-            let clickable = self.modules.has_popup(id);
-            // A clickable cell lights up under the pointer, the way the waybar
-            // `:hover` rules did; a passive one is a plain container and stays
-            // inert. The button carries the click, `fill` carries the paint: it
-            // fades between the island colour and the lift instead of swapping
-            // one flat style for another on the frame the pointer arrives.
-            let cell: Element<'a, Message> = if clickable {
-                // The inner container is what centers: a `button` lays its
-                // content out at the top of its bounds, so without this a cell
-                // whose content is shorter than the bar — every icon — sits
-                // high by half the slack.
-                let content = content
-                    .apply(widget::container)
-                    .height(height)
-                    .align_y(Alignment::Center);
-                let button = widget::button::custom(content)
-                    .padding([0.0, modules::ISLAND_PADDING])
-                    .height(height)
-                    .class(crate::theme::cell(ctx.palette.fg(), radius))
-                    .on_press(Message::Toggle(surface, id));
-                crate::fill::fill(
-                    button,
-                    crate::fill::Fill {
-                        base: None,
-                        over: Some(ctx.palette.hover_over(island_bg)),
-                        pressed: Some(ctx.palette.press_over(island_bg)),
-                    },
-                    radius,
-                )
-            } else {
-                content
-                    .apply(widget::container)
-                    .padding([0.0, modules::ISLAND_PADDING])
-                    .height(height)
-                    .align_y(Alignment::Center)
-                    .into()
-            };
-            // Right-click: the module's one obvious verb, done in place. It
-            // wraps *outside* the button, which claims only left presses, so
-            // both buttons keep working on the same cell. A module with no verb
-            // of its own gets its popup, which is how the window list stays
-            // reachable now that the taskbar strip is nothing but items, each
-            // eating its own left click.
-            let on_right = self
-                .modules
-                .right_click(id)
-                .or_else(|| clickable.then(|| Message::Toggle(surface, id)));
-            let cell: Element<'a, Message> = match on_right {
-                Some(message) => modules::pointer::Pointer::new(cell)
-                    .on_right(message)
-                    .wrap(),
-                None => cell,
-            };
-            // Track the visible cell, including its region's scroll translation.
-            // Only a cell that can open a popup is tracked: the rectangle is
-            // read in exactly one place, to anchor that popup, and the tracker
-            // reports changed geometry and the geometry behind a click.
-            let cell: Element<'a, Message> = match (&self.tracker, clickable) {
-                (Some(tracker), true) => tracker.container((surface, id), cell),
-                _ => cell,
-            };
-            inner = inner.push(cell);
+            inner =
+                inner.push(fold.probe(slot, self.cell(surface, island, id, content, radius, ctx)));
             // Joined cells share one pill; the hairline is what still says
             // they are two things. One device pixel, so every seam on the bar
             // is the same weight at a fractional scale.
@@ -868,11 +966,91 @@ impl Bar {
         inner
             .apply(widget::container)
             .height(height)
-            .class(crate::theme::island(
-                ctx.palette,
-                island.unwrap_or(crate::theme::Island::Flat),
-            ))
+            .class(crate::theme::island(ctx.palette, island))
             .into()
+    }
+
+    /// One cell: `content` padded, clickable when it has a popup, lit under the
+    /// pointer against the `island` it sits on, with its right-click verb and
+    /// its tracked rectangle.
+    fn cell<'a>(
+        &'a self,
+        surface: SurfaceId,
+        island: crate::theme::Island,
+        id: ModuleId,
+        content: Element<'a, Message>,
+        radius: [f32; 4],
+        ctx: &Ctx,
+    ) -> Element<'a, Message> {
+        let height = Length::Fixed(self.config.height as f32);
+        // What the cells sit on, so a hover lifts away from it instead of
+        // painting one flat colour that vanishes on the lighter roles.
+        let island_bg = island
+            .color(&ctx.palette)
+            .unwrap_or_else(|| ctx.palette.bar_bg());
+        // A state test, not a build: laying out one bar frame must not
+        // construct the popup contents of every module on the bar.
+        let clickable = self.has_popup(surface, id);
+        // A clickable cell lights up under the pointer, the way the waybar
+        // `:hover` rules did; a passive one is a plain container and stays
+        // inert. The button carries the click, `fill` carries the paint: it
+        // fades between the island colour and the lift instead of swapping
+        // one flat style for another on the frame the pointer arrives.
+        let cell: Element<'a, Message> = if clickable {
+            // The inner container is what centers: a `button` lays its
+            // content out at the top of its bounds, so without this a cell
+            // whose content is shorter than the bar — every icon — sits
+            // high by half the slack.
+            let content = content
+                .apply(widget::container)
+                .height(height)
+                .align_y(Alignment::Center);
+            let button = widget::button::custom(content)
+                .padding([0.0, modules::ISLAND_PADDING])
+                .height(height)
+                .class(crate::theme::cell(ctx.palette.fg(), radius))
+                .on_press(Message::Toggle(surface, id));
+            crate::fill::fill(
+                button,
+                crate::fill::Fill {
+                    base: None,
+                    over: Some(ctx.palette.hover_over(island_bg)),
+                    pressed: Some(ctx.palette.press_over(island_bg)),
+                },
+                radius,
+            )
+        } else {
+            content
+                .apply(widget::container)
+                .padding([0.0, modules::ISLAND_PADDING])
+                .height(height)
+                .align_y(Alignment::Center)
+                .into()
+        };
+        // Right-click: the module's one obvious verb, done in place. It
+        // wraps *outside* the button, which claims only left presses, so
+        // both buttons keep working on the same cell. A module with no verb
+        // of its own gets its popup, which is how the window list stays
+        // reachable now that the taskbar strip is nothing but items, each
+        // eating its own left click.
+        let on_right = self
+            .modules
+            .right_click(id)
+            .or_else(|| clickable.then(|| Message::Toggle(surface, id)));
+        let cell: Element<'a, Message> = match on_right {
+            Some(message) => modules::pointer::Pointer::new(cell)
+                .on_right(message)
+                .wrap(),
+            None => cell,
+        };
+        // Track the visible cell, including its region's scroll translation.
+        // Only a cell that can open a popup is tracked: the rectangle is
+        // read in exactly one place, to anchor that popup, and the tracker
+        // reports changed geometry and the geometry behind a click.
+        match (&self.tracker, clickable) {
+            (Some(tracker), true) => tracker.container((surface, id), cell),
+            _ => cell,
+        }
     }
 }
 

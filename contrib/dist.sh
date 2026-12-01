@@ -27,6 +27,9 @@ cp "$CARGO_TARGET_DIR"/release/cosmicbar \
     "$CARGO_TARGET_DIR"/release/cosmicbar-calendar \
     "$CARGO_TARGET_DIR"/release/cosmicbar-mlq \
     contrib/cosmicbar.service contrib/niri.kdl LICENSE README.md "$stage"/
+# The README's links into docs/ work offline; its screenshots don't need to.
+mkdir "$stage"/docs
+cp docs/configuration.md docs/extensions.md "$stage"/docs/
 tar -C "$CARGO_TARGET_DIR/package" -czf "$CARGO_TARGET_DIR/$name.tar.gz" cosmicbar
 (cd "$CARGO_TARGET_DIR" && sha256sum "$name.tar.gz" >"$name.tar.gz.sha256")
 echo "$CARGO_TARGET_DIR/$name.tar.gz"

@@ -251,6 +251,16 @@ macro_rules! modules {
                     Self::Niri(_) => Cow::Borrowed("niri"),
                 }
             }
+
+            /// The one module whose state the event changes, if there is one:
+            /// niri's stream feeds both `workspaces` and `taskbar`.
+            pub fn module(&self) -> Option<ModuleId> {
+                match self {
+                    $(Self::$variant(_) => Some(ModuleId::$variant),)*
+                    Self::Extension(index, _) => Some(ModuleId::Extension(*index)),
+                    Self::Niri(_) => None,
+                }
+            }
         }
 
         /// All module state, owned by the bar.

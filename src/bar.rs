@@ -24,6 +24,8 @@ use cosmic::{Apply, Element};
 
 use crate::config::Config;
 use crate::modules::{self, Ctx, ModuleId, Modules};
+use std::collections::HashMap;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
 /// How long to wait for the `Done` of a popup closed before iced reported it
 /// open, before sending the next popup anyway. Such a popup may never have been
@@ -209,6 +211,40 @@ pub struct Bar {
     exclusive: Option<SurfaceId>,
     /// Where the bars' layouts send fold plans, once its subscription is up.
     fold_reporter: Option<crate::overflow::Reporter>,
+    /// What each surface shows, as far as updates go: see `view_key`.
+    revisions: Revisions,
+}
+
+/// Counts the updates that may have changed what a surface shows, so a
+/// surface whose count is unchanged keeps the frame it has.
+#[derive(Default)]
+struct Revisions {
+    /// Every update: each module has a cell on the bar.
+    all: u64,
+    /// Updates that were not for one module. These may change anything.
+    shared: u64,
+    /// Updates for each module, which change only its cell and its popup.
+    modules: HashMap<ModuleId, u64>,
+}
+
+impl Revisions {
+    /// Counts an update, for `module` alone if it changes only that module.
+    fn record(&mut self, module: Option<ModuleId>) {
+        self.all += 1;
+        match module {
+            Some(module) => *self.modules.entry(module).or_default() += 1,
+            None => self.shared += 1,
+        }
+    }
+
+    /// A key that changes whenever the popup of `module` may have.
+    fn popup(&self, module: ModuleId) -> u64 {
+        if module == ModuleId::Overflow {
+            return self.all;
+        }
+        BuildHasherDefault::<DefaultHasher>::default()
+            .hash_one((self.shared, self.modules.get(&module)))
+    }
 }
 
 impl cosmic::Application for Bar {
@@ -243,6 +279,7 @@ impl cosmic::Application for Bar {
                 tracker: Tracker::default(),
                 exclusive: None,
                 fold_reporter: None,
+                revisions: Revisions::default(),
             },
             modules::brightness::State::load_modes(),
         )
@@ -258,6 +295,10 @@ impl cosmic::Application for Bar {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         log::debug!("update {}", message.label());
+        self.revisions.record(match &message {
+            Message::Module(event) => event.module(),
+            _ => None,
+        });
         let task = match message {
             Message::OutputReady(output, name) => self.output_ready(output, name),
             Message::OutputRemoved(output) => {
@@ -500,6 +541,18 @@ impl cosmic::Application for Bar {
     /// Unused: the bar has no main window.
     fn view(&self) -> Element<'_, Message> {
         widget::text("").into()
+    }
+
+    /// A popup shows one module, so an update for another module leaves it
+    /// as it is: with a popup open, the samplers' beat would otherwise rebuild
+    /// and redraw the card once for each module that reported. The overflow
+    /// popup shows the cells of many, and the bars a cell of every module, so
+    /// those change with any update.
+    fn view_key(&self, id: SurfaceId) -> Option<u64> {
+        Some(match &self.popup {
+            Some(popup) if popup.id == id => self.revisions.popup(popup.module),
+            _ => self.revisions.all,
+        })
     }
 
     fn view_window(&self, id: SurfaceId) -> Element<'_, Message> {
@@ -1385,6 +1438,30 @@ mod beat_tests {
             assert!(next - now <= period * 3 / 2 + Duration::from_millis(1));
             std::thread::sleep(Duration::from_millis(7));
         }
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    #[test]
+    fn a_popup_changes_with_its_module_and_shared_state_only() {
+        let mut revisions = Revisions::default();
+        let cpu = revisions.popup(ModuleId::Cpu);
+        let overflow = revisions.popup(ModuleId::Overflow);
+
+        revisions.record(Some(ModuleId::Memory));
+        assert_eq!(revisions.popup(ModuleId::Cpu), cpu);
+        assert_ne!(revisions.popup(ModuleId::Overflow), overflow);
+
+        revisions.record(Some(ModuleId::Cpu));
+        let cpu_after = revisions.popup(ModuleId::Cpu);
+        assert_ne!(cpu_after, cpu);
+
+        revisions.record(None);
+        assert_ne!(revisions.popup(ModuleId::Cpu), cpu_after);
+        assert_eq!(revisions.all, 3);
     }
 }
 

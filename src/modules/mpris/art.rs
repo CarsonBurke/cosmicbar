@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use cosmic::widget::image::Handle;
 
-/// Longest side of the decoded cover, in pixels. The popup draws it at
+/// Side of the decoded, square cover, in pixels. The popup draws it at
 /// [`super::ART_SIZE`] logical pixels; this covers that at up to 2x.
 pub const SIZE: u32 = 128;
 /// Covers bigger than this are not album art.
@@ -51,7 +51,7 @@ fn source(art_url: &str) -> Option<Source> {
     }
 }
 
-/// The cover at `art_url`, decoded and at most [`SIZE`] on its longest side.
+/// The cover at `art_url`, decoded and cut to a square at most [`SIZE`] a side.
 /// `None` when there is none to be had; the caller remembers that too, so a
 /// broken URL is not retried every time the popup opens.
 pub async fn load(art_url: String) -> Option<Handle> {
@@ -146,7 +146,7 @@ fn decode_file(path: &Path) -> Option<image::RgbaImage> {
     decode(image::ImageReader::open(path).ok()?)
 }
 
-/// Decode within bounds and shrink to [`SIZE`].
+/// Decode within bounds, cut to a square and shrink to [`SIZE`].
 fn decode<R: std::io::BufRead + std::io::Seek>(
     reader: image::ImageReader<R>,
 ) -> Option<image::RgbaImage> {
@@ -160,10 +160,27 @@ fn decode<R: std::io::BufRead + std::io::Seek>(
         .decode()
         .inspect_err(|error| log::debug!("album art could not be decoded: {error}"))
         .ok()?;
-    Some(match image.width().max(image.height()) > SIZE {
+    Some(square(image))
+}
+
+/// The middle square of `image`, at most [`SIZE`] a side.
+///
+/// The popup shows a cover as a square. A video's thumbnail is wide, and
+/// leaving the cut to `ContentFit::Cover` paints the overflow over the title
+/// beside it: the software renderer clips an image only to its layer, not to
+/// its own bounds. Cutting it here also keeps the rounded corners on the
+/// square that shows, and decodes fewer pixels into the texture.
+fn square(image: image::DynamicImage) -> image::RgbaImage {
+    let (width, height) = (image.width(), image.height());
+    let side = width.min(height);
+    let image = match width == height {
+        true => image,
+        false => image.crop_imm((width - side) / 2, (height - side) / 2, side, side),
+    };
+    match side > SIZE {
         true => image.thumbnail(SIZE, SIZE).to_rgba8(),
         false => image.to_rgba8(),
-    })
+    }
 }
 
 fn handle(image: image::RgbaImage) -> Handle {
@@ -231,8 +248,23 @@ mod tests {
         let Some(Handle::Rgba { width, height, .. }) = load(url).await else {
             panic!("a png on disk decodes");
         };
-        assert!(width.max(height) <= SIZE);
+        assert!(width == height && width <= SIZE);
         assert!(load("file:///nonexistent/cover.png".into()).await.is_none());
+    }
+
+    #[test]
+    fn a_cover_is_cut_to_its_middle_square() {
+        // A wide thumbnail, red on the left and right thirds, blue between.
+        let wide = image::RgbaImage::from_fn(600, 200, |x, _| match x {
+            200..400 => image::Rgba([0, 0, 255, 255]),
+            _ => image::Rgba([255, 0, 0, 255]),
+        });
+        let cover = square(wide.into());
+        assert_eq!(cover.dimensions(), (SIZE, SIZE));
+        assert!(cover.pixels().all(|pixel| pixel.0 == [0, 0, 255, 255]));
+
+        let small = image::RgbaImage::new(40, 90);
+        assert_eq!(square(small.into()).dimensions(), (40, 40));
     }
 
     #[test]

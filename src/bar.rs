@@ -999,9 +999,17 @@ impl Bar {
         );
         let content = content.unwrap_or_else(|| widget::text("").into());
 
+        // A card taller than the compositor will map scrolls rather than
+        // losing its bottom: a group's tab stacks a member's whole popup under
+        // the tab strip and the process table, and quick settings stack an
+        // expanded member under the tiles and sliders.
+        let content = crate::popup::scroll_card(
+            crate::hover::guard(crate::focus::scope(content, popup.module)),
+            POPUP_MAX_HEIGHT,
+        );
         autosize::autosize(
             crate::popup::transition(
-                crate::hover::guard(crate::focus::scope(content, popup.module))
+                content
                     .apply(widget::container)
                     .class(crate::theme::popup(ctx.palette)),
                 popup.module,

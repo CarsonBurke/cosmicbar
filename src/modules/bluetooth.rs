@@ -296,6 +296,35 @@ impl State {
 
     /// Mirrors `popup`'s own test, so the bar can ask which cells are
     /// clickable without building any popup's contents.
+    /// The quick-settings tile: the adapter's power, and the device it is
+    /// talking to with its battery.
+    pub fn tile(&self) -> Option<crate::modules::group::Tile<'_>> {
+        let snapshot = self.snapshot.as_ref().filter(|_| self.available)?;
+        let adapter = snapshot.adapter.as_ref()?;
+        let connected = snapshot.devices.iter().find(|device| device.connected);
+        let (glyph, detail) = match (adapter.powered, connected) {
+            (false, _) => (ICON_OFF, "off".into()),
+            (true, None) => (ICON_ON, "no device".into()),
+            (true, Some(device)) => (
+                ICON_CONNECTED,
+                match device.battery {
+                    Some(battery) => format!("{} · {battery}%", device.name).into(),
+                    None => device.name.as_str().into(),
+                },
+            ),
+        };
+        Some(crate::modules::group::Tile {
+            glyph,
+            name: "Bluetooth",
+            detail,
+            on: adapter.powered,
+            toggle: self
+                .busy
+                .is_none()
+                .then(|| event_message(Event::TogglePowered)),
+        })
+    }
+
     pub fn has_popup(&self) -> bool {
         self.available
             && self

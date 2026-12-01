@@ -555,6 +555,41 @@ impl State {
         self.available && self.snapshot.is_some()
     }
 
+    /// The quick-settings tile: the Wi-Fi radio and the network it is on, or
+    /// for a machine without one, the wired link, which is not a switch.
+    pub fn tile(&self) -> Option<crate::modules::group::Tile<'_>> {
+        let snapshot = self.snapshot.as_ref().filter(|_| self.available)?;
+        let (glyph, state, _) = snapshot.bar_key();
+        let active = snapshot.primary.as_ref();
+        let detail = match active {
+            Some(active) if state.is_empty() => active.id.as_str().into(),
+            Some(active) => format!("{} · {state}", active.id).into(),
+            None if state.is_empty() => "not connected".into(),
+            None => state.into(),
+        };
+        Some(match snapshot.wifi.is_some() {
+            true => crate::modules::group::Tile {
+                glyph,
+                name: "Wi-Fi",
+                detail: match snapshot.wireless_enabled {
+                    true => detail,
+                    false => "off".into(),
+                },
+                on: snapshot.wireless_enabled,
+                toggle: Some(event_message(Event::SetWireless(
+                    !snapshot.wireless_enabled,
+                ))),
+            },
+            false => crate::modules::group::Tile {
+                glyph,
+                name: "Network",
+                detail,
+                on: active.is_some(),
+                toggle: None,
+            },
+        })
+    }
+
     pub fn popup(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         let snapshot = self.snapshot.as_ref().filter(|_| self.available)?;
         let palette = ctx.palette;

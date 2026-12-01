@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use super::sysfs::{Attr, RuntimeStatus, read_u64};
-use super::{Detail, DeviceInfo, GpuProcess, Reading, Sample, Temp};
+use super::{Depth, Detail, DeviceInfo, GpuProcess, Reading, Sample, Temp};
 
 const DRM: &str = "/sys/class/drm";
 /// libdrm's marketing-name table, keyed by device and revision id: the name
@@ -201,17 +201,17 @@ impl Device {
         &self.info
     }
 
-    pub fn sample(&mut self, detailed: bool) -> Result<Reading> {
+    pub fn sample(&mut self, depth: Depth) -> Result<Reading> {
         if self.suspended() {
             self.rest = None;
             self.transient = 0;
             return Ok(Reading::Asleep);
         }
         // The popup never rests: someone is looking at it.
-        if !detailed && self.resting() {
+        if depth == Depth::Cell && self.resting() {
             return Ok(Reading::Unchanged);
         }
-        match self.read(detailed) {
+        match self.read(depth) {
             Ok(sample) => {
                 self.transient = 0;
                 self.rest = (sample.gpu_percent == 0).then(|| Rest {
@@ -248,7 +248,7 @@ impl Device {
         self.status.as_ref().is_some_and(RuntimeStatus::suspended)
     }
 
-    fn read(&mut self, detailed: bool) -> Result<Sample> {
+    fn read(&mut self, depth: Depth) -> Result<Sample> {
         let gpu_percent = self.busy.u64().context("reading gpu_busy_percent")?;
         let vram_used = self.vram_used.u64().context("reading mem_info_vram_used")?;
         let temp_c = self
@@ -265,7 +265,15 @@ impl Device {
             gpu_percent: gpu_percent.min(100) as u32,
             vram_used,
             vram_total: self.vram_total,
-            detail: detailed.then(|| self.detail()),
+            detail: match depth {
+                Depth::Cell => None,
+                // A group's process table wants VRAM per process only.
+                Depth::Processes => Some(Detail {
+                    processes: processes(&self.slot, &self.nodes),
+                    ..Detail::default()
+                }),
+                Depth::Popup => Some(self.detail()),
+            },
         })
     }
 

@@ -1325,7 +1325,7 @@ mod regression_tests {
             mpris: state,
             ..Default::default()
         };
-        modules.set_popup(Some(crate::modules::ModuleId::Mpris));
+        modules.set_popup(Some(crate::modules::ModuleId::Mpris.into()));
         modules.set_popup(None);
         let _ = modules.mpris.update(Event::Scrub(40));
         assert!(modules.mpris.scrub.is_some());

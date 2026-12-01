@@ -154,10 +154,10 @@ impl Backend {
         }
     }
 
-    fn sample(&mut self, detailed: bool) -> anyhow::Result<Reading> {
+    fn sample(&mut self, depth: Depth) -> anyhow::Result<Reading> {
         let mut reading = match self {
-            Self::Nvml(session) => session.sample(detailed),
-            Self::Amdgpu(device) => device.sample(detailed),
+            Self::Nvml(session) => session.sample(depth),
+            Self::Amdgpu(device) => device.sample(depth),
         }?;
         if let Reading::Active(Sample {
             detail: Some(detail),
@@ -261,6 +261,8 @@ pub struct State {
     /// The widest VRAM reading this device can show, its own total; formatted
     /// when the total changes, not on every view.
     widest: String,
+    /// A group's process table is on screen; see [`State::set_table`].
+    table: bool,
 }
 
 /// How close to throttling a reading is.
@@ -314,17 +316,28 @@ enum Drawn {
     Asleep,
 }
 
-/// `open` is part of the subscription's identity, so opening the popup restarts
-/// this stream with the extra telemetry switched on.
-fn stream(open: &bool) -> impl Stream<Item = Message> + use<> {
-    let detailed = *open;
+/// How much a poll reads beyond the cell's numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Depth {
+    Cell,
+    /// Only who holds VRAM: a group's process table has a column for it
+    /// while the gpu's own popup is not on screen.
+    Processes,
+    /// Everything the popup shows.
+    Popup,
+}
+
+/// The depth is part of the subscription's identity, so opening the popup
+/// restarts this stream with the extra telemetry switched on.
+fn stream(depth: &Depth) -> impl Stream<Item = Message> + use<> {
+    let depth = *depth;
     cosmic::iced::stream::channel(4, async move |mut sender| {
         let mut attempt = 0usize;
         loop {
             let started = std::time::Instant::now();
             match tokio::task::spawn_blocking(Backend::open).await {
                 Ok(Some(backend)) => {
-                    if session(&mut sender, backend, detailed).await.is_none() {
+                    if session(&mut sender, backend, depth).await.is_none() {
                         // The bar dropped the subscription.
                         return;
                     }
@@ -356,13 +369,13 @@ fn stream(open: &bool) -> impl Stream<Item = Message> + use<> {
 async fn session(
     sender: &mut cosmic::iced::futures::channel::mpsc::Sender<Message>,
     mut backend: Backend,
-    detailed: bool,
+    depth: Depth,
 ) -> Option<()> {
     // What the last reading sent to the bar drew, while the popup is shut.
     let mut drawn = None;
     loop {
         let sampled = tokio::task::spawn_blocking(move || {
-            let sampled = backend.sample(detailed);
+            let sampled = backend.sample(depth);
             (backend, sampled)
         })
         .await;
@@ -397,7 +410,7 @@ async fn session(
         };
         // An idle GPU reports the same temperature and 0% for minutes: that is
         // a frame the bar does not need.
-        if detailed || drawn.as_ref() != Some(&key) {
+        if depth != Depth::Cell || drawn.as_ref() != Some(&key) {
             drawn = Some(key);
             // Only here does `None` mean the bar is gone.
             sender.send(event_message(event)).await.ok()?;
@@ -410,7 +423,31 @@ impl State {
     /// `open` selects the sampling depth: clocks, power, fan and the process
     /// list are a dozen extra reads that only the popup shows.
     pub fn subscription(&self, open: bool) -> Subscription<Message> {
-        Subscription::run_with(open, stream)
+        let depth = match (open, self.table) {
+            (true, _) => Depth::Popup,
+            (false, true) => Depth::Processes,
+            (false, false) => Depth::Cell,
+        };
+        Subscription::run_with(depth, stream)
+    }
+
+    /// Whether a group's process table is on screen, with a VRAM column
+    /// this module fills and a process list of its own it then leaves out.
+    pub fn set_table(&mut self, table: bool) {
+        self.table = table;
+    }
+
+    /// Who holds VRAM, as of the last poll that asked: pid, name and bytes,
+    /// most first.
+    pub fn processes(&self) -> impl Iterator<Item = (u32, &str, Option<u64>)> {
+        let detail = match &self.shown {
+            Some(Shown::Active(sample)) => sample.detail.as_ref(),
+            _ => None,
+        };
+        detail
+            .into_iter()
+            .flat_map(|detail| &detail.processes)
+            .map(|process| (process.pid, process.name.as_str(), process.vram_bytes))
     }
 
     pub fn update(&mut self, event: Event) -> Task<Message> {
@@ -534,6 +571,18 @@ impl State {
     }
 
     pub fn popup(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
+        self.popup_with(ctx, Vec::new(), None)
+    }
+
+    /// The popup with `marks` on its chart and `table` right under it, as a
+    /// group's tab shows it. Its
+    /// process list is left to the group's table while that is on screen.
+    pub fn popup_with<'a>(
+        &'a self,
+        ctx: &Ctx,
+        marks: Vec<plot::Mark>,
+        table: Option<Element<'a, Message>>,
+    ) -> Option<Element<'a, Message>> {
         let sample = match self.shown.as_ref()? {
             Shown::Active(sample) => sample,
             Shown::Asleep(device) => return Some(asleep_popup(device, ctx)),
@@ -644,8 +693,10 @@ impl State {
                         "temperature °C",
                     ),
                 ],
+                marks,
                 ctx,
             ))
+            .maybe(table)
             .block(usage);
 
         if let Some(detail) = detail {
@@ -705,6 +756,9 @@ impl State {
                 card = card.block(thermals);
             }
 
+            if self.table {
+                return Some(card.build());
+            }
             let mut processes = popup::column().push(popup::section("processes", ctx));
             if detail.processes.is_empty() {
                 processes = processes.push(

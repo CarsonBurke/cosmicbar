@@ -67,17 +67,27 @@ pub fn default_priority(id: ModuleId) -> u8 {
         ModuleId::Time | ModuleId::Launcher | ModuleId::Power => 9,
         // The fold itself never folds; it is not in the fold order at all.
         ModuleId::Overflow => u8::MAX,
+        // A group folds as a unit; see [`priority`].
+        ModuleId::Group(_) => 9,
     }
 }
 
 /// `id`'s priority, from the config's `[overflow_priority]` table when it
-/// names it.
+/// names it. A group folds as one cell: under its own `group:<name>` key, or
+/// else as late as its most important member would.
 pub fn priority(config: &Config, id: ModuleId) -> u8 {
     config
         .overflow_priority
         .get(&id)
         .copied()
-        .unwrap_or_else(|| default_priority(id))
+        .unwrap_or_else(|| match config.members(id) {
+            [] => default_priority(id),
+            members => members
+                .iter()
+                .map(|&member| priority(config, member))
+                .max()
+                .unwrap_or_default(),
+        })
 }
 
 /// One cell the bar would draw, in bar order: left to right, region by region.
@@ -92,6 +102,10 @@ pub struct Slot {
     /// always inside the island of the module it belongs to, and folded with
     /// it.
     pub trailing: bool,
+    /// Welds onto the island before it exactly when the cell drawn right
+    /// before it is this one: how a group holding the `⋯` cell shares its
+    /// pill with it while it shows, and opens its own when it does not.
+    pub after: Option<ModuleId>,
 }
 
 /// What separates two cells, as [`crate::bar`] lays a region out.
@@ -147,11 +161,15 @@ fn width(slots: &[Slot], widths: &[f32], spacing: Spacing, shown: impl Fn(usize)
         let mut width = 0.0;
         let mut any = false;
         let mut open = None;
+        let mut last = None;
         for (index, slot) in slots.iter().enumerate() {
             if slot.region != region || !shown(index) {
                 continue;
             }
-            let joins = slot.trailing || slot.island.joins(open);
+            let joins = slot.trailing
+                || slot.after.is_some_and(|after| last == Some(after))
+                || slot.island.joins(open);
+            last = Some(slot.id);
             if any {
                 width += if joins {
                     spacing.hairline
@@ -549,6 +567,7 @@ mod tests {
             island,
             priority,
             trailing: false,
+            after: None,
         }
     }
 
@@ -645,6 +664,35 @@ mod tests {
         assert_eq!(required(&slots, &widths, &rank, 0, SPACING), 127.0);
         // One fold takes both cells.
         assert_eq!(required(&slots, &widths, &rank, 1, SPACING), 40.0);
+    }
+
+    #[test]
+    fn a_group_folds_as_one_and_shares_its_pill_with_the_overflow_cell() {
+        let status = ModuleId::group("status");
+        let slots = vec![
+            slot(2, ModuleId::Mpris, Island::Start, 2),
+            slot(2, ModuleId::Overflow, Island::Start, u8::MAX),
+            // The members, each under the group's id: one in the fold order.
+            Slot {
+                after: Some(ModuleId::Overflow),
+                ..slot(2, status, Island::Start, 7)
+            },
+            slot(2, status, Island::Join, 7),
+            slot(2, ModuleId::Power, Island::Start, 9),
+        ];
+        let widths = [50.0, 20.0, 30.0, 40.0, 30.0];
+        let rank = rank(&slots);
+        assert_eq!(
+            fold_order(&slots),
+            [ModuleId::Mpris, status, ModuleId::Power]
+        );
+        // Nothing folded: no `⋯`, so the group opens its own pill:
+        // 50 + 6 + 30 + 1 + 40 + 6 + 30.
+        assert_eq!(required(&slots, &widths, &rank, 0, SPACING), 163.0);
+        // The `⋯` cell welds onto the group's pill: 20 + 1 + 30 + 1 + 40 + 6 + 30.
+        assert_eq!(required(&slots, &widths, &rank, 1, SPACING), 128.0);
+        // The group gone, the `⋯` cell stands alone: 20 + 6 + 30.
+        assert_eq!(required(&slots, &widths, &rank, 2, SPACING), 56.0);
     }
 
     #[test]

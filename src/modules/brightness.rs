@@ -600,14 +600,102 @@ impl State {
             );
         }
 
-        // The presets move every display at once, which is what makes them the
-        // card's footer rather than a control inside one display's block.
-        let footer = Card::new().block(self.modes_block(ctx));
         Some(
             widget::Column::new()
                 .push(displays)
-                .push(
-                    footer
+                .push(self.section(ctx))
+                .into(),
+        )
+    }
+
+    /// One slider per display, as the quick settings show them: the display's
+    /// level, and its name, or that a write to it is still going out — a DDC
+    /// write takes a third of a second, and a slider that only looks applied
+    /// would be lying for that long.
+    pub fn sliders(&self, ctx: &Ctx) -> Vec<Element<'_, Message>> {
+        let palette = ctx.palette;
+        self.displays
+            .iter()
+            .map(|display| {
+                let sink = display.found.sink.clone();
+                let percent = display.found.percent;
+                let tail = match display.writing || display.pending.is_some() {
+                    true => popup::detail("applying…", ctx)
+                        .class(cosmic::theme::Text::Color(palette.peach)),
+                    false => popup::detail(display.found.key(), ctx),
+                };
+                widget::Row::new()
+                    .push(
+                        crate::theme::icon_text(glyph(percent))
+                            .size(ctx.body())
+                            .class(cosmic::theme::Text::Color(palette.muted())),
+                    )
+                    .push(popup::slider(
+                        0..=100,
+                        percent,
+                        move |percent| event_message(Event::Set(Target::One(sink.clone()), percent)),
+                        ctx,
+                    ))
+                    .push(crate::theme::text_fixed(
+                        percent.to_string(),
+                        "100",
+                        ctx.small(),
+                        cosmic::theme::Text::Color(palette.muted()),
+                    ))
+                    .push(tail)
+                    .spacing(popup::GAP)
+                    .align_y(cosmic::iced::Alignment::Center)
+                    .into()
+            })
+            .collect()
+    }
+
+    /// The modes as one row of chips, the one in effect accented, and a chip
+    /// that opens `more`: everything else about them.
+    pub fn mode_chips(&self, ctx: &Ctx, more: Message) -> Option<Element<'_, Message>> {
+        if self.displays.is_empty() {
+            return None;
+        }
+        let active = self.active_mode();
+        let chips = self.modes.iter().enumerate().map(|(index, mode)| {
+            popup::chip(
+                mode.name.as_str(),
+                match active == Some(index) {
+                    true => Chip::Accent,
+                    false => Chip::Plain,
+                },
+                ctx,
+                Some(event_message(Event::ApplyMode(index))),
+            )
+        });
+        let more = popup::icon_chip(
+            match self.modes.is_empty() {
+                true => ICON_ADD,
+                false => ICON_EDIT,
+            },
+            Chip::Plain,
+            ctx,
+            Some(more),
+        );
+        Some(
+            widget::Row::new()
+                .push(popup::detail("modes", ctx))
+                .extend(chips)
+                .push(more)
+                .spacing(popup::GAP)
+                .align_y(cosmic::iced::Alignment::Center)
+                .wrap()
+                .into(),
+        )
+    }
+
+    /// Modes, the presets that move every display at once and the last error:
+    /// the popup's footer, and the quick settings' expanded section.
+    pub fn section(&self, ctx: &Ctx) -> Element<'_, Message> {
+        // The presets move every display at once, which is what makes them the
+        // card's footer rather than a control inside one display's block.
+        Card::new()
+            .block(self.modes_block(ctx))
                         .block(popup::split(
                             popup::detail("all", ctx),
                             PRESETS.map(|preset| {
@@ -623,10 +711,7 @@ impl State {
                             popup::detail(error.as_str(), ctx)
                                 .class(cosmic::theme::Text::Color(ctx.palette.red))
                         }))
-                        .build(),
-                )
-                .into(),
-        )
+                        .build()
     }
 
     pub fn fast_tick(&self, _open: bool) -> bool {

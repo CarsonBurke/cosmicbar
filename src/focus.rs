@@ -280,13 +280,6 @@ pub fn inert<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Messag
 /// A row of tabs: ←/→ onto another control in the strip also presses it, so the
 /// arrows switch tabs the way they do in any tab list, while Tab still only
 /// moves.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no popup has tabs yet; the redesign's system popup will"
-    )
-)]
 pub fn tabs<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     Element::new(Focus {
         content: content.into(),

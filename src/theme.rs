@@ -334,7 +334,7 @@ pub fn chip(palette: Palette) -> cosmic::theme::Button {
         palette.hover_over(base),
         palette.press_over(base),
         palette.accent(),
-        CHIP_RADIUS,
+        [CHIP_RADIUS; 4],
     )
 }
 
@@ -347,7 +347,7 @@ pub fn chip_accent(palette: Palette) -> cosmic::theme::Button {
         palette.press_over(palette.accent()),
         // An accent ring would vanish into an accent chip.
         palette.fg(),
-        CHIP_RADIUS,
+        [CHIP_RADIUS; 4],
     )
 }
 
@@ -359,7 +359,49 @@ pub fn chip_danger(palette: Palette) -> cosmic::theme::Button {
         palette.hover_over(palette.red),
         palette.press_over(palette.red),
         palette.fg(),
-        CHIP_RADIUS,
+        [CHIP_RADIUS; 4],
+    )
+}
+
+/// Corner of a quick-settings tile.
+pub const TILE_RADIUS: f32 = 10.0;
+
+/// A quick-settings tile, or one of its two halves (`radius` says which
+/// corners are its own): the accent while what it switches is on, the chip's
+/// fill while it is off, so the four tiles read as four switches at a glance.
+pub fn tile(palette: Palette, on: bool, radius: [f32; 4]) -> cosmic::theme::Button {
+    let (text, base) = match on {
+        true => (palette.crust, palette.accent()),
+        false => (palette.fg(), palette.hover_over(palette.base)),
+    };
+    let ring = match on {
+        true => palette.fg(),
+        false => palette.accent(),
+    };
+    button(
+        text,
+        Some(base),
+        palette.hover_over(base),
+        palette.press_over(base),
+        ring,
+        radius,
+    )
+}
+
+/// One tab of a tab strip: lifted while selected, bare until hovered
+/// otherwise, like a row.
+pub fn tab(palette: Palette, selected: bool) -> cosmic::theme::Button {
+    let lifted = palette.hover_over(palette.base);
+    button(
+        palette.fg(),
+        selected.then_some(lifted),
+        match selected {
+            true => palette.hover_over(lifted),
+            false => lifted,
+        },
+        palette.press_over(lifted),
+        palette.accent(),
+        [ROW_RADIUS; 4],
     )
 }
 
@@ -446,7 +488,7 @@ fn button(
     hovered: Color,
     pressed: Color,
     ring_color: Color,
-    radius: f32,
+    radius: [f32; 4],
 ) -> cosmic::theme::Button {
     let style = move |background: Option<Color>, focused: bool| {
         let (border_width, border_color) = ring(focused, ring_color);

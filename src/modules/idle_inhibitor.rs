@@ -130,6 +130,23 @@ impl State {
         None
     }
 
+    /// The quick-settings tile: the lock is a switch, and the tile is it.
+    pub fn tile(&self) -> crate::modules::group::Tile<'_> {
+        let on = self.lock.is_some();
+        crate::modules::group::Tile {
+            glyph: if on { ENGAGED } else { RELEASED },
+            name: "Stay awake",
+            detail: match (&self.error, on) {
+                (Some(_), _) => "could not hold the lock".into(),
+                (None, true) => "blocking sleep".into(),
+                (None, false) => "off".into(),
+            },
+            on,
+            // One call at a time, as on the cell.
+            toggle: (!self.pending).then(|| event_message(Event::Toggle)),
+        }
+    }
+
     pub fn fast_tick(&self, _open: bool) -> bool {
         false
     }

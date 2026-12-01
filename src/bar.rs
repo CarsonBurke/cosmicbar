@@ -25,7 +25,7 @@ use cosmic::widget::{self, autosize};
 use cosmic::{Apply, Element};
 
 use crate::config::Config;
-use crate::modules::{self, Ctx, ModuleId, Modules};
+use crate::modules::{self, Ctx, ModuleId, Modules, Open};
 
 /// How long to wait for the `Done` of a popup closed before iced reported it
 /// open, before sending the next popup anyway. Such a popup may never have been
@@ -37,6 +37,11 @@ const TEARDOWN_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(2)
 /// Popup width bounds; the height follows the content.
 const POPUP_MIN_WIDTH: f32 = 280.0;
 pub const POPUP_MAX_WIDTH: f32 = 420.0;
+/// Quick settings' width: two tiles to a row, each a name and what it is on.
+const QUICK_WIDTH: f32 = 360.0;
+/// Tabs' width: three tabs of a reading each, or a process name and three
+/// columns.
+const TABS_WIDTH: f32 = 420.0;
 pub const CALENDAR_MAX_WIDTH: f32 = 600.0;
 const POPUP_MAX_HEIGHT: f32 = 720.0;
 /// How long after a configure a bar still drawing at scale 1 asks again: past
@@ -53,8 +58,12 @@ pub enum Message {
     OutputReady(WlOutput, Option<String>),
     OutputRemoved(WlOutput),
     Rect(RectangleUpdate),
-    /// A module was clicked on a particular bar surface.
+    /// A module was clicked on a particular bar surface. A group's member
+    /// opens the group's popup with its part expanded.
     Toggle(SurfaceId, ModuleId),
+    /// Expand this member's part of the open group popup, or collapse the
+    /// expanded one: a tile's chevron, a tab.
+    Expand(Option<ModuleId>),
     /// The compositor told a bar surface how wide it is. Modules that can grow
     /// without bound - the taskbar - need a budget, or they push the text of
     /// every other module off the bar.
@@ -121,6 +130,10 @@ impl Message {
                 format!("Rect({} hidden)", id.name())
             }
             Self::Toggle(_, id) => format!("Toggle({})", id.name()),
+            Self::Expand(id) => format!(
+                "Expand({})",
+                id.map_or(std::borrow::Cow::Borrowed("-"), ModuleId::name)
+            ),
             Self::ClosePopup => "ClosePopup".into(),
             Self::ClosePopupOf(id) => format!("ClosePopupOf({})", id.name()),
             Self::Control(command) => format!("Control({command:?})"),
@@ -177,10 +190,40 @@ struct BarSurface {
     folded: Vec<ModuleId>,
 }
 
+/// One cell a region draws, as [`Bar::cells`] builds it.
+struct Cell<'a> {
+    /// What it shows, and what its click toggles.
+    id: ModuleId,
+    /// What it folds as: `id`, or the group it is drawn in.
+    fold_id: ModuleId,
+    island: crate::theme::Island,
+    /// See [`crate::overflow::Slot::after`].
+    after: Option<ModuleId>,
+    content: Element<'a, Message>,
+}
+
+impl<'a> Cell<'a> {
+    fn alone(id: ModuleId, content: Element<'a, Message>) -> Self {
+        Self {
+            id,
+            fold_id: id,
+            island: id.island(),
+            after: None,
+            content,
+        }
+    }
+}
+
 struct Popup {
     id: SurfaceId,
     parent: SurfaceId,
     module: ModuleId,
+    /// The member of the group `module` whose part is expanded; see
+    /// [`Open::expanded`].
+    expanded: Option<ModuleId>,
+    /// The cell it hangs from: `module`'s, or for a group the member that
+    /// was clicked, so the popup opens under the pointer.
+    cell: ModuleId,
     /// Whether a pointer press opened it, so it grabs. One opened from a
     /// keybind has no input serial to grab with, and so no keyboard either
     /// until the bar takes it; see [`Bar::keyboard`]. Kept for a deferred open
@@ -321,9 +364,18 @@ impl cosmic::Application for Bar {
             }
             Message::ClosePopup => self.close_popup(),
             Message::ClosePopupOf(module) => match &self.popup {
-                Some(popup) if popup.module == module => self.close_popup(),
+                Some(popup) if popup.module == module || popup.expanded == Some(module) => {
+                    self.close_popup()
+                }
                 _ => Task::none(),
             },
+            Message::Expand(member) => {
+                // The popup does not move: the pointer is in it, not on the bar.
+                if let Some(popup) = self.popup.as_mut() {
+                    popup.expanded = self.modules.expanded(popup.module, member);
+                }
+                Task::none()
+            }
             Message::PopupEvent(cosmic::iced::event::wayland::PopupEvent::Done, id) => {
                 // The compositor already destroyed it; only our state is stale.
                 if self.popup.as_ref().is_some_and(|popup| popup.id == id) {
@@ -427,6 +479,11 @@ impl cosmic::Application for Bar {
                 Task::none()
             }
         };
+        // A group's popup keeps a part that still has something to show; tabs
+        // always show one.
+        if let Some(popup) = self.popup.as_mut() {
+            popup.expanded = self.modules.expanded(popup.module, popup.expanded);
+        }
         // A module's popup can empty out under it — an extension restarting
         // sends a frame with nothing in it — and a module with no popup has no
         // clickable cell either, so nothing on the bar would dismiss the empty
@@ -446,8 +503,7 @@ impl cosmic::Application for Bar {
         // Extensions are told which popup is open here rather than at each site
         // that opens or closes one: the compositor dismisses popups on its own,
         // so the only reliable moment is after whatever just happened.
-        self.modules
-            .set_popup(self.popup.as_ref().map(|popup| popup.module));
+        self.modules.set_popup(self.open());
         crate::focus::publish(
             self.popup.is_some(),
             self.popup
@@ -458,7 +514,7 @@ impl cosmic::Application for Bar {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let open = self.popup.as_ref().map(|popup| popup.module);
+        let open = self.open();
         let mut subscriptions = self.modules.subscriptions(&self.config, open);
 
         subscriptions.push(tick(self.modules.fast_tick(&self.config, open)));
@@ -773,7 +829,11 @@ impl Bar {
             return Task::none();
         };
         let (id, parent, module, grab) = (popup.id, popup.parent, popup.module, popup.grab);
-        let positioner = popup_positioner(self.anchor(parent, module), popup.size, module);
+        let positioner = popup_positioner(
+            self.anchor(parent, popup.cell),
+            popup.size,
+            self.popup_widths(module),
+        );
         if let Some(popup) = self.popup.as_mut() {
             popup.requested = true;
         }
@@ -797,9 +857,16 @@ impl Bar {
     /// Where a module's cell is on a bar surface, for positioning its popup.
     ///
     /// A folded cell is not on the bar, and the rectangle it last reported is
-    /// where it used to be: its popup hangs from the `⋯` cell instead.
+    /// where it used to be: its popup hangs from the `⋯` cell instead. So does
+    /// a member of a folded group.
     fn anchor(&self, parent: SurfaceId, module: ModuleId) -> Rectangle {
-        let cell = match self.folded(parent).contains(&module) {
+        let folded = self.folded(parent);
+        let folded = folded.contains(&module)
+            || self
+                .config
+                .group_of(module)
+                .is_some_and(|group| folded.contains(&group));
+        let cell = match folded {
             true => ModuleId::Overflow,
             false => module,
         };
@@ -814,12 +881,30 @@ impl Bar {
             })
     }
 
-    fn toggle_popup(&mut self, parent: SurfaceId, module: ModuleId, grab: bool) -> Task<Message> {
-        let already_open = self
+    /// Open `cell`'s popup on `parent`, or close it if it is open. A group's
+    /// member opens the group's popup with its own part expanded; asked for
+    /// again it closes it, and another member of the same group only moves
+    /// what is expanded.
+    fn toggle_popup(&mut self, parent: SurfaceId, cell: ModuleId, grab: bool) -> Task<Message> {
+        let (module, asked) = match self.config.group_of(cell) {
+            Some(group) => (group, Some(cell)),
+            None => (cell, None),
+        };
+        let expanded = self.modules.expanded(module, asked);
+        if let Some(popup) = self
             .popup
-            .as_ref()
-            .is_some_and(|popup| popup.module == module && popup.parent == parent);
-        if already_open || !self.has_popup(parent, module) {
+            .as_mut()
+            .filter(|popup| popup.module == module && popup.parent == parent)
+        {
+            // Within one group's popup only the part changes; the popup stays
+            // where it opened rather than chase the pointer along the island.
+            if asked.is_some() && expanded.is_some() && popup.expanded != expanded {
+                popup.expanded = expanded;
+                return Task::none();
+            }
+            return self.close_popup();
+        }
+        if !self.has_popup(parent, module) {
             return self.close_popup();
         }
 
@@ -829,15 +914,18 @@ impl Bar {
         // mapping the replacement. Reposition is the protocol operation made
         // for this case; it also preserves the grab and lets the content
         // transition without flashing a second surface.
-        let anchor = self.anchor(parent, module);
+        let anchor = self.anchor(parent, cell);
+        let widths = self.popup_widths(module);
         if let Some(popup) = self.popup.as_mut().filter(|popup| popup.parent == parent) {
             popup.module = module;
+            popup.expanded = expanded;
+            popup.cell = cell;
             if !popup.requested {
                 // Still held back: it opens at the new cell when it is sent.
                 popup.grab = grab;
                 return Task::none();
             }
-            return reposition(popup.id, popup_positioner(anchor, popup.size, module));
+            return reposition(popup.id, popup_positioner(anchor, popup.size, widths));
         }
 
         // Another bar's popup, if any, has to go first; this one waits for it.
@@ -846,6 +934,8 @@ impl Bar {
             id: SurfaceId::unique(),
             parent,
             module,
+            expanded,
+            cell,
             grab,
             size: (360, 240),
             requested: false,
@@ -886,22 +976,50 @@ impl Bar {
             ),
             AUTOSIZE_ID.clone(),
         )
-        .limits(
+        .limits({
+            let (min, max) = self.popup_widths(popup.module);
             Limits::NONE
-                .min_width(popup_min_width(popup.module))
+                .min_width(min)
                 .min_height(1.0)
-                .max_width(popup_max_width(popup.module))
-                .max_height(POPUP_MAX_HEIGHT),
-        )
+                .max_width(max)
+                .max_height(POPUP_MAX_HEIGHT)
+        })
         .into()
     }
 
     /// Whether `id` has a popup to open from `surface`: the `⋯` cell has one
-    /// while that bar folds something, any other cell when its module does.
+    /// while that bar folds something, a group's member when the group does,
+    /// any other cell when its module does.
     fn has_popup(&self, surface: SurfaceId, id: ModuleId) -> bool {
         match id {
             ModuleId::Overflow => !self.folded(surface).is_empty(),
-            id => self.modules.has_popup(id),
+            id => {
+                self.modules.has_popup(id)
+                    || self
+                        .config
+                        .group_of(id)
+                        .is_some_and(|group| self.modules.has_popup(group))
+            }
+        }
+    }
+
+    /// The popup on screen, as the modules see it.
+    fn open(&self) -> Option<Open> {
+        self.popup.as_ref().map(|popup| Open {
+            id: popup.module,
+            expanded: popup.expanded,
+        })
+    }
+
+    /// The narrowest and widest `module`'s popup may be. A group's is a
+    /// little wider than one module's: tiles go two to a row, and the process
+    /// table has three columns beside its names.
+    fn popup_widths(&self, module: ModuleId) -> (f32, f32) {
+        match (module, self.config.group(module).map(|group| group.layout)) {
+            (ModuleId::Date, _) => (1.0, CALENDAR_MAX_WIDTH),
+            (_, Some(crate::config::GroupLayout::Quick)) => (QUICK_WIDTH, QUICK_WIDTH + 40.0),
+            (_, Some(crate::config::GroupLayout::Tabs)) => (TABS_WIDTH, TABS_WIDTH + 40.0),
+            _ => (POPUP_MIN_WIDTH, POPUP_MAX_WIDTH),
         }
     }
 
@@ -923,8 +1041,14 @@ impl Bar {
         }
         let mut list = crate::popup::column();
         let mut listed: Vec<ModuleId> = Vec::with_capacity(folded.len());
+        // A folded group is listed as its members, each opening the group.
         for id in self.config.modules() {
-            if !folded.contains(&id) || listed.contains(&id) {
+            let here = folded.contains(&id)
+                || self
+                    .config
+                    .group_of(id)
+                    .is_some_and(|group| folded.contains(&group));
+            if !here || listed.contains(&id) {
                 continue;
             }
             listed.push(id);
@@ -940,8 +1064,7 @@ impl Bar {
             let row = crate::popup::row(
                 line,
                 ctx.palette,
-                self.modules
-                    .has_popup(id)
+                self.has_popup(parent, id)
                     .then_some(Message::Toggle(parent, id)),
             );
             list = list.push(match self.modules.right_click(id) {
@@ -961,10 +1084,17 @@ impl Bar {
         let ctx = self.ctx_for(Some(surface));
         let height = Length::Fixed(self.config.height as f32);
 
-        // One slot per placement and per accessory it may add, and one for the
-        // `⋯` cell.
-        let capacity =
-            2 * (self.config.left.len() + self.config.center.len() + self.config.right.len()) + 1;
+        // One slot per cell and per accessory it may add, a group's members
+        // each a cell, and one for the `⋯` cell.
+        let cells: usize = self
+            .config
+            .left
+            .iter()
+            .chain(&self.config.center)
+            .chain(&self.config.right)
+            .map(|&id| self.config.members(id).len().max(1))
+            .sum();
+        let capacity = 2 * cells + 1;
         let mut fold = crate::overflow::Fold::new(
             self.folded(surface),
             capacity,
@@ -978,14 +1108,24 @@ impl Bar {
             .fold_reporter
             .clone()
             .map(|reporter| (reporter, surface));
-        // The `⋯` cell goes where the config places it, or else at the inner
-        // end of the right region, beside the status cells it mostly holds.
+        // The `⋯` cell goes where the config places it, or else first in the
+        // quick settings' island, or else at the inner end of the right
+        // region: beside the status cells it mostly holds, either way.
         let implicit = (!self.config.wants(ModuleId::Overflow)).then_some(ModuleId::Overflow);
+        let host = implicit.and_then(|_| {
+            self.config.modules().find(|&id| {
+                self.config
+                    .group(id)
+                    .is_some_and(|group| group.layout == crate::config::GroupLayout::Quick)
+            })
+        });
+        let implicit = implicit.filter(|_| host.is_none());
         let regions = [
             self.region(
                 surface,
                 0,
                 self.config.left.iter().copied(),
+                host,
                 &ctx,
                 &mut fold,
             ),
@@ -993,6 +1133,7 @@ impl Bar {
                 surface,
                 1,
                 self.config.center.iter().copied(),
+                host,
                 &ctx,
                 &mut fold,
             ),
@@ -1002,6 +1143,7 @@ impl Bar {
                 implicit
                     .into_iter()
                     .chain(self.config.right.iter().copied()),
+                host,
                 &ctx,
                 &mut fold,
             ),
@@ -1020,15 +1162,18 @@ impl Bar {
     /// Modules are laid out left to right; a module either opens an island or
     /// joins the one its left neighbour opened, in which case the two are welded
     /// into a single rounded pill with a hairline between them — what the waybar
-    /// powerline glyphs were imitating.
+    /// powerline glyphs were imitating. A group is its members' cells welded
+    /// into one pill, led by the `⋯` cell when it is the group that `host`s it.
     ///
     /// Every cell is registered with `fold`, and a folded one is built all the
-    /// same and handed to it to be measured instead of placed.
+    /// same and handed to it to be measured instead of placed. A group's cells
+    /// are registered under the group's id, so they fold as one.
     fn region<'a>(
         &'a self,
         surface: SurfaceId,
         region: u8,
         ids: impl Iterator<Item = ModuleId>,
+        host: Option<ModuleId>,
         ctx: &Ctx,
         fold: &mut crate::overflow::Fold<'a>,
     ) -> Element<'a, Message> {
@@ -1042,78 +1187,84 @@ impl Bar {
         // Accessory cells, held back to close the island they belong to.
         let mut trailing: Vec<(ModuleId, usize, Element<'a, Message>)> = Vec::new();
         let mut group_island = None;
+        // The fold id of the last cell drawn, for a slot's `after`.
+        let mut last = None;
 
-        for id in ids {
-            let content = match id {
-                // Once only: a second placement would be a second count of
-                // the same cells.
-                ModuleId::Overflow if fold.slots.iter().any(|slot| slot.id == id) => None,
-                ModuleId::Overflow => Some(crate::overflow::cell(fold.current.len(), ctx)),
-                id => self.modules.view(id, ctx),
-            };
-            let Some(content) = content else {
-                continue;
-            };
-            let island = id.island();
-            let priority = crate::overflow::priority(&self.config, id);
-            let Some(slot) = fold.slot(crate::overflow::Slot {
-                region,
-                id,
-                island,
-                priority,
-                trailing: false,
-            }) else {
-                continue;
-            };
-            let accessory = self.modules.accessory(id, ctx).and_then(|accessory| {
-                let slot = fold.slot(crate::overflow::Slot {
-                    region,
+        for placed in ids {
+            for cell in self.cells(placed, host, ctx, fold) {
+                let Cell {
                     id,
+                    fold_id,
+                    island,
+                    after,
+                    content,
+                } = cell;
+                let priority = crate::overflow::priority(&self.config, fold_id);
+                let Some(slot) = fold.slot(crate::overflow::Slot {
+                    region,
+                    id: fold_id,
                     island,
                     priority,
-                    trailing: true,
-                })?;
-                Some((slot, accessory))
-            });
-            let shown = match id {
-                ModuleId::Overflow => !fold.current.is_empty(),
-                id => !fold.folded(id),
-            };
-            if !shown {
-                // Padded and wrapped as on the bar, so the width it records is
-                // the width it would take there.
-                let radius = [crate::theme::ISLAND_RADIUS; 4];
-                let cell = self.cell(surface, island.opened(), id, content, radius, ctx);
-                let probe = fold.probe(slot, cell);
-                fold.hide(probe);
-                if let Some((slot, accessory)) = accessory {
-                    let cell = self.cell(surface, island.opened(), id, accessory, radius, ctx);
+                    trailing: false,
+                    after,
+                }) else {
+                    continue;
+                };
+                let accessory = self.modules.accessory(id, ctx).and_then(|accessory| {
+                    let slot = fold.slot(crate::overflow::Slot {
+                        region,
+                        id: fold_id,
+                        island,
+                        priority,
+                        trailing: true,
+                        after: None,
+                    })?;
+                    Some((slot, accessory))
+                });
+                let shown = match fold_id {
+                    ModuleId::Overflow => !fold.current.is_empty(),
+                    id => !fold.folded(id),
+                };
+                if !shown {
+                    // Padded and wrapped as on the bar, so the width it records
+                    // is the width it would take there.
+                    let radius = [crate::theme::ISLAND_RADIUS; 4];
+                    let cell = self.cell(surface, island.opened(), id, content, radius, ctx);
                     let probe = fold.probe(slot, cell);
                     fold.hide(probe);
+                    if let Some((slot, accessory)) = accessory {
+                        let cell = self.cell(surface, island.opened(), id, accessory, radius, ctx);
+                        let probe = fold.probe(slot, cell);
+                        fold.hide(probe);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            // A `Join` continues the island to its left; anything else closes it
-            // and opens its own. There has to be an island to continue: first in
-            // the region, or after a module that paints none, a `Join` opens one
-            // rather than losing its background to a neighbour that has none.
-            let joins = island.joins(group_island);
-            if !joins && !group.is_empty() {
-                group.append(&mut trailing);
-                row = row.push(self.island_group(
-                    surface,
-                    group_island,
-                    std::mem::take(&mut group),
-                    ctx,
-                    fold,
-                ));
-            }
-            if !joins {
-                group_island = Some(island.opened());
-            }
-            group.push((id, slot, content));
-            if let Some((slot, accessory)) = accessory {
-                trailing.push((id, slot, accessory));
+                // A `Join` continues the island to its left; anything else
+                // closes it and opens its own. There has to be an island to
+                // continue: first in the region, or after a module that paints
+                // none, a `Join` opens one rather than losing its background to
+                // a neighbour that has none. The width model in
+                // `crate::overflow` reads the same rule off the same slots.
+                let joins =
+                    after.is_some_and(|after| last == Some(after)) || island.joins(group_island);
+                if !joins && !group.is_empty() {
+                    group.append(&mut trailing);
+                    row = row.push(self.island_group(
+                        surface,
+                        group_island,
+                        std::mem::take(&mut group),
+                        ctx,
+                        fold,
+                    ));
+                }
+                if !joins {
+                    group_island = Some(island.opened());
+                }
+                last = Some(fold_id);
+                group.push((id, slot, content));
+                if let Some((slot, accessory)) = accessory {
+                    trailing.push((id, slot, accessory));
+                }
             }
         }
         if !group.is_empty() {
@@ -1122,6 +1273,61 @@ impl Bar {
         }
 
         row.into()
+    }
+
+    /// The cells `placed` draws: its own, or a group's members', led by the
+    /// `⋯` cell when the group hosts it. The first member opens the pill, or
+    /// joins the `⋯` cell's while that shows; the rest join it.
+    fn cells<'a>(
+        &'a self,
+        placed: ModuleId,
+        host: Option<ModuleId>,
+        ctx: &Ctx,
+        fold: &crate::overflow::Fold<'a>,
+    ) -> Vec<Cell<'a>> {
+        let overflow = || {
+            // Once only: a second placement would be a second count of the
+            // same cells. A folded group counts as the cells it folds.
+            (!fold.slots.iter().any(|slot| slot.id == ModuleId::Overflow)).then(|| {
+                let count = fold
+                    .current
+                    .iter()
+                    .map(|&id| self.config.members(id).len().max(1))
+                    .sum();
+                Cell::alone(ModuleId::Overflow, crate::overflow::cell(count, ctx))
+            })
+        };
+        match placed {
+            ModuleId::Overflow => overflow().into_iter().collect(),
+            ModuleId::Group(_) => {
+                let hosts = host == Some(placed);
+                let mut cells: Vec<Cell<'a>> = hosts.then(overflow).flatten().into_iter().collect();
+                let mut first = true;
+                for &member in self.config.members(placed) {
+                    let Some(content) = self.modules.view(member, ctx) else {
+                        continue;
+                    };
+                    cells.push(Cell {
+                        id: member,
+                        fold_id: placed,
+                        island: match first {
+                            true => crate::theme::Island::Start,
+                            false => crate::theme::Island::Join,
+                        },
+                        after: (first && hosts).then_some(ModuleId::Overflow),
+                        content,
+                    });
+                    first = false;
+                }
+                cells
+            }
+            id => self
+                .modules
+                .view(id, ctx)
+                .map(|content| Cell::alone(id, content))
+                .into_iter()
+                .collect(),
+        }
     }
 
     fn island_group<'a>(
@@ -1268,29 +1474,13 @@ impl Bar {
     }
 }
 
-fn popup_min_width(module: ModuleId) -> f32 {
-    if module == ModuleId::Date {
-        1.0
-    } else {
-        POPUP_MIN_WIDTH
-    }
-}
-
-fn popup_max_width(module: ModuleId) -> f32 {
-    if module == ModuleId::Date {
-        CALENDAR_MAX_WIDTH
-    } else {
-        POPUP_MAX_WIDTH
-    }
-}
-
-fn popup_positioner(anchor: Rectangle, size: (u32, u32), module: ModuleId) -> SctkPositioner {
+fn popup_positioner(anchor: Rectangle, size: (u32, u32), (min, max): (f32, f32)) -> SctkPositioner {
     SctkPositioner {
         size: Some(size),
         size_limits: Limits::NONE
-            .min_width(popup_min_width(module))
+            .min_width(min)
             .min_height(1.0)
-            .max_width(popup_max_width(module))
+            .max_width(max)
             .max_height(POPUP_MAX_HEIGHT),
         anchor_rect: Rectangle {
             x: anchor.x.round() as i32,
@@ -1374,8 +1564,12 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
+            Self::with(Config::default())
+        }
+
+        fn with(config: Config) -> Self {
             Self {
-                bar: Bar::init(Core::default(), Config::default()).0,
+                bar: Bar::init(Core::default(), config).0,
                 parent: SurfaceId::unique(),
             }
         }
@@ -1429,6 +1623,68 @@ mod tests {
         fn module(&self) -> Option<ModuleId> {
             self.bar.popup.as_ref().map(|popup| popup.module)
         }
+
+        fn expanded(&self) -> Option<ModuleId> {
+            self.bar.popup.as_ref().and_then(|popup| popup.expanded)
+        }
+    }
+
+    /// A tabs group of the two modules that always have a popup.
+    fn grouped() -> (Harness, ModuleId) {
+        let config = Config::from_toml(
+            r#"
+            left = []
+            center = []
+            right = ["group:pair"]
+            [groups.pair]
+            members = ["date", "power"]
+            "#,
+        )
+        .unwrap();
+        (Harness::with(config), ModuleId::group("pair"))
+    }
+
+    #[tokio::test]
+    async fn a_member_opens_its_groups_popup_and_another_only_switches_the_part() {
+        let (mut h, pair) = grouped();
+        let (sent, _) = h.toggle(A);
+        let id = h.id();
+        assert_eq!(sent, [Sent::Open(id)]);
+        assert_eq!((h.module(), h.expanded()), (Some(pair), Some(A)));
+        // The pointer is on the island and then in the popup; the popup does
+        // not chase it.
+        assert_eq!(h.toggle(B), (vec![], false));
+        assert_eq!((h.id(), h.expanded()), (id, Some(B)));
+        assert_eq!(h.step(Message::Expand(Some(A))), (vec![], false));
+        assert_eq!(h.expanded(), Some(A));
+        // Tabs always show one: collapsing lands on the first.
+        h.step(Message::Expand(None));
+        assert_eq!(h.expanded(), Some(A));
+        // The expanded member again closes it.
+        assert_eq!(h.toggle(A), (vec![Sent::Destroy(id)], true));
+        assert_eq!(h.module(), None);
+    }
+
+    #[tokio::test]
+    async fn a_group_toggled_by_name_opens_on_its_first_tab_and_closes_whole() {
+        let (mut h, pair) = grouped();
+        h.toggle(pair);
+        let id = h.id();
+        assert_eq!((h.module(), h.expanded()), (Some(pair), Some(A)));
+        assert_eq!(h.toggle(pair), (vec![Sent::Destroy(id)], true));
+    }
+
+    #[tokio::test]
+    async fn an_answer_closes_the_group_popup_only_while_its_part_is_shown() {
+        let (mut h, _) = grouped();
+        h.toggle(B);
+        let id = h.id();
+        assert_eq!(h.step(Message::ClosePopupOf(A)), (vec![], false));
+        assert!(h.module().is_some());
+        assert_eq!(
+            h.step(Message::ClosePopupOf(B)),
+            (vec![Sent::Destroy(id)], true)
+        );
     }
 
     #[tokio::test]

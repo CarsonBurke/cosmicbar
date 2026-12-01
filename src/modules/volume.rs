@@ -55,6 +55,8 @@ const HEADSET: &str = "\u{f02ce}";
 const HEADSET_MUTED: &str = "\u{f02d0}";
 /// nf-md-microphone / _off: `format-source{,-muted}`.
 const MIC: &str = "\u{f036c}";
+/// A device's name on its chip in the quick settings, in characters.
+const DEVICE_CHIP: usize = 14;
 const MIC_MUTED: &str = "\u{f036d}";
 
 /// Step per wheel notch. `volume.sh` defaulted to 1, but its keybinds pass 5.
@@ -472,6 +474,69 @@ impl State {
             }
         }
 
+        Some(self.playing(card, ctx).build())
+    }
+
+    /// Output and input as the quick settings show them: one slider each with
+    /// its mute toggle and level, and the device's name, which opens `more`:
+    /// the rest of this popup, below the sliders.
+    pub fn levels(&self, ctx: &Ctx, more: Message) -> Vec<Element<'_, Message>> {
+        if !self.connected {
+            return Vec::new();
+        }
+        [(Kind::Sink, self.sink()), (Kind::Source, self.source())]
+            .into_iter()
+            .filter_map(|(kind, device)| {
+                let device = device?;
+                let pct = self.shown(kind, device.index, device.pct);
+                Some(
+                    widget::Row::new()
+                        .push(self.slider_row(ctx, kind, device.index, pct, device.mute, true))
+                        .push(crate::theme::text_fixed(
+                            pct.to_string(),
+                            "100",
+                            ctx.small(),
+                            cosmic::theme::Text::Color(ctx.palette.muted()),
+                        ))
+                        .push(popup::chip(
+                            popup::elide(&device.description, DEVICE_CHIP),
+                            Chip::Plain,
+                            ctx,
+                            Some(more.clone()),
+                        ))
+                        .spacing(popup::GAP)
+                        .align_y(Alignment::Center)
+                        .into(),
+                )
+            })
+            .collect()
+    }
+
+    /// What the popup holds besides the two levels: which device each goes
+    /// to, and what is playing. The quick settings' expanded section.
+    pub fn mixer(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
+        if !self.connected {
+            return None;
+        }
+        let mut card = Card::new();
+        for (kind, current, all) in [
+            (Kind::Sink, self.sink(), &self.sinks),
+            (Kind::Source, self.source(), &self.sources),
+        ] {
+            if let Some(current) = current.filter(|_| all.len() > 1) {
+                card = card.block(switch_block(ctx, kind, current, all));
+            }
+        }
+        if self.streams.iter().all(|stream| stream.corked) {
+            card = card.block(popup::detail("nothing is playing", ctx));
+        }
+        Some(self.playing(card, ctx).build())
+    }
+
+    /// The streams that are playing, each with its own level, and the last
+    /// error, closing `card`.
+    fn playing<'a>(&'a self, mut card: Card<'a>, ctx: &Ctx) -> Card<'a> {
+        let palette = ctx.palette;
         let live: Vec<&AppStream> = self.streams.iter().filter(|s| !s.corked).collect();
         if !live.is_empty() {
             let mut list = popup::column().push(popup::section("playing", ctx));
@@ -494,13 +559,9 @@ impl State {
             // the bar's, so this is the block that scrolls.
             card = card.list(list);
         }
-
-        Some(
-            card.maybe(self.error.as_ref().map(|error| {
-                popup::detail(error.as_str(), ctx).class(cosmic::theme::Text::Color(palette.red))
-            }))
-            .build(),
-        )
+        card.maybe(self.error.as_ref().map(|error| {
+            popup::detail(error.as_str(), ctx).class(cosmic::theme::Text::Color(palette.red))
+        }))
     }
 
     fn slider_row<'a>(

@@ -14,7 +14,7 @@
 //! (waybar polled at 10s), on a blocking thread because the popup's
 //! process list opens `/proc/<pid>/statm` for every process.
 
-mod origin;
+pub(crate) mod origin;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -143,12 +143,27 @@ pub struct State {
     used: History,
     stalled: History,
     chart: Plot,
+    /// A group's process table is on screen and lists resident memory for
+    /// every process: the popup's own ranking is not scanned.
+    table: bool,
 }
 
-/// `open` is part of the subscription's identity, so opening the popup
+/// What a poll reads beyond `/proc/meminfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Depth {
+    /// Someone is looking: every poll is sent.
+    detailed: bool,
+    /// The per-process RSS ranking.
+    processes: bool,
+}
+
+/// The depth is part of the subscription's identity, so opening the popup
 /// restarts this stream with the per-process scan switched on.
-fn stream(open: &bool) -> impl Stream<Item = Message> + use<> {
-    let detailed = *open;
+fn stream(depth: &Depth) -> impl Stream<Item = Message> + use<> {
+    let Depth {
+        detailed,
+        processes,
+    } = *depth;
     cosmic::iced::stream::channel(4, async move |mut sender| {
         let mut pressure = Pressure::memory();
         // What the last sample sent to the bar drew, while the popup is shut.
@@ -156,7 +171,7 @@ fn stream(open: &bool) -> impl Stream<Item = Message> + use<> {
         loop {
             // The meminfo read is trivial, the per-process scan is not; both go
             // to a blocking thread so the surface's executor keeps running.
-            match tokio::task::spawn_blocking(move || sample(detailed)).await {
+            match tokio::task::spawn_blocking(move || sample(processes)).await {
                 Ok(Some(sample)) => {
                     // Used memory holds still for minutes at a time on an idle
                     // desktop: a poll that reads back the same cell is not worth
@@ -193,7 +208,16 @@ fn stream(open: &bool) -> impl Stream<Item = Message> + use<> {
 impl State {
     /// `open` selects the sampling depth: the RSS ranking is popup-only.
     pub fn subscription(&self, open: bool) -> Subscription<Message> {
-        Subscription::run_with(open, stream)
+        let depth = Depth {
+            detailed: open,
+            processes: open && !self.table,
+        };
+        Subscription::run_with(depth, stream)
+    }
+
+    /// Whether a group's process table lists this module's processes.
+    pub fn set_table(&mut self, table: bool) {
+        self.table = table;
     }
 
     pub fn update(&mut self, event: Event) -> Task<Message> {
@@ -249,6 +273,17 @@ impl State {
     }
 
     pub fn popup(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
+        self.popup_with(ctx, Vec::new(), None)
+    }
+
+    /// The popup with `marks` on its chart and `table` right under it, as a
+    /// group's tab shows it.
+    pub fn popup_with<'a>(
+        &'a self,
+        ctx: &Ctx,
+        marks: Vec<plot::Mark>,
+        table: Option<Element<'a, Message>>,
+    ) -> Option<Element<'a, Message>> {
         let sample = self.sample.as_ref()?;
         let palette = &ctx.palette;
         let percent = sample.percent();
@@ -302,8 +337,10 @@ impl State {
                         "waiting %",
                     ),
                 ],
+                marks,
                 ctx,
             ))
+            .maybe(table)
             .block(
                 popup::column()
                     .push(popup::section("breakdown", ctx))
@@ -421,9 +458,9 @@ fn meter<'a>(sample: &Sample, palette: &Palette, height: f32) -> Element<'a, Mes
 }
 
 /// `None` only when `/proc/meminfo` is unreadable, which keeps the last good
-/// value on screen instead of showing zeroes. `detailed` adds the popup-only
+/// value on screen instead of showing zeroes. `processes` adds the popup-only
 /// per-process scan.
-fn sample(detailed: bool) -> Option<Sample> {
+fn sample(processes: bool) -> Option<Sample> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let mut sample = Sample::default();
     for line in text.lines() {
@@ -450,7 +487,7 @@ fn sample(detailed: bool) -> Option<Sample> {
     if sample.total_kib == 0 {
         return None;
     }
-    if detailed {
+    if processes {
         sample.top = top_processes();
     }
     Some(sample)

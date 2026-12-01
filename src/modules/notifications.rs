@@ -484,6 +484,29 @@ impl State {
 
     /// Mirrors `popup`'s own test, so the bar can ask which cells are
     /// clickable without building any popup's contents.
+    /// The quick-settings tile: do not disturb, and when it lifts.
+    pub fn tile(&self) -> Option<crate::modules::group::Tile<'_>> {
+        let dnd = self.snapshot.as_ref()?.dnd();
+        Some(crate::modules::group::Tile {
+            glyph: if dnd { BELL_DND_IDLE } else { BELL_IDLE },
+            name: "Do not disturb",
+            detail: match (dnd, self.timed) {
+                (false, _) => "off".into(),
+                (true, Some(timed)) => format!(
+                    "until {}",
+                    crate::bar::local(timed.until_ms).strftime("%H:%M")
+                )
+                .into(),
+                (true, None) => "on".into(),
+            },
+            on: dnd,
+            toggle: Some(event_message(Event::Silence(match dnd {
+                true => Silence::Off,
+                false => Silence::On,
+            }))),
+        })
+    }
+
     pub fn has_popup(&self) -> bool {
         self.snapshot.is_some()
     }

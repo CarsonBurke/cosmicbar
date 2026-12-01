@@ -48,6 +48,9 @@ use cosmic::iced::Subscription;
 /// Config and control name of [`ModuleId::Overflow`].
 const OVERFLOW: &str = "overflow";
 
+/// Prefix of a group's config and control name, `group:<name>`.
+const GROUP: &str = "group:";
+
 /// Horizontal padding inside an island, in logical pixels.
 pub const ISLAND_PADDING: f32 = 10.0;
 
@@ -100,7 +103,11 @@ pub mod niri;
 /// declared in the config, so there are as many of them as the user asked for.
 pub mod extension;
 
-/// Extension names come from the config, but a [`ModuleId`] is `Copy` and has
+/// Modules drawn as one island with one popup. Not in the registry either:
+/// groups are declared in the config, like extensions.
+pub mod group;
+
+/// Extension and group names come from the config, but a [`ModuleId`] is `Copy` and has
 /// to stay meaningful for as long as anything holds one — an open popup, a
 /// message already queued, a config reload after that. So each distinct name is
 /// registered once in this table and carried as its index. The table only ever
@@ -159,6 +166,9 @@ macro_rules! modules {
             /// The `⋯` cell that holds what a narrow bar folds away. Drawn by
             /// the bar itself, not a module; see [`crate::overflow`].
             Overflow,
+            /// Modules drawn as one island with one popup, declared in the
+            /// config. The payload identifies its name; see [`ModuleId::group`].
+            Group(u32),
         }
 
         impl ModuleId {
@@ -171,7 +181,7 @@ macro_rules! modules {
             /// named by the config, so there is no fixed set to index into.
             pub fn bit(self) -> Option<u32> {
                 match self {
-                    Self::Extension(_) | Self::Overflow => None,
+                    Self::Extension(_) | Self::Overflow | Self::Group(_) => None,
                     id => Self::ALL.iter().position(|other| *other == id).map(|at| at as u32),
                 }
             }
@@ -186,7 +196,15 @@ macro_rules! modules {
                         std::borrow::Cow::Owned(format!("extension:{}", interned(index)))
                     }
                     Self::Overflow => std::borrow::Cow::Borrowed(OVERFLOW),
+                    Self::Group(index) => {
+                        std::borrow::Cow::Owned(format!("{GROUP}{}", interned(index)))
+                    }
                 }
+            }
+
+            /// The id of the group declared as `[groups.<name>]`.
+            pub fn group(name: &str) -> Self {
+                Self::Group(intern(name))
             }
 
             /// The id of the extension declared under `name` in the config.
@@ -200,6 +218,9 @@ macro_rules! modules {
                     // are resolved against the declared extensions, and one
                     // with no entry simply draws nothing.
                     return (!rest.is_empty()).then(|| Self::extension(rest));
+                }
+                if let Some(rest) = name.strip_prefix(GROUP) {
+                    return (!rest.is_empty()).then(|| Self::group(rest));
                 }
                 if name == OVERFLOW {
                     return Some(Self::Overflow);
@@ -215,6 +236,9 @@ macro_rules! modules {
                 if let Some(rest) = name.strip_prefix("extension:") {
                     return interned_index(rest).map(Self::Extension);
                 }
+                if let Some(rest) = name.strip_prefix(GROUP) {
+                    return interned_index(rest).map(Self::Group);
+                }
                 if name == OVERFLOW {
                     return Some(Self::Overflow);
                 }
@@ -226,7 +250,7 @@ macro_rules! modules {
                 match self {
                     $(Self::$variant => $module::ISLAND,)*
                     Self::Extension(_) => extension::ISLAND,
-                    Self::Overflow => Island::Start,
+                    Self::Overflow | Self::Group(_) => Island::Start,
                 }
             }
         }
@@ -239,6 +263,8 @@ macro_rules! modules {
             Extension(u32, extension::Event),
             /// From niri's event stream, which `workspaces` and `taskbar` share.
             Niri(niri::Event),
+            /// For the groups' shared popup state: the process table, mlq.
+            Group(group::Event),
         }
 
         impl ModuleEvent {
@@ -249,6 +275,7 @@ macro_rules! modules {
                     $(Self::$variant(_) => Cow::Borrowed(stringify!($module)),)*
                     Self::Extension(index, _) => ModuleId::Extension(*index).name(),
                     Self::Niri(_) => Cow::Borrowed("niri"),
+                    Self::Group(_) => Cow::Borrowed("group"),
                 }
             }
         }
@@ -260,28 +287,31 @@ macro_rules! modules {
             /// One entry per placed extension, keyed by its name index. Built
             /// from the config by [`Modules::sync_extensions`].
             pub extensions: BTreeMap<u32, extension::State>,
+            /// The declared groups, and what their popups share.
+            pub group: group::State,
             /// The popup on screen as of the last `set_popup`, so a close is
             /// seen once, as a transition, rather than on every update.
-            open: Option<ModuleId>,
+            open: Option<Open>,
         }
 
         impl Modules {
             /// Push subscriptions for the modules that are actually placed.
-            /// `popup` is the module whose popup is open, so a module can
-            /// stream extra detail only while it is on screen.
+            /// `popup` is the popup that is open, so a module can stream extra
+            /// detail only while it is on screen; see [`Modules::shows`].
             pub fn subscriptions(
                 &self,
                 config: &Config,
-                popup: Option<ModuleId>,
+                popup: Option<Open>,
             ) -> Vec<Subscription<Message>> {
                 let mut subscriptions = Vec::new();
                 $(if config.wants(ModuleId::$variant) {
                     subscriptions
-                        .push(self.$module.subscription(popup == Some(ModuleId::$variant)));
+                        .push(self.$module.subscription(self.shows(popup, ModuleId::$variant)));
                 })*
                 // An extension is a push source whose popup state travels as a
                 // command, so it needs no `open` here: see `set_popup`.
                 subscriptions.extend(self.extensions.values().map(extension::State::subscription));
+                subscriptions.push(self.group.subscription(popup));
                 subscriptions
             }
 
@@ -337,20 +367,37 @@ macro_rules! modules {
 
             /// Tell each extension whether its popup is the one on screen, so a
             /// program only gathers popup detail while it can be seen.
-            pub fn set_popup(&mut self, open: Option<ModuleId>) {
+            pub fn set_popup(&mut self, open: Option<Open>) {
                 // Popup dismissal can originate at the compositor, output
                 // removal or another module. Transient gestures, destructive
                 // confirmations and settled row outcomes belong to the
-                // visible popup, not the next one.
-                if let Some(closed) = self.open.filter(|closed| open != Some(*closed)) {
-                    self.dismissed(closed);
-                }
-                if let Some(opened) = open.filter(|opened| self.open != Some(*opened)) {
-                    self.opened(opened);
+                // visible popup, not the next one. A group's popup shows
+                // several modules, and moving between its members hides one
+                // and shows another without the popup closing.
+                let before = self.open;
+                if before != open {
+                    let gone: Vec<ModuleId> = self
+                        .candidates(before)
+                        .filter(|&id| self.shows(before, id) && !self.shows(open, id))
+                        .collect();
+                    let new: Vec<ModuleId> = self
+                        .candidates(open)
+                        .filter(|&id| self.shows(open, id) && !self.shows(before, id))
+                        .collect();
+                    gone.into_iter().for_each(|id| self.dismissed(id));
+                    new.into_iter().for_each(|id| self.opened(id));
+                    let table = self.group.table(open);
+                    self.cpu.set_table(table);
+                    self.memory.set_table(table);
+                    self.gpu.set_table(table);
+                    self.group.set_table(table);
                 }
                 self.open = open;
+                let group = &self.group;
                 for (index, state) in &mut self.extensions {
-                    state.set_open(open == Some(ModuleId::Extension(*index)));
+                    state.set_open(
+                        open.is_some_and(|open| group.shows(open, ModuleId::Extension(*index))),
+                    );
                 }
             }
 
@@ -367,6 +414,7 @@ macro_rules! modules {
                         self.niri(&event);
                         Task::none()
                     }
+                    ModuleEvent::Group(event) => self.group.update(event),
                 }
             }
 
@@ -377,7 +425,8 @@ macro_rules! modules {
                     ModuleId::Extension(index) => {
                         self.extensions.get(&index)?.view(ctx)
                     }
-                    ModuleId::Overflow => None,
+                    // The bar draws a group's island from its members' cells.
+                    ModuleId::Overflow | ModuleId::Group(_) => None,
                 }
             }
 
@@ -389,6 +438,10 @@ macro_rules! modules {
                     $(ModuleId::$variant => self.$module.popup(ctx),)*
                     ModuleId::Extension(index) => self.extensions.get(&index)?.popup(ctx),
                     ModuleId::Overflow => None,
+                    ModuleId::Group(_) => {
+                        let expanded = self.open.filter(|open| open.id == id)?.expanded;
+                        group::popup(self, id, expanded, ctx)
+                    }
                 }
             }
 
@@ -401,15 +454,29 @@ macro_rules! modules {
                         .get(&index)
                         .is_some_and(extension::State::has_popup),
                     ModuleId::Overflow => false,
+                    // Quick settings always have something of each member to
+                    // show, a tile, a slider or its cell; tabs only the members
+                    // with a popup of their own.
+                    ModuleId::Group(_) => match self.group.layout(id) {
+                        Some(crate::config::GroupLayout::Quick) => {
+                            !self.group.members(id).is_empty()
+                        }
+                        Some(crate::config::GroupLayout::Tabs) => self
+                            .group
+                            .members(id)
+                            .iter()
+                            .any(|&member| self.has_popup(member)),
+                        None => false,
+                    },
                 }
             }
 
             /// True when any placed module renders per-second detail. `popup` is
-            /// the module whose popup is open, if any: per-second detail that
-            /// only exists inside a popup does not wake the bar while it is shut.
-            pub fn fast_tick(&self, config: &Config, popup: Option<ModuleId>) -> bool {
+            /// the popup that is open, if any: per-second detail that only
+            /// exists inside a popup does not wake the bar while it is shut.
+            pub fn fast_tick(&self, config: &Config, popup: Option<Open>) -> bool {
                 $(if config.wants(ModuleId::$variant)
-                    && self.$module.fast_tick(popup == Some(ModuleId::$variant))
+                    && self.$module.fast_tick(self.shows(popup, ModuleId::$variant))
                 {
                     return true;
                 })*
@@ -442,7 +509,47 @@ modules! {
     Power => power,
 }
 
+/// The popup on screen: a module's own, or a group's with one member's part
+/// of it expanded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Open {
+    pub id: ModuleId,
+    /// The member of the group `id` whose part is expanded: the tab shown, or
+    /// the section open under the quick settings. `None` outside a group.
+    pub expanded: Option<ModuleId>,
+}
+
+/// A module's own popup.
+impl From<ModuleId> for Open {
+    fn from(id: ModuleId) -> Self {
+        Self { id, expanded: None }
+    }
+}
+
 impl Modules {
+    /// Whether `id`'s detail is on screen in `open`: its own popup, or a part
+    /// of a group's that needs what the module gathers only while it is seen.
+    /// Subscriptions and `fast_tick` ask this, so a member of an open group
+    /// streams its popup detail exactly when that detail is drawn.
+    pub fn shows(&self, open: Option<Open>, id: ModuleId) -> bool {
+        open.is_some_and(|open| self.group.shows(open, id))
+    }
+
+    /// Every module `open` could show: what [`Self::shows`] is asked about.
+    fn candidates(&self, open: Option<Open>) -> impl Iterator<Item = ModuleId> + '_ {
+        open.into_iter().flat_map(|open| {
+            std::iter::once(open.id).chain(self.group.members(open.id).iter().copied())
+        })
+    }
+
+    /// The member a group's popup opens on when asked for `expanded`: that
+    /// one if it has a part to expand, else none for quick settings and the
+    /// first tab that has one for tabs.
+    pub fn expanded(&self, group: ModuleId, expanded: Option<ModuleId>) -> Option<ModuleId> {
+        self.group
+            .expanded(group, expanded, |member| self.has_popup(member))
+    }
+
     /// `id`'s popup just left the screen. Only modules holding state that
     /// belongs to an open popup are told; their dismissals return no work.
     fn dismissed(&mut self, id: ModuleId) {
@@ -477,6 +584,7 @@ impl Modules {
         );
         self.taskbar.configure(needs, taskbar);
         self.date.set_next_event(config.next_event);
+        self.group.configure(config);
     }
 
     /// One niri event, for both modules drawn from it. Both keep their own
@@ -516,6 +624,13 @@ impl Modules {
     /// that read keys of their own are listed.
     pub fn claims(&self, id: ModuleId) -> crate::focus::Claims {
         match id {
+            // Only the expanded part of a group's popup reads keys.
+            ModuleId::Group(_) => self
+                .open
+                .filter(|open| open.id == id)
+                .and_then(|open| open.expanded)
+                .map(|member| self.claims(member))
+                .unwrap_or_default(),
             ModuleId::Power => self.power.claims(),
             ModuleId::Notifications => self.notifications.claims(),
             ModuleId::Brightness => self.brightness.claims(),
@@ -540,6 +655,13 @@ impl Modules {
         text: Option<&str>,
     ) -> crate::focus::Keyed {
         match id {
+            ModuleId::Group(_) => match self.open.filter(|open| open.id == id) {
+                Some(Open {
+                    expanded: Some(member),
+                    ..
+                }) => self.key(member, key, modifiers, text),
+                _ => crate::focus::Keyed::Pass,
+            },
             ModuleId::Taskbar => self.taskbar.key(key, modifiers, text),
             ModuleId::Workspaces => self.workspaces.key(key, modifiers, text),
             _ => crate::focus::Keyed::Pass,
@@ -589,7 +711,7 @@ impl<'de> Deserialize<'de> for ModuleId {
         let name = String::deserialize(deserializer)?;
         Self::parse(&name).ok_or_else(|| {
             serde::de::Error::custom(format!(
-                "unknown module `{name}`; known modules: {}",
+                "unknown module `{name}`; known modules: extension:<name>, group:<name>, {}",
                 Self::ALL
                     .iter()
                     .map(|id| id.name())

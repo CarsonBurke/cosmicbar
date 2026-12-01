@@ -96,6 +96,8 @@ enum Block<'a> {
     Padded(Element<'a, Message>),
     /// Full bleed and scrolling, with its content padded instead.
     List(Element<'a, Message>),
+    /// Full bleed: another card, which pads its own blocks.
+    Card(Element<'a, Message>),
 }
 
 impl<'a> Card<'a> {
@@ -136,6 +138,16 @@ impl<'a> Card<'a> {
         self
     }
 
+    /// A whole built card as one block: a group's popup holds the expanded
+    /// member's own card. It pads its own blocks, so it is not inset again,
+    /// and the hairline above it is this card's like any other.
+    pub fn card(mut self, card: Option<Element<'a, Message>>) -> Self {
+        if let Some(card) = card {
+            self.blocks.push(Block::Card(card));
+        }
+        self
+    }
+
     pub fn build(self) -> Element<'a, Message> {
         self.build_with_width(Length::Fill)
     }
@@ -172,6 +184,7 @@ impl<'a> Card<'a> {
                         .into()
                 }
                 Block::List(content) => scroll(content, LIST_HEIGHT),
+                Block::Card(content) => content,
             });
         }
         // Pushing a Fill divider promotes the column's inferred width to Fill.

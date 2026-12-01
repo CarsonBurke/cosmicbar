@@ -3,7 +3,7 @@
 //! A malformed or missing config never prevents the bar from coming up; the
 //! defaults below are the shipped layout.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -76,6 +76,13 @@ pub struct Config {
     /// lower folds into the `⋯` cell first. A module not named here keeps its
     /// default; see [`crate::overflow::default_priority`].
     pub overflow_priority: HashMap<ModuleId, u8>,
+    /// Modules drawn as one island with one popup. A region places one by
+    /// name, as `group:<name>`; see [`Group`].
+    pub groups: BTreeMap<String, Group>,
+    /// Every declared group with its members resolved, in name order. Derived
+    /// from `groups` with the placed mask, for the same reason.
+    #[serde(skip)]
+    resolved: Vec<Resolved>,
     /// Which built-in modules the three regions place, one bit per
     /// [`ModuleId::bit`]. Derived, never read from the file: iced recomputes
     /// every subscription after every message the bar handles, and answering
@@ -97,6 +104,43 @@ pub struct Extension {
     /// Program and arguments. The program is spawned once and left running; it
     /// is restarted, with backoff, if it exits.
     pub command: Vec<String>,
+}
+
+/// One `[groups.<name>]` entry: modules that share an island and a popup.
+///
+/// Each member keeps its own cell, wheel and right-click; a left click on any
+/// of them opens the group's popup with that member's part of it expanded, and
+/// `cosmicbar toggle <member>` does the same. A module placed in a group is
+/// reached through it, so it is not also placed on its own.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    /// The cells, left to right.
+    pub members: Vec<ModuleId>,
+    /// How the popup is laid out. Defaults to `quick` for a group named
+    /// `status` and `tabs` for any other.
+    #[serde(default)]
+    pub layout: Option<GroupLayout>,
+}
+
+/// The shape of a group's popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GroupLayout {
+    /// Quick settings: tiles for what is on or off, sliders for levels, and the
+    /// clicked member's own section below them.
+    Quick,
+    /// One tab per member, the clicked one selected. cpu, memory and gpu tabs
+    /// share a history chart and one process table.
+    Tabs,
+}
+
+/// A declared group, as the bar uses it.
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    pub id: ModuleId,
+    pub layout: GroupLayout,
+    pub members: Vec<ModuleId>,
 }
 
 /// Scope of the taskbar strip. The taskbar popup is not affected: it always
@@ -167,6 +211,8 @@ impl Default for Config {
             // shipped bar spawns none.
             extensions: Vec::new(),
             overflow_priority: HashMap::new(),
+            groups: BTreeMap::new(),
+            resolved: Vec::new(),
             placed: 0,
         }
         .indexed()
@@ -216,6 +262,18 @@ impl Config {
             config.font_size.is_finite() && config.font_size > 0.0,
             "font_size must be finite and positive"
         );
+        for (name, group) in &config.groups {
+            anyhow::ensure!(!name.is_empty(), "a group needs a name");
+            // A group is a popup of its own, and the `⋯` cell holds groups:
+            // neither can sit inside one.
+            if let Some(member) = group
+                .members
+                .iter()
+                .find(|member| matches!(member, ModuleId::Group(_) | ModuleId::Overflow))
+            {
+                anyhow::bail!("group `{name}`: `{}` cannot be a member", member.name());
+            }
+        }
         Ok(config)
     }
 
@@ -389,13 +447,44 @@ impl Config {
             || name.is_some_and(|name| self.outputs.iter().any(|wanted| wanted == name))
     }
 
-    /// Every module placed in any region, in layout order.
+    /// Every module placed in any region, in layout order: a placed group and
+    /// then its members.
     pub fn modules(&self) -> impl Iterator<Item = ModuleId> + '_ {
         self.left
             .iter()
             .chain(self.center.iter())
             .chain(self.right.iter())
+            .flat_map(|&id| std::iter::once(id).chain(self.members(id).iter().copied()))
+    }
+
+    /// A group's members, left to right; empty for anything that is not a
+    /// declared group.
+    pub fn members(&self, group: ModuleId) -> &[ModuleId] {
+        self.group(group).map_or(&[], |group| &group.members)
+    }
+
+    /// A declared group, placed or not.
+    pub fn group(&self, group: ModuleId) -> Option<&Resolved> {
+        match group {
+            ModuleId::Group(_) => self.resolved.iter().find(|resolved| resolved.id == group),
+            _ => None,
+        }
+    }
+
+    /// Every declared group.
+    pub fn groups(&self) -> &[Resolved] {
+        &self.resolved
+    }
+
+    /// The placed group `member` is drawn in, if any. A module named by two
+    /// groups belongs to the first one placed.
+    pub fn group_of(&self, member: ModuleId) -> Option<ModuleId> {
+        self.left
+            .iter()
+            .chain(self.center.iter())
+            .chain(self.right.iter())
             .copied()
+            .find(|&id| self.members(id).contains(&member))
     }
 
     /// The placed built-in modules, as a bitmask. Both callers of this are
@@ -412,6 +501,18 @@ impl Config {
     }
 
     fn indexed(mut self) -> Self {
+        self.resolved = self
+            .groups
+            .iter()
+            .map(|(name, group)| Resolved {
+                id: ModuleId::group(name),
+                layout: group.layout.unwrap_or(match name.as_str() {
+                    "status" => GroupLayout::Quick,
+                    _ => GroupLayout::Tabs,
+                }),
+                members: group.members.clone(),
+            })
+            .collect();
         self.placed = self.mask();
         self
     }
@@ -439,8 +540,56 @@ impl Config {
 }
 
 #[cfg(test)]
+impl Config {
+    /// A config as `load` would build it from `text`.
+    pub fn from_toml(text: &str) -> anyhow::Result<Self> {
+        Self::parse(text).map(Self::indexed)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_places_its_members_and_answers_for_them() {
+        let config = Config::from_toml(
+            r#"
+            left = []
+            center = []
+            right = ["group:status", "power"]
+            [groups.status]
+            members = ["network", "volume"]
+            [groups.system]
+            members = ["cpu"]
+            "#,
+        )
+        .unwrap();
+        let status = ModuleId::group("status");
+        let system = ModuleId::group("system");
+        assert_eq!(
+            config.modules().collect::<Vec<_>>(),
+            [status, ModuleId::Network, ModuleId::Volume, ModuleId::Power]
+        );
+        assert!(config.wants(ModuleId::Volume) && config.wants(status));
+        // Declared but not placed: its members are not on the bar.
+        assert!(!config.wants(ModuleId::Cpu) && !config.wants(system));
+        assert_eq!(config.group_of(ModuleId::Volume), Some(status));
+        assert_eq!(config.group_of(ModuleId::Cpu), None);
+        assert_eq!(config.group_of(ModuleId::Power), None);
+        assert_eq!(config.group(status).unwrap().layout, GroupLayout::Quick);
+        assert_eq!(config.group(system).unwrap().layout, GroupLayout::Tabs);
+    }
+
+    #[test]
+    fn groups_do_not_nest_or_hold_the_overflow_cell() {
+        for member in ["group:other", "overflow"] {
+            let text = format!("[groups.status]\nmembers = [\"{member}\"]");
+            assert!(Config::parse(&text).is_err(), "{member}");
+        }
+        assert!(Config::parse("[groups.status]\nmembers = []\nlayout = \"grid\"").is_err());
+        assert!(Config::parse("[groups.x]\nmembers = [\"cpu\"]\nlayout = \"quick\"").is_ok());
+    }
 
     #[test]
     fn rejects_invalid_geometry() {

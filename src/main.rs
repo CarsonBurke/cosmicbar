@@ -16,6 +16,7 @@ mod hairline;
 mod history;
 mod hover;
 mod modules;
+mod overflow;
 mod persist;
 mod plot;
 mod popup;

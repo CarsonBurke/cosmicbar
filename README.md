@@ -95,6 +95,9 @@ left = ["launcher", "taskbar"]
 center = ["cpu", "memory", "gpu", "workspaces", "idle_inhibitor", "date", "time",
           "network", "bluetooth", "updates", "notifications", "tray"]
 right = ["mpris", "volume", "brightness", "battery", "power"]
+
+[overflow_priority]            # lower folds first on a narrow bar; see below
+tray = 1
 ```
 
 Placing a module is what starts its subscription; leaving it out costs nothing.
@@ -137,10 +140,28 @@ adds the title of the window each output is showing, on outputs at least
 stream, so placing both costs one connection.
 
 The center region stays centered when it fits between the edges. On narrow
-outputs it moves into the free space; if the regions still cannot fit, each
-gets a separate horizontal scroll area. Scroll over passive cells or drag the
-small scrollbar to reach hidden controls. Volume and brightness retain their
-normal wheel actions, and popups follow the visible part of a scrolled cell.
+outputs it moves into the free space; if the regions still cannot fit, the
+least important cells fold into a `⋯` cell, one at a time, until the rest do.
+The `⋯` cell shows how many it holds. Its popup lists them as they would read on
+the bar: click a row for that cell's popup, or right-click it for the cell's
+own right-click action. A folded cell comes back once there is room for it with
+some to spare, so a reading whose width wobbles cannot fold and unfold it over
+and over.
+
+Cells fold lowest `overflow_priority` first, and among equals the one placed
+further right goes first. The defaults run from `tray` (1); `mpris` and
+`updates` (2); `idle_inhibitor` and extensions (3); `cpu`, `memory` and `gpu`
+(4); `bluetooth` (5); `taskbar`, `network` and `brightness` (6); `volume`,
+`notifications` and `battery` (7); `date` and `workspaces` (8) to `time`,
+`launcher` and `power` (9). Name a module, or `extension:<name>`, under
+`[overflow_priority]` to move it. The `⋯` cell sits at the inner end of the right
+region unless a region places `overflow` itself, and `cosmicbar toggle overflow`
+opens its popup.
+
+If the regions still cannot fit with everything folded, each gets a separate
+horizontal scroll area. Scroll over passive cells or drag the small scrollbar
+to reach hidden controls. Volume and brightness retain their normal wheel
+actions, and popups follow the visible part of a scrolled cell.
 
 The calendar popup shows the selected date's events beside the month grid, using
 the enabled, selected calendars shared with GNOME Calendar. Each event carries

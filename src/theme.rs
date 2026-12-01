@@ -245,6 +245,14 @@ impl Island {
             other => other,
         }
     }
+
+    /// Whether a module with this island welds onto the island opened before
+    /// it in its region, `open`: only a continuation, and only of a real
+    /// island. The bar groups cells by this and the overflow fold measures by
+    /// it, so the two cannot disagree about where the hairlines are.
+    pub fn joins(self, open: Option<Self>) -> bool {
+        self == Self::Join && open == Some(Self::Start)
+    }
 }
 
 /// Container style for a module island.

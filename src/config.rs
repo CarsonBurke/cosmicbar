@@ -3,6 +3,7 @@
 //! A malformed or missing config never prevents the bar from coming up; the
 //! defaults below are the shipped layout.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -71,6 +72,10 @@ pub struct Config {
     /// Modules drawn by other processes. A region places one by name, as
     /// `extension:<name>`; see `docs/extensions.md`.
     pub extensions: Vec<Extension>,
+    /// Fold order on a bar too narrow for every cell, keyed by placement name:
+    /// lower folds into the `⋯` cell first. A module not named here keeps its
+    /// default; see [`crate::overflow::default_priority`].
+    pub overflow_priority: HashMap<ModuleId, u8>,
     /// Which built-in modules the three regions place, one bit per
     /// [`ModuleId::bit`]. Derived, never read from the file: iced recomputes
     /// every subscription after every message the bar handles, and answering
@@ -161,6 +166,7 @@ impl Default for Config {
             // Nothing by default: an extension is another program, and the
             // shipped bar spawns none.
             extensions: Vec::new(),
+            overflow_priority: HashMap::new(),
             placed: 0,
         }
         .indexed()

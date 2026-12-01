@@ -32,6 +32,11 @@ struct Hairline {
     scale: f32,
 }
 
+/// How wide, in logical pixels, a hairline drawn at `scale` lays out.
+pub fn width(scale: f32) -> f32 {
+    1.0 / sane(scale)
+}
+
 /// A scale the compositor has not told us yet, or nonsense, draws as 1.
 fn sane(scale: f32) -> f32 {
     match scale.is_finite() && scale > 0.0 {

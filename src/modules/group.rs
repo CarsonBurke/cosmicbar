@@ -429,7 +429,10 @@ fn tile_view<'a>(
     if let Some(more) = more {
         row = row.push(
             widget::button::custom(
+                // In the tile's own ink: the theme's text colour is close to
+                // the accent a switched-on tile is filled with.
                 chevron(expanded == Some(member), ctx)
+                    .class(cosmic::theme::Text::Color(text))
                     .apply(widget::container)
                     .height(Length::Fill)
                     .align_y(Alignment::Center),
@@ -449,13 +452,12 @@ fn tile_view<'a>(
         .into()
 }
 
-fn chevron<'a>(open: bool, ctx: &Ctx) -> Element<'a, Message> {
+fn chevron<'a>(open: bool, ctx: &Ctx) -> cosmic::widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
     crate::theme::icon_text(match open {
         true => CHEVRON_OPEN,
         false => CHEVRON_CLOSED,
     })
     .size(ctx.small())
-    .into()
 }
 
 /// Tabs: one per member with a popup, each its bar cell under its name, and

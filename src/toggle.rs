@@ -9,9 +9,15 @@
 //! It does not flip itself. A press publishes the message it was built with and
 //! the switch keeps drawing the state it was given, until whoever owns that
 //! state says otherwise; a switch that is refused never shows as on.
+//!
+//! It is a focus stop like a button (see [`crate::focus`]): keyboard focus
+//! rings it, Enter presses it, and a click takes the focus away again, so the
+//! ring only ever shows for the keyboard.
 
-use cosmic::iced::advanced::widget::{Tree, tree};
+use cosmic::iced::advanced::widget::operation::Focusable;
+use cosmic::iced::advanced::widget::{Operation, Tree, tree};
 use cosmic::iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, renderer};
+use cosmic::iced::keyboard::{self, key::Named};
 use cosmic::iced::{Background, Border, Color, Event, Length, Rectangle, Shadow, Size, touch};
 use cosmic::{Element, Renderer, Theme};
 
@@ -43,6 +49,23 @@ pub fn toggle(on: bool, on_press: Option<Message>, palette: Palette) -> Toggle {
 #[derive(Debug, Default)]
 struct State {
     hovered: bool,
+    /// Keyboard focus: only an operation gives it, and only keyboard
+    /// navigation runs one.
+    focused: bool,
+}
+
+impl Focusable for State {
+    fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    fn focus(&mut self) {
+        self.focused = true;
+    }
+
+    fn unfocus(&mut self) {
+        self.focused = false;
+    }
 }
 
 impl Widget<Message, Theme, Renderer> for Toggle {
@@ -67,6 +90,23 @@ impl Widget<Message, Theme, Renderer> for Toggle {
         layout::atomic(limits, WIDTH, HEIGHT)
     }
 
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        _renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let state = tree.state.downcast_mut::<State>();
+        // A switch that cannot be pressed is not a stop, and one disabled
+        // while it had focus lets go of it, or it would ring beside the next.
+        if self.on_press.is_none() {
+            state.focused = false;
+            return;
+        }
+        operation.focusable(None, layout.bounds(), state);
+    }
+
     fn update(
         &mut self,
         tree: &mut Tree,
@@ -82,9 +122,23 @@ impl Widget<Message, Theme, Renderer> for Toggle {
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
             | Event::Touch(touch::Event::FingerPressed { .. }) => {
+                // The pointer has taken over, as it does from a button.
+                if std::mem::take(&mut state.focused) {
+                    shell.request_redraw();
+                }
                 if let Some(message) = &self.on_press
                     && cursor.is_over(layout.bounds())
                 {
+                    shell.publish(message.clone());
+                    shell.capture_event();
+                }
+            }
+            // Buttons press on Enter, and `focus` turns Space into Enter.
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(Named::Enter),
+                ..
+            }) if state.focused => {
+                if let Some(message) = &self.on_press {
                     shell.publish(message.clone());
                     shell.capture_event();
                 }
@@ -153,14 +207,22 @@ impl Widget<Message, Theme, Renderer> for Toggle {
             true => bounds.x + bounds.width - INSET - radius,
             false => bounds.x + INSET + radius,
         };
-        let mut quad = |rect: Rectangle, radius: f32, color: Color| {
+        // Inside the track's edge, like a button's ring. An accent ring would
+        // vanish into an accent track, so a switch that is on rings in the
+        // text colour, as an accent chip does.
+        let ring = match (state.focused && self.on_press.is_some(), self.on) {
+            (false, _) => None,
+            (true, true) => Some(self.palette.fg()),
+            (true, false) => Some(self.palette.accent()),
+        };
+        let mut quad = |rect: Rectangle, radius: f32, color: Color, ring: Option<Color>| {
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: rect,
                     border: Border {
                         radius: radius.into(),
-                        width: 0.0,
-                        color: Color::TRANSPARENT,
+                        width: ring.map_or(0.0, |_| crate::theme::RING_WIDTH),
+                        color: ring.unwrap_or(Color::TRANSPARENT),
                     },
                     shadow: Shadow::default(),
                     snap: false,
@@ -168,7 +230,7 @@ impl Widget<Message, Theme, Renderer> for Toggle {
                 Background::Color(fade(color)),
             );
         };
-        quad(bounds, bounds.height / 2.0, track);
+        quad(bounds, bounds.height / 2.0, track, ring);
         quad(
             Rectangle {
                 x: centre_x - radius,
@@ -178,6 +240,7 @@ impl Widget<Message, Theme, Renderer> for Toggle {
             },
             radius,
             knob,
+            None,
         );
     }
 }

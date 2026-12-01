@@ -419,7 +419,7 @@ pub fn field(palette: Palette) -> cosmic::theme::Container<'static> {
 
 /// Width of the keyboard focus ring, drawn inside the control's own edge so it
 /// never needs room the layout did not give it.
-const RING_WIDTH: f32 = 2.0;
+pub const RING_WIDTH: f32 = 2.0;
 
 /// The border a control draws while it has keyboard focus. A button only gains
 /// focus from an operation - a click takes it away - and only keyboard

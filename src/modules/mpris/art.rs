@@ -243,7 +243,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_local_cover_is_shrunk_to_size() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/popup.png");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cover.png");
         let url = url::Url::from_file_path(&path).unwrap().to_string();
         let Some(Handle::Rgba { width, height, .. }) = load(url).await else {
             panic!("a png on disk decodes");

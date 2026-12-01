@@ -1648,14 +1648,14 @@ mod tests {
 
     #[test]
     fn cancelled_loader_skips_queued_images() {
-        let image = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/popup.png");
+        let image = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cover.png");
         let cancelled = AtomicBool::new(true);
         assert!(load_images(vec![image], HashMap::new(), &cancelled).is_empty());
     }
 
     #[tokio::test]
     async fn image_cache_decodes_a_bounded_thumbnail() {
-        let image = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/popup.png");
+        let image = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cover.png");
         let mut cache = ImageCache::default();
         cache
             .refresh(
@@ -1706,7 +1706,7 @@ mod tests {
 
     #[tokio::test]
     async fn closing_popup_releases_thumbnail_handles() {
-        let image = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/popup.png");
+        let image = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cover.png");
         let mut state = State::default();
         state
             .images

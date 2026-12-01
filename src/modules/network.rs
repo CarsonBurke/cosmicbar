@@ -1811,7 +1811,7 @@ async fn set_wireless(enabled: bool) -> anyhow::Result<()> {
 
 /// Waybar opened its TUI helpers the same way: `<terminal> -e <program>`.
 async fn spawn(terminal: &str, program: &str) -> anyhow::Result<()> {
-    let status = crate::command(terminal)
+    let status = tokio::process::Command::new(terminal)
         .arg("-e")
         .arg(program)
         .status()

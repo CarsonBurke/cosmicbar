@@ -1048,7 +1048,7 @@ fn event_message(event: Event) -> Message {
 }
 
 fn spawn_calendar(date: Date) -> anyhow::Result<()> {
-    let mut child = crate::command(CALENDAR_APP)
+    let mut child = tokio::process::Command::new(CALENDAR_APP)
         .arg("--date")
         .arg(date.strftime("%Y-%m-%d").to_string())
         .stdin(Stdio::null())

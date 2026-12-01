@@ -842,7 +842,7 @@ fn which(binary: &str) -> Option<std::path::PathBuf> {
 /// Start a program in its own process group with no stdio, then reap it in the
 /// background so the bar never collects a zombie and never waits on a child.
 fn spawn_detached(program: &str, args: &[&str]) -> anyhow::Result<()> {
-    let child = crate::command(program)
+    let child = tokio::process::Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

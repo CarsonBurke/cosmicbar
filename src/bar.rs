@@ -212,8 +212,9 @@ pub struct Bar {
 }
 
 impl cosmic::Application for Bar {
-    /// Documentation more than configuration: libcosmic does not read this,
-    /// so `main` sizes the runtime it does build to the same single worker.
+    /// One worker: the bar's async work is waiting on sockets and timers, and
+    /// anything slow runs in `spawn_blocking`. A pool would hand every wakeup
+    /// from one parked thread to another.
     type Executor = cosmic::SingleThreadExecutor;
     type Flags = Config;
     type Message = Message;

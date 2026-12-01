@@ -50,6 +50,7 @@ use std::time::Duration;
 use cosmic::iced::futures::{SinkExt, Stream};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command as Process;
 use tokio::sync::mpsc;
 
 /// The newest protocol this bar reads. An extension asking for a later one is
@@ -747,7 +748,7 @@ async fn run(
     let (program, args) = command
         .split_first()
         .ok_or_else(|| anyhow::anyhow!("empty command"))?;
-    let mut command = crate::command(program);
+    let mut command = Process::new(program);
     let mut child = crate::session::die_with_bar(&mut command)
         .args(args)
         .stdin(std::process::Stdio::piped())

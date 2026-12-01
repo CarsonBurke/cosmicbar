@@ -264,7 +264,7 @@ async fn session(
     let helper = std::env::current_exe()
         .map_err(|_| "Could not locate the calendar worker".to_owned())?
         .with_file_name("cosmicbar-calendar");
-    let mut command = crate::command(helper);
+    let mut command = tokio::process::Command::new(helper);
     let mut child = crate::session::die_with_bar(&mut command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

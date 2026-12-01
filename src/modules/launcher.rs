@@ -428,7 +428,7 @@ fn spawn_detached(argv: &[String]) -> anyhow::Result<()> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| anyhow::anyhow!("empty command"))?;
-    let child = crate::command(program)
+    let child = tokio::process::Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

@@ -8,9 +8,11 @@ ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
 Type=simple
-ExecStart=%h/.cargo/bin/cosmicbar
+# Where the release tarball's instructions install it. `cargo install` puts it
+# in %h/.cargo/bin instead: change both lines to match.
+ExecStart=%h/.local/bin/cosmicbar
 # Config changes are picked up live; this is for anything else.
-ExecReload=%h/.cargo/bin/cosmicbar reload
+ExecReload=%h/.local/bin/cosmicbar reload
 Restart=on-failure
 RestartSec=2
 Slice=session.slice

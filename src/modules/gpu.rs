@@ -19,8 +19,9 @@
 //! The cell leads with VRAM, a meter and the GiB in use, because running out
 //! of it is what kills a job; utilization is pinned at 100% for the length of
 //! a training run and says nothing then, so it only appears once it drops
-//! below 90%. A temperature appears only within ten degrees of the limit the
-//! device publishes for that sensor (NVML's slowdown point, amdgpu's `_crit`).
+//! below 90%. The temperature is always there, the one the popup charts,
+//! yellow once any sensor is within ten degrees of the limit the device
+//! publishes for it (NVML's slowdown point, amdgpu's `_crit`) and red at it.
 //! The popup charts utilization, VRAM and temperature over three minutes.
 //!
 //! A backend holds handles and resolved paths, so it is created inside the
@@ -92,9 +93,9 @@ const VRAM_NOTICE: f32 = 85.0;
 const VRAM_ALERT: f32 = 95.0;
 /// Utilization appears in the cell below this.
 const BUSY: f32 = 90.0;
-/// Polls utilization or a temperature stays in the cell after the reading
-/// that called for it, so a value hovering at its threshold does not make
-/// the cell grow and shrink every two seconds.
+/// Polls utilization stays in the cell after the reading that called for it,
+/// so a value hovering at its threshold does not make the cell grow and
+/// shrink every two seconds.
 const HOLD: usize = 5;
 /// GTT use below this is driver bookkeeping, not memory anything is using.
 const GTT_SHOWN: u64 = 256 * 1024 * 1024;
@@ -281,9 +282,6 @@ pub struct State {
     util: History,
     vram: History,
     temp: History,
-    /// Degrees between the sensor closest to its limit and that limit: what
-    /// decides whether the cell shows a temperature. Not charted.
-    headroom: History,
     chart: Plot,
     /// The widest VRAM reading this device can show, its own total; formatted
     /// when the total changes, not on every view.
@@ -491,14 +489,12 @@ impl State {
         let step = self.ticks.advance(std::time::Instant::now());
         match &event {
             Event::Sample(sample) => {
-                let (temp, limit) = sample.hottest();
                 self.record(
                     step,
                     [
                         sample.gpu_percent as f32,
                         sample.vram_percent(),
                         sample.temp_c as f32,
-                        limit as f32 - temp as f32,
                     ],
                 );
                 let total = sample.vram_total as f64 / BYTES_PER_GIB;
@@ -508,7 +504,7 @@ impl State {
                 }
             }
             // Nothing was read: a gap, not a zero.
-            Event::Asleep(_) | Event::Unavailable => self.record(step, [f32::NAN; 4]),
+            Event::Asleep(_) | Event::Unavailable => self.record(step, [f32::NAN; 3]),
         }
         self.shown = match event {
             Event::Sample(sample) => Some(Shown::Active(sample)),
@@ -518,11 +514,10 @@ impl State {
         Task::none()
     }
 
-    fn record(&mut self, step: Step, [util, vram, temp, headroom]: [f32; 4]) {
+    fn record(&mut self, step: Step, [util, vram, temp]: [f32; 3]) {
         self.util.record(step, util);
         self.vram.record(step, vram);
         self.temp.record(step, temp);
-        self.headroom.record(step, headroom);
         self.chart.invalidate();
     }
 
@@ -573,10 +568,15 @@ impl State {
                 cosmic::theme::Text::Color(palette.muted()),
             )
         });
-        let near = |headroom: f32| headroom <= TEMP_WARNING_MARGIN as f32;
-        let temp = self.headroom.any_recent(HOLD, near).then(|| {
-            let (temp, limit) = sample.hottest();
-            let color = match level(temp, limit) {
+        // Always there: a reading that comes and goes moves every cell after
+        // it, and its absence says nothing a glance can trust. The number is
+        // the one the popup titles and charts, and its colour the sensor
+        // nearest its limit, so a hotspot running hot shows without the
+        // number jumping between sensors.
+        let temp = {
+            let (hottest, limit) = sample.hottest();
+            let temp = sample.temp_c;
+            let color = match level(hottest, limit) {
                 Level::Normal => palette.fg(),
                 Level::Warning => palette.yellow,
                 Level::Critical => palette.red,
@@ -587,12 +587,12 @@ impl State {
                 ctx.font_size,
                 cosmic::theme::Text::Color(color),
             )
-        });
+        };
         Some(crate::theme::lead(
             ICON,
             ctx.font_size,
             palette.muted(),
-            vram.into_iter().chain(util).chain(temp),
+            vram.into_iter().chain(util).chain(Some(temp)),
         ))
     }
 
@@ -958,7 +958,6 @@ mod regression_tests {
         let _ = state.update(Event::Sample(Arc::new(sample(70, Some(90), None))));
         assert_eq!(state.util.latest(), Some(90.0));
         assert_eq!(state.vram.latest(), Some(50.0));
-        assert_eq!(state.headroom.latest(), Some(20.0));
         assert_eq!(state.widest, "0.0G");
         let device = sample(70, None, None).device;
         let _ = state.update(Event::Asleep(device));

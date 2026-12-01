@@ -93,15 +93,14 @@ workspace_windows = true       # unset: true unless a region places `taskbar`
 workspace_title = false        # with it, the shown window's title beside them
 
 left = ["launcher", "workspaces"]
-center = ["group:system", "date", "time", "tray"]
+center = ["group:system", "date", "time", "updates", "notifications", "tray"]
 right = ["mpris", "group:status", "battery", "power"]
 
 [groups.system]                # shipped; see Groups
 members = ["cpu", "memory", "gpu"]
 
 [groups.status]                # shipped; see Groups
-members = ["network", "bluetooth", "volume", "brightness", "notifications",
-           "idle_inhibitor", "updates"]
+members = ["network", "bluetooth", "volume", "brightness", "idle_inhibitor"]
 
 [overflow_priority]            # lower folds first on a narrow bar; see below
 tray = 1
@@ -115,9 +114,9 @@ Placing a module is what starts its subscription; leaving it out costs nothing.
 | `date` | date, month grid with busy days, the day's GNOME Calendar events | system clock, Evolution Data Server |
 | `workspaces` | per-output pills, or capsules of window icons, click to focus | niri IPC events |
 | `taskbar` | this output's windows (opt-in; the workspace strip shows them by default) | niri IPC events |
-| `cpu` | 2-minute usage sparkline and percent, coloured by CPU pressure; temperature only near its limit; per-core popup with a 3-minute chart | `/proc/stat`, `/proc/pressure/cpu`, hwmon |
+| `cpu` | 2-minute usage sparkline and percent, coloured by CPU pressure; temperature, yellow near its limit; per-core popup with a 3-minute chart | `/proc/stat`, `/proc/pressure/cpu`, hwmon |
 | `memory` | meter and GiB used, coloured by memory pressure; breakdown popup with a 3-minute chart | `/proc/meminfo`, `/proc/pressure/memory` |
-| `gpu` | VRAM meter and GiB used; utilization below 90% and temperature near its limit; per-process VRAM and a 3-minute chart | NVML, or amdgpu sysfs, hwmon and DRM fdinfo |
+| `gpu` | VRAM meter and GiB used; utilization below 90%; temperature, yellow near its limit; per-process VRAM and a 3-minute chart | NVML, or amdgpu sysfs, hwmon and DRM fdinfo |
 | `network` | link and addresses, profiles, wifi scan | NetworkManager |
 | `bluetooth` | connected count, battery at 35% or below, scan, connect | BlueZ |
 | `volume` | sink and source levels, device switching | libpulse |
@@ -261,8 +260,8 @@ members = ["mpris", "tray"]
 ```
 
 Two groups ship declared: `system` (cpu, memory and gpu, as tabs) and
-`status` (network, bluetooth, volume, brightness, notifications,
-idle_inhibitor and updates, as quick settings), with the members shown in the
+`status` (network, bluetooth, volume, brightness and idle_inhibitor, as
+quick settings), with the members shown in the
 config above. Placing `group:system` or `group:status` without declaring it
 places the shipped one. A `[groups.<name>]` of either name replaces that group
 whole, members and layout, and leaves the other as shipped; any other name adds
@@ -276,18 +275,20 @@ the same one again closes it. `cosmicbar toggle group:<name>` opens it on its
 first part. `layout` is `quick` for a group named `status` and `tabs` for any
 other, unless set.
 
-- `quick`: tiles for Wi-Fi, Bluetooth, do not disturb and stay awake (a chevron
-  opens the network list or the devices under them), sliders for the output,
-  the input and each display, the brightness modes as chips, the other members
-  as rows, and pending updates as a footer. The expanded member's popup opens
-  below; the volume has no part to expand, so its cell opens the popup, or
-  closes it. The device chip beside the output and input sliders lists the
-  other devices to switch to under that slider, and folds them away when
-  pressed again, once a device is picked (focus returns to the chip after a
-  pick from the keyboard), or when the popup closes. Quick settings are the system's controls,
-  not its media: what is playing stays in the volume and mpris popups, and a
-  quick group drops an `mpris` or `extension:` member with a warning in the
-  log.
+- `quick`: two columns, the control center on the left and the expanded
+  member's menu on the right. The control center has tiles for Wi-Fi,
+  Bluetooth, do not disturb and stay awake; a sound section with the output
+  and input sliders; a display section with a slider per display and the
+  brightness modes as chips; the other members as rows; and pending updates as
+  a footer. The menus are the members' own: networks, Bluetooth devices, the
+  sound devices to switch to, the displays and their modes. A tile's chevron,
+  a section's heading, the device chip beside a sound slider and a member's
+  cell each open that member's menu. Pressing the same chevron, heading or
+  chip again puts the menu away; the same cell again closes the popup. The popup is placed for both columns from the start, its right edge at
+  the island's, so opening a menu never moves the control center. Quick
+  settings are the system's controls, not its media: what is playing is the
+  mpris popup's, and a quick group drops an `mpris` or
+  `extension:` member with a warning in the log.
 - `tabs`: one tab per member with its bar cell as the label. The cpu, memory
   and gpu tabs chart their history with mlq jobs' starts and ends marked on it,
   over one process table (CPU, resident memory, VRAM) sorted by the tab; a

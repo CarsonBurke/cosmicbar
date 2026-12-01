@@ -16,8 +16,8 @@
 //! coloured by CPU pressure (`/proc/pressure/cpu`, read on the same tick)
 //! rather than by percent used: every core busy is a machine doing its job,
 //! tasks queueing for a core is the one that has fallen behind. The package
-//! temperature appears only within ten degrees of its limit. The popup charts
-//! the last three minutes of both.
+//! temperature follows, yellow within ten degrees of its limit and red at it.
+//! The popup charts the last three minutes of both.
 //!
 //! The hwmon device is resolved by name rather than by path: waybar hardcodes
 //! `/sys/class/hwmon/hwmon4/temp1_input`, and hwmon numbering is discovery
@@ -68,14 +68,11 @@ const PRESSURE_ALERT: f32 = 60.0;
 /// publishes no limit, and 95°C is AMD's Tjmax for Zen 2, 4 and 5 desktop
 /// parts (Zen 3's is 90°C, which this reports five degrees late).
 const TEMP_LIMIT: f32 = 95.0;
-/// The cell shows the temperature from this close to the limit.
+/// The cell's temperature turns yellow from this close to the limit.
 const TEMP_MARGIN: f32 = 10.0;
 
 /// Sparkline length in history slots: two minutes.
 const SPARK_SLOTS: usize = 60;
-/// Polls a near-limit temperature stays in the cell after it cools, so a
-/// reading hovering at the threshold does not make the cell jump.
-const HOLD: usize = 5;
 
 /// md-memory: waybar's cpu glyph.
 const ICON: &str = "\u{f035b}";
@@ -266,14 +263,6 @@ impl State {
         self.chart.invalidate();
     }
 
-    /// The package temperature while it is near its limit, or was within the
-    /// last few polls.
-    fn hot(&self, sample: &Sample) -> Option<f32> {
-        let temp = sample.package_c?;
-        let near = |temp: f32| temp + TEMP_MARGIN >= sample.limit_c;
-        (near(temp) || self.temp.any_recent(HOLD, near)).then_some(temp)
-    }
-
     pub fn view(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         let sample = self.sample.as_ref()?;
         let palette = &ctx.palette;
@@ -294,7 +283,9 @@ impl State {
                 cosmic::theme::Text::Color(color),
             ),
         ];
-        let temp = self.hot(sample).map(|temp| {
+        // Always there when hwmon has it: a reading that comes and goes moves
+        // every cell after it, and its absence says nothing a glance can trust.
+        let temp = sample.package_c.map(|temp| {
             crate::theme::text_fixed(
                 format!("{temp:.0}°"),
                 "100°",
@@ -933,23 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn the_temperature_shows_near_its_limit_and_lingers_briefly() {
-        let start = std::time::Instant::now();
-        let mut state = State::default();
-        let poll = |state: &mut State, index: u64, temp: f32| {
-            let reading = sample(10.0, temp, Some(0.0));
-            state.record(start + history::PERIOD * index as u32, &reading);
-            state.hot(&reading)
-        };
-        assert_eq!(poll(&mut state, 0, 70.0), None);
-        assert_eq!(poll(&mut state, 1, 86.0), Some(86.0));
-        // Cooled, but only just: still shown for a few polls.
-        assert_eq!(poll(&mut state, 2, 80.0), Some(80.0));
-        // The hot reading stays among the last `HOLD` polls this long.
-        for index in 3..1 + HOLD as u64 {
-            assert!(poll(&mut state, index, 80.0).is_some());
-        }
-        assert_eq!(poll(&mut state, 1 + HOLD as u64, 80.0), None);
+    fn the_temperature_turns_yellow_near_its_limit_and_red_at_it() {
         assert_eq!(temp_tier(84.9, 95.0), 0);
         assert_eq!(temp_tier(85.0, 95.0), 1);
         assert_eq!(temp_tier(95.0, 95.0), 2);

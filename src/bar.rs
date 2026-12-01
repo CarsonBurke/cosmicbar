@@ -37,8 +37,10 @@ const TEARDOWN_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(2)
 /// Popup width bounds; the height follows the content.
 const POPUP_MIN_WIDTH: f32 = 280.0;
 pub const POPUP_MAX_WIDTH: f32 = 420.0;
-/// Quick settings' width: two tiles to a row, each a name and what it is on.
-const QUICK_WIDTH: f32 = 360.0;
+/// Quick settings with a menu open: two columns and the hairline between.
+const QUICK_WIDTH: f32 = 2.0 * crate::modules::group::QUICK_COLUMN + 1.0;
+/// How close to the output's edge a popup placed by the bar may come.
+const POPUP_EDGE: f32 = 6.0;
 /// Tabs' width: three tabs of a reading each, or a process name and three
 /// columns.
 const TABS_WIDTH: f32 = 420.0;
@@ -868,10 +870,11 @@ impl Bar {
             return Task::none();
         };
         let (id, parent, module, grab) = (popup.id, popup.parent, popup.module, popup.grab);
+        let expanded = popup.expanded;
         let positioner = popup_positioner(
-            self.anchor(parent, popup.cell),
+            self.placement(parent, module, popup.cell),
             popup.size,
-            self.popup_widths(module),
+            self.popup_widths(module, expanded),
         );
         if let Some(popup) = self.popup.as_mut() {
             popup.requested = true;
@@ -927,6 +930,50 @@ impl Bar {
             })
     }
 
+    /// Where `module`'s popup, opened from `cell`, hangs on `parent`.
+    ///
+    /// Centred under the cell, except quick settings: their menu opens beside
+    /// the control center, to its right, and the popup is placed for both
+    /// columns from the start: its right edge, menu open, at the island's
+    /// right edge, kept on the output. Opening a menu then only grows the
+    /// popup into space it already had, the control center stays where it
+    /// was, and whichever member opened it, it opens in the same place.
+    fn placement(&self, parent: SurfaceId, module: ModuleId, cell: ModuleId) -> Placement {
+        let anchor = self.anchor(parent, cell);
+        if self.config.group(module).map(|group| group.layout)
+            != Some(crate::config::GroupLayout::Quick)
+        {
+            return Placement::Under(anchor);
+        }
+        // The island: the cells its members draw, or the `⋯` cell it is
+        // folded into. A member with nothing to show is not on the bar, though
+        // the tracker still has where it last was.
+        let island = match self.folded(parent).contains(&module) {
+            true => anchor,
+            false => {
+                let ctx = self.ctx_for(Some(parent));
+                self.config
+                    .members(module)
+                    .iter()
+                    .filter(|&&member| self.modules.view(member, &ctx).is_some())
+                    .filter_map(|&member| self.tracker.get(&(parent, member)))
+                    .reduce(|island, cell| island.union(&cell))
+                    .unwrap_or(anchor)
+            }
+        };
+        let output = self
+            .bars
+            .iter()
+            .find(|bar| bar.surface == parent)
+            .and_then(|bar| bar.width)
+            .unwrap_or(f32::INFINITY);
+        Placement::From {
+            x: quick_left(island.x + island.width, output),
+            y: island.y,
+            height: island.height,
+        }
+    }
+
     /// Open `cell`'s popup on `parent`, or close it if it is open. A group's
     /// member opens the group's popup with its own part expanded; asked for
     /// again it closes it, and another member of the same group only moves
@@ -967,8 +1014,8 @@ impl Bar {
         // mapping the replacement. Reposition is the protocol operation made
         // for this case; it also preserves the grab and lets the content
         // transition without flashing a second surface.
-        let anchor = self.anchor(parent, cell);
-        let widths = self.popup_widths(module);
+        let placement = self.placement(parent, module, cell);
+        let widths = self.popup_widths(module, expanded);
         if let Some(popup) = self.popup.as_mut().filter(|popup| popup.parent == parent) {
             popup.module = module;
             popup.expanded = expanded;
@@ -978,7 +1025,7 @@ impl Bar {
                 popup.grab = grab;
                 return Task::none();
             }
-            return reposition(popup.id, popup_positioner(anchor, popup.size, widths));
+            return reposition(popup.id, popup_positioner(placement, popup.size, widths));
         }
 
         // Another bar's popup, if any, has to go first; this one waits for it.
@@ -1022,8 +1069,8 @@ impl Bar {
 
         // A card taller than the compositor will map scrolls rather than
         // losing its bottom: a group's tab stacks a member's whole popup under
-        // the tab strip and the process table, and quick settings stack an
-        // expanded member under the tiles and sliders.
+        // the tab strip and the process table, and a quick-settings menu can
+        // run longer than the control center beside it.
         let content = crate::popup::scroll_card(
             crate::hover::guard(crate::focus::scope(content, popup.module)),
             POPUP_MAX_HEIGHT,
@@ -1038,7 +1085,7 @@ impl Bar {
             AUTOSIZE_ID.clone(),
         )
         .limits({
-            let (min, max) = self.popup_widths(popup.module);
+            let (min, max) = self.popup_widths(popup.module, popup.expanded);
             Limits::NONE
                 .min_width(min)
                 .min_height(1.0)
@@ -1072,13 +1119,22 @@ impl Bar {
         })
     }
 
-    /// The narrowest and widest `module`'s popup may be. A group's is a
-    /// little wider than one module's: tiles go two to a row, and the process
-    /// table has three columns beside its names.
-    fn popup_widths(&self, module: ModuleId) -> (f32, f32) {
+    /// The narrowest and widest `module`'s popup may be, with `expanded`'s
+    /// part open. Quick settings are one column, or two with a menu open; tabs are a little wider than one
+    /// module's popup, for the process table's three columns beside its names.
+    fn popup_widths(&self, module: ModuleId, expanded: Option<ModuleId>) -> (f32, f32) {
         match (module, self.config.group(module).map(|group| group.layout)) {
             (ModuleId::Date, _) => (1.0, CALENDAR_MAX_WIDTH),
-            (_, Some(crate::config::GroupLayout::Quick)) => (QUICK_WIDTH, QUICK_WIDTH + 40.0),
+            (_, Some(crate::config::GroupLayout::Quick)) => {
+                // A menu is beside the control center exactly when the
+                // expanded member has a popup; one that lost it since (an
+                // adapter gone, the sound server down) leaves one column.
+                let width = match expanded.is_some_and(|member| self.modules.has_popup(member)) {
+                    true => QUICK_WIDTH,
+                    false => crate::modules::group::QUICK_COLUMN,
+                };
+                (width, width)
+            }
             (_, Some(crate::config::GroupLayout::Tabs)) => (TABS_WIDTH, TABS_WIDTH + 40.0),
             _ => (POPUP_MIN_WIDTH, POPUP_MAX_WIDTH),
         }
@@ -1507,7 +1563,46 @@ impl Bar {
     }
 }
 
-fn popup_positioner(anchor: Rectangle, size: (u32, u32), (min, max): (f32, f32)) -> SctkPositioner {
+/// Where a popup hangs from; see [`Bar::placement`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Placement {
+    /// Centred under this rectangle.
+    Under(Rectangle),
+    /// Its left edge at `x`, under a bar cell `height` tall at `y`, growing
+    /// to the right.
+    From { x: f32, y: f32, height: f32 },
+}
+
+/// The left edge of quick settings whose island ends at `right` on an output
+/// `output` wide: both columns' right edge at the island's, kept
+/// [`POPUP_EDGE`] in from either side of the output.
+fn quick_left(right: f32, output: f32) -> f32 {
+    (right - QUICK_WIDTH)
+        .min(output - QUICK_WIDTH - POPUP_EDGE)
+        .max(POPUP_EDGE)
+}
+
+fn popup_positioner(
+    placement: Placement,
+    size: (u32, u32),
+    (min, max): (f32, f32),
+) -> SctkPositioner {
+    use cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::{
+        Anchor, Gravity,
+    };
+    let (anchor, edge, gravity) = match placement {
+        Placement::Under(anchor) => (anchor, Anchor::Bottom, Gravity::Bottom),
+        Placement::From { x, y, height } => (
+            Rectangle {
+                x,
+                y,
+                width: 1.0,
+                height,
+            },
+            Anchor::BottomLeft,
+            Gravity::BottomRight,
+        ),
+    };
     SctkPositioner {
         size: Some(size),
         size_limits: Limits::NONE
@@ -1521,8 +1616,8 @@ fn popup_positioner(anchor: Rectangle, size: (u32, u32), (min, max): (f32, f32))
             width: anchor.width.round().max(1.0) as i32,
             height: anchor.height.round().max(1.0) as i32,
         },
-        anchor: cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::Anchor::Bottom,
-        gravity: cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::Gravity::Bottom,
+        anchor: edge,
+        gravity,
         // slide_x | slide_y | flip_x | flip_y
         constraint_adjustment: 15,
         offset: (0, 4),
@@ -1685,6 +1780,21 @@ mod tests {
     use super::*;
     use cosmic::Application;
     use cosmic::iced::event::wayland::PopupEvent;
+
+    #[test]
+    fn quick_settings_end_at_their_island_and_stay_on_the_output() {
+        // Room on the output: both columns end where the island does.
+        assert_eq!(quick_left(2000.0, 2540.0), 2000.0 - QUICK_WIDTH);
+        // An island at the output's right edge keeps the popup off that edge.
+        assert_eq!(
+            quick_left(2540.0, 2540.0),
+            2540.0 - QUICK_WIDTH - POPUP_EDGE
+        );
+        // An island at the left starts the popup inside the output, and an
+        // output narrower than both columns starts it at the left edge.
+        assert_eq!(quick_left(300.0, 2540.0), POPUP_EDGE);
+        assert_eq!(quick_left(400.0, 600.0), POPUP_EDGE);
+    }
 
     // Date and power always have a popup, so neither needs live data.
     const A: ModuleId = ModuleId::Date;

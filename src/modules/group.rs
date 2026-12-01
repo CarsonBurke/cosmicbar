@@ -5,12 +5,15 @@
 //! right-clicks; a left click on any of them opens the group's popup with that
 //! member's part expanded. The popup has one of two shapes:
 //!
-//! - quick settings: a tile for each member that is a switch (Wi-Fi,
-//!   Bluetooth, do not disturb, stay awake), a slider for each level (output,
-//!   input, every display) with the audio ones' device chips disclosing the
-//!   devices to switch to, the brightness modes as chips, and the expanded
-//!   member's own popup below them. No media: the config keeps mpris and
-//!   extensions out of a quick group ([`GroupLayout::quick_holds`]);
+//! - quick settings, two columns: the control center on the left, the
+//!   expanded member's menu on the right. The control center has a tile for
+//!   each member that is a switch (Wi-Fi, Bluetooth, do not disturb, stay
+//!   awake), then the sound levels (output, input) and the display levels
+//!   (every display, and the brightness modes as chips) under headings that
+//!   open their menus, as the tiles' chevrons and the device chips do. The
+//!   menu is the member's own: the networks, the devices, the sound devices,
+//!   the displays. No media: the config keeps mpris and extensions out of a
+//!   quick group ([`GroupLayout::quick_holds`]);
 //! - tabs: one tab per member, the expanded one shown. The cpu, memory and gpu
 //!   tabs chart their history with mlq jobs' starts and ends marked on it, and
 //!   share one process table sorted by the tab.
@@ -45,11 +48,9 @@ const CHARTED: [ModuleId; 3] = [ModuleId::Cpu, ModuleId::Memory, ModuleId::Gpu];
 /// while the popup is shut.
 const LIVE_IN_QUICK: [ModuleId; 1] = [ModuleId::Brightness];
 
-/// Members with nothing to expand in quick settings: the volume's devices
-/// open under its own sliders, and what is playing is not quick settings'.
-/// Their cells open the popup, or close it, rather than expanding an empty
-/// part in place of the one that is open.
-const SECTIONLESS_IN_QUICK: [ModuleId; 1] = [ModuleId::Volume];
+/// Each quick-settings column's width: two tiles to a row, each a name and
+/// what it is on; and the menu beside them.
+pub const QUICK_COLUMN: f32 = 360.0;
 /// A tile is two lines of text and its padding.
 const TILE_HEIGHT: f32 = 44.0;
 /// Process table columns, right-aligned.
@@ -132,7 +133,7 @@ impl State {
         let group = self.get(id)?;
         let wanted = expanded.filter(|member| group.members.contains(member) && has_popup(*member));
         match group.layout {
-            GroupLayout::Quick => wanted.filter(|member| !SECTIONLESS_IN_QUICK.contains(member)),
+            GroupLayout::Quick => wanted,
             GroupLayout::Tabs => wanted.or_else(|| {
                 group
                     .members
@@ -269,8 +270,16 @@ fn tile_of<'a>(modules: &'a Modules, member: ModuleId) -> Option<Tile<'a>> {
     }
 }
 
-/// Quick settings: tiles, levels, the members that are neither as rows, the
-/// expanded member's section, and updates as the footer.
+/// Quick settings: the control center, and beside it the expanded member's
+/// menu.
+///
+/// The control center reads top to bottom: tiles, the sound levels, the
+/// display levels, the members that are none of these as rows, and updates as
+/// the footer. Whatever opens a menu (a tile's chevron, a device chip, a
+/// heading, a row) is marked while its menu is the one open, and pressing it
+/// again puts the menu away. The bar places the popup for both columns
+/// whether or not a menu is open, so opening one only fills space the popup
+/// already had.
 fn quick<'a>(
     modules: &'a Modules,
     members: &'a [ModuleId],
@@ -279,8 +288,8 @@ fn quick<'a>(
 ) -> Option<Element<'a, Message>> {
     let palette = ctx.palette;
     let mut tiles = Vec::new();
-    let mut levels = popup::column();
-    let mut leveled = false;
+    let mut sound = None;
+    let mut display = None;
     let mut others = popup::column();
     let mut other = false;
     for &member in members {
@@ -288,20 +297,24 @@ fn quick<'a>(
             tiles.push(tile_view(modules, member, tile, expanded, ctx));
             continue;
         }
+        let open = expanded == Some(member);
         match member {
             ModuleId::Volume => {
-                for row in modules.volume.levels(ctx) {
-                    levels = levels.push(row);
-                    leveled = true;
+                let levels = modules.volume.levels(ctx, expand(expanded, member), open);
+                if !levels.is_empty() {
+                    sound = Some(heading("sound", member, expanded, ctx).extend(levels));
                 }
             }
             ModuleId::Brightness => {
-                for row in modules.brightness.sliders(ctx) {
-                    levels = levels.push(row);
-                    leveled = true;
-                }
-                if let Some(chips) = modules.brightness.mode_chips(ctx, expand(expanded, member)) {
-                    levels = levels.push(chips);
+                let sliders = modules.brightness.sliders(ctx);
+                if !sliders.is_empty() {
+                    display = Some(
+                        heading("display", member, expanded, ctx)
+                            .extend(sliders)
+                            .push_maybe(
+                                modules.brightness.mode_chips(ctx, expand(expanded, member)),
+                            ),
+                    );
                 }
             }
             // The footer.
@@ -314,11 +327,7 @@ fn quick<'a>(
                     .push(cell)
                     .push(widget::space::horizontal().width(Length::Fill))
                     .push(popup::detail(crate::overflow::name(member), ctx))
-                    .push_maybe(
-                        modules
-                            .has_popup(member)
-                            .then(|| chevron(expanded == Some(member), ctx)),
-                    )
+                    .push_maybe(modules.has_popup(member).then(|| chevron(open, ctx)))
                     .spacing(popup::ROW_GAP)
                     .align_y(Alignment::Center);
                 others = others.push(popup::row(
@@ -331,39 +340,82 @@ fn quick<'a>(
         }
     }
 
-    // Wi-Fi's networks and Bluetooth's devices open under the tiles, where
-    // the click was; the modes and the rest under the levels. The volume is
-    // never expanded here (`SECTIONLESS_IN_QUICK`).
-    let section = expanded.and_then(|member| match member {
-        ModuleId::Brightness => Some(modules.brightness.section(ctx)),
-        member => modules.popup(member, ctx),
-    });
-    let under_tiles = expanded.is_some_and(|member| tile_of(modules, member).is_some());
-    let (first, second) = match under_tiles {
-        true => (section, None),
-        false => (None, section),
-    };
-
-    let mut card = Card::new();
+    let mut center = Card::new();
     if !tiles.is_empty() {
-        card = card.block(grid(tiles));
+        center = center.block(grid(tiles));
     }
-    card = card.card(first);
-    if leveled {
-        card = card.block(levels);
-    }
+    center = center.maybe(sound).maybe(display);
     if other {
-        card = card.list(others);
+        center = center.list(others);
     }
-    card = card.card(second);
-    if members.contains(&ModuleId::Updates) && expanded != Some(ModuleId::Updates) {
-        card = card.maybe(
+    if members.contains(&ModuleId::Updates) {
+        center = center.maybe(
             modules
                 .updates
                 .footer(ctx, expand(expanded, ModuleId::Updates)),
         );
     }
-    Some(card.build())
+    // The control center is the row's first child whether or not a menu is
+    // beside it, so opening or closing one leaves its widget tree, and the
+    // keyboard focus in it, where they were.
+    let center = crate::focus::pane(
+        center
+            .build()
+            .apply(widget::container)
+            .width(Length::Fixed(QUICK_COLUMN)),
+    );
+    let menu = expanded.and_then(|member| menu(modules, member, ctx));
+    // The rule the card draws between its blocks, upright.
+    let divider = menu.is_some().then(widget::divider::vertical::default);
+    Some(
+        widget::Row::new()
+            .push(center)
+            .push_maybe(divider)
+            .push_maybe(menu.map(|menu| {
+                crate::focus::pane(
+                    menu.apply(widget::container)
+                        .width(Length::Fixed(QUICK_COLUMN)),
+                )
+            }))
+            .into(),
+    )
+}
+
+/// The menu a quick-settings member opens beside the control center: `Some`
+/// exactly when the member has a popup, which is what the bar sizes the popup
+/// by (see `Bar::popup_widths`).
+fn menu<'a>(modules: &'a Modules, member: ModuleId, ctx: &Ctx) -> Option<Element<'a, Message>> {
+    match member {
+        ModuleId::Volume => modules.volume.devices(ctx),
+        ModuleId::Brightness => modules.brightness.menu(ctx),
+        member => modules.popup(member, ctx),
+    }
+}
+
+/// The heading over a section of the control center, which opens `member`'s
+/// menu as the section's chips do.
+fn heading<'a>(
+    text: &'static str,
+    member: ModuleId,
+    expanded: Option<ModuleId>,
+    ctx: &Ctx,
+) -> widget::Column<'a, Message, cosmic::Theme> {
+    let open = expanded == Some(member);
+    let ink = match open {
+        true => ctx.palette.fg(),
+        false => ctx.palette.faint(),
+    };
+    let line = popup::split(
+        popup::section(text, ctx).class(cosmic::theme::Text::Color(ink)),
+        [chevron(open, ctx)
+            .class(cosmic::theme::Text::Color(ink))
+            .into()],
+    );
+    popup::column().push(popup::row(
+        line,
+        ctx.palette,
+        Some(expand(expanded, member)),
+    ))
 }
 
 /// Tiles two to a row.
@@ -456,9 +508,11 @@ fn tile_view<'a>(
         .into()
 }
 
+/// What opens a member's menu beside the control center: pointing at where it
+/// opens, and back once it is open.
 fn chevron<'a>(open: bool, ctx: &Ctx) -> cosmic::widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
     crate::theme::icon_text(match open {
-        true => popup::CHEVRON_OPEN,
+        true => popup::CHEVRON_BACK,
         false => popup::CHEVRON_CLOSED,
     })
     .size(ctx.small())
@@ -739,9 +793,11 @@ mod tests {
             state.expanded(status, Some(ModuleId::Network), |_| false),
             None
         );
-        // The volume has no part to expand in quick settings: its cell opens
-        // the popup, or closes it, and never swaps the open part for nothing.
-        assert_eq!(state.expanded(status, Some(ModuleId::Volume), all), None);
+        // The volume's part is the sound menu.
+        assert_eq!(
+            state.expanded(status, Some(ModuleId::Volume), all),
+            Some(ModuleId::Volume)
+        );
     }
 
     fn process(pid: u32, cpu: f32, rss_bytes: u64, name: &str, job: Option<i64>) -> Process {

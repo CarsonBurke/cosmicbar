@@ -140,8 +140,8 @@ pub struct Group {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GroupLayout {
-    /// Quick settings: tiles for what is on or off, sliders for levels, and the
-    /// clicked member's own section below them.
+    /// Quick settings: tiles for what is on or off and sliders for levels in
+    /// one column, and the clicked member's own menu in a second beside it.
     Quick,
     /// One tab per member, the clicked one selected. cpu, memory and gpu tabs
     /// share a history chart and one process table.
@@ -204,14 +204,17 @@ impl Default for Config {
             windows_asked: None,
             workspace_title: false,
             removed_next_event: None,
-            // The machine readings and the clock in the middle, the switches
-            // and levels as one quick-settings island on the right, each group
-            // a popup of its own; see `default_groups`.
+            // The machine readings, the clock and what is waiting on the user
+            // in the middle, the switches and levels as one quick-settings
+            // island on the right, each group a popup of its own; see
+            // `default_groups`.
             left: vec![ModuleId::Launcher, ModuleId::Workspaces],
             center: vec![
                 ModuleId::group(SYSTEM),
                 ModuleId::Date,
                 ModuleId::Time,
+                ModuleId::Updates,
+                ModuleId::Notifications,
                 ModuleId::Tray,
             ],
             right: vec![
@@ -257,9 +260,7 @@ fn default_groups() -> BTreeMap<String, Group> {
                     ModuleId::Bluetooth,
                     ModuleId::Volume,
                     ModuleId::Brightness,
-                    ModuleId::Notifications,
                     ModuleId::IdleInhibitor,
-                    ModuleId::Updates,
                 ],
                 layout: None,
             },
@@ -709,7 +710,14 @@ mod tests {
             assert_eq!(config.left, [ModuleId::Launcher, ModuleId::Workspaces]);
             assert_eq!(
                 config.center,
-                [system, ModuleId::Date, ModuleId::Time, ModuleId::Tray]
+                [
+                    system,
+                    ModuleId::Date,
+                    ModuleId::Time,
+                    ModuleId::Updates,
+                    ModuleId::Notifications,
+                    ModuleId::Tray
+                ]
             );
             assert_eq!(
                 config.right,
@@ -726,9 +734,7 @@ mod tests {
                     ModuleId::Bluetooth,
                     ModuleId::Volume,
                     ModuleId::Brightness,
-                    ModuleId::Notifications,
                     ModuleId::IdleInhibitor,
-                    ModuleId::Updates,
                 ]
             );
             assert_eq!(config.group(system).unwrap().layout, GroupLayout::Tabs);
@@ -736,6 +742,7 @@ mod tests {
             // The taskbar is opt-in now; the strip on the left replaces it.
             assert!(!config.wants(ModuleId::Taskbar));
             assert!(config.wants(ModuleId::Workspaces) && config.wants(ModuleId::Updates));
+            assert_eq!(config.group_of(ModuleId::Notifications), None);
             assert_eq!(config.group_of(ModuleId::Gpu), Some(system));
         }
     }

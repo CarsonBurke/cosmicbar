@@ -54,9 +54,6 @@ const ATTENTION_BADGE: &str = "\u{f0028}";
 /// nf-md-checkbox_marked / nf-md-checkbox_blank_outline.
 const CHECK_ON: &str = "\u{f0132}";
 const CHECK_OFF: &str = "\u{f0131}";
-/// nf-md-radiobox_marked / nf-md-radiobox_blank.
-const RADIO_ON: &str = "\u{f043e}";
-const RADIO_OFF: &str = "\u{f043d}";
 /// nf-md-chevron_down / nf-md-chevron_right: an expanded or collapsed submenu.
 const SUBMENU_OPEN: &str = "\u{f0140}";
 const SUBMENU_CLOSED: &str = "\u{f0142}";
@@ -1005,7 +1002,7 @@ fn toggle_mark(entry: &MenuItem) -> Option<&'static str> {
     let on = entry.toggle_state == ToggleState::On;
     match entry.toggle_type {
         ToggleType::Checkmark => Some(if on { CHECK_ON } else { CHECK_OFF }),
-        ToggleType::Radio => Some(if on { RADIO_ON } else { RADIO_OFF }),
+        ToggleType::Radio => Some(if on { popup::RADIO_ON } else { popup::RADIO_OFF }),
         ToggleType::CannotBeToggled => None,
     }
 }

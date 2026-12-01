@@ -147,9 +147,8 @@ mod tests {
 
     #[test]
     fn rereading_a_held_file_parses_its_current_contents() {
-        let dir = std::env::temp_dir().join(format!("cosmicbar-attr-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("value");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("value");
         std::fs::write(&path, "42\n").unwrap();
         let attr = Attr::open(&path).unwrap();
         assert_eq!(attr.u64().unwrap(), 42);
@@ -159,21 +158,18 @@ mod tests {
         assert_eq!(attr.millidegrees().unwrap(), 0);
         std::fs::write(&path, "1".repeat(NUMBER_BYTES)).unwrap();
         assert!(attr.u64().is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_held_table_reads_whole_however_long_it_grows() {
-        let dir = std::env::temp_dir().join(format!("cosmicbar-text-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("table");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("table");
         std::fs::write(&path, "short\n").unwrap();
         let mut text = Text::open(&path).unwrap();
         assert_eq!(text.read().unwrap(), "short\n");
         let long = "line\n".repeat(3 * PAGE_BYTES / 5 + 7);
         std::fs::write(&path, &long).unwrap();
         assert_eq!(text.read().unwrap(), long);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

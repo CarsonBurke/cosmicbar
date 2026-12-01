@@ -67,4 +67,7 @@ bindgen = "0.72"
 pkg-config = "0.3"
 
 [dev-dependencies]
+# Scratch directories no other test run can share: a name built from the pid
+# is not unique across PID namespaces or a reused pid.
+tempfile = "3"
 ttf-parser = "0.25"

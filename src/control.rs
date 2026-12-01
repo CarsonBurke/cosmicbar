@@ -262,9 +262,8 @@ mod tests {
 
     #[tokio::test]
     async fn binding_replaces_a_dead_socket_and_leaves_a_live_one() {
-        let dir = std::env::temp_dir().join(format!("cosmicbar-bind-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("s.sock");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
         // A socket file nobody listens on, as a bar that was killed leaves.
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         assert!(path.exists());
@@ -275,7 +274,6 @@ mod tests {
         let (stream, _) = live.accept().await.unwrap();
         assert_eq!(read_command(stream).await.unwrap(), None, "the probe");
         drop(live);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -298,10 +296,8 @@ mod tests {
 
     #[tokio::test]
     async fn waiting_client_does_not_block_another_command() {
-        let path = std::env::temp_dir().join(format!(
-            "cosmicbar-control-test-{}.sock",
-            std::process::id()
-        ));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let (sender, mut messages) = cosmic::iced::futures::channel::mpsc::channel(4);
         let server = tokio::spawn(serve(listener, sender));
@@ -316,6 +312,5 @@ mod tests {
         ));
         server.abort();
         let _ = server.await;
-        std::fs::remove_file(path).unwrap();
     }
 }

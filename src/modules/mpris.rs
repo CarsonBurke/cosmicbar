@@ -12,10 +12,14 @@
 //!
 //! Waybar parity: `modules/mpris.jsonc` drew `{player_icon} {player}` with a
 //! `{title} - {artist}` tooltip, and dimmed `#mpris.paused`. Here the icon and
-//! the dimming stay, the bar shows the track instead of the player's name, and
-//! the tooltip becomes a transport: seek bar, previous / play-pause / next /
-//! stop, shuffle and loop when the player advertises them, and a picker when
-//! more than one player is running.
+//! the dimming stay, the cell still names the player rather than the track, and
+//! a hairline under it shows how far through the track it is while it plays
+//! (see [`crate::progress`]). The tooltip becomes a transport: album art, seek
+//! bar, previous / play-pause / next / stop, shuffle and loop when the player
+//! advertises them, a picker when more than one player is running, and "raise"
+//! when the player can bring its own window forward.
+
+mod art;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -25,7 +29,7 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::futures::channel::mpsc::{UnboundedSender, unbounded};
 use cosmic::iced::futures::{SinkExt, Stream, StreamExt};
-use cosmic::iced::Subscription;
+use cosmic::iced::{Alignment, ContentFit, Length, Subscription};
 
 use zbus::message::Message as BusMessage;
 use zbus::names::BusName;
@@ -83,6 +87,13 @@ const STABLE_SESSION: Duration = Duration::from_secs(60);
 /// How often the popup re-reads `Position` from the player, so a drifting or
 /// externally seeked stream still lines up with the seek bar.
 const RESYNC: Duration = Duration::from_secs(1);
+/// Side of the album art in the popup, in logical pixels.
+const ART_SIZE: f32 = 68.0;
+/// Covers kept decoded: the current track's, and a few more so flipping
+/// between players or back to the last track does not decode again.
+const ART_KEPT: usize = 4;
+/// nf-md-open_in_new: the raise chip.
+const RAISE: &str = "\u{f03cc}";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Status {
@@ -128,6 +139,11 @@ pub struct Player {
     loop_status: Option<String>,
     /// `mpris:trackid`, which `SetPosition` needs.
     track: Option<String>,
+    /// `mpris:artUrl`.
+    art_url: Option<String>,
+    /// The root interface's `CanRaise`: the player can bring its window
+    /// forward.
+    can_raise: bool,
 }
 
 impl Player {
@@ -145,6 +161,19 @@ impl Player {
         } else {
             position
         }
+    }
+
+    /// Where the stream is, for the bar's progress line: only while it plays
+    /// a track of known length.
+    fn playhead(&self) -> Option<crate::progress::Playhead> {
+        (self.status == Status::Playing && self.length_us > 0).then_some(
+            crate::progress::Playhead {
+                position_us: self.position_us,
+                sampled_ms: self.sampled_ms,
+                rate: self.rate,
+                length_us: self.length_us,
+            },
+        )
     }
 
     fn glyph(&self) -> &'static str {
@@ -174,6 +203,8 @@ pub enum Action {
     Loop(&'static str),
     /// Re-read `Position`; the popup's seek bar wants the player's own number.
     Resync,
+    /// Bring the player's window forward.
+    Raise,
 }
 
 #[derive(Debug, Clone)]
@@ -194,6 +225,11 @@ pub enum Event {
     Dispatch(Action),
     /// Result of a dispatch, so a refusal is visible instead of silent.
     Acted(Result<(), String>),
+    /// Result of a raise: on success the popup gets out of the way of the
+    /// window it just brought forward.
+    Raised(Result<(), String>),
+    /// The cover behind an `artUrl`, decoded; `None` when it could not be had.
+    Art(String, Option<cosmic::widget::image::Handle>),
 }
 
 #[derive(Debug)]
@@ -221,26 +257,44 @@ pub struct State {
     scrub: Option<Scrub>,
     scrub_cancelled: bool,
     error: Option<String>,
+    /// Decoded covers by `artUrl`, most recent last. `None` remembers a cover
+    /// that could not be had, until the popup next closes.
+    art: Vec<(String, Option<cosmic::widget::image::Handle>)>,
 }
 
 impl State {
     /// The player set is one bus connection with two match rules — cheap enough
     /// to keep always. The per-second `Position` re-read is not, so it runs only
     /// while the popup is on screen and something is actually playing.
+    ///
+    /// The cover is fetched and decoded only while the popup is open on a track
+    /// whose cover is not decoded yet: the subscription is keyed by the URL and
+    /// disappears as soon as the answer is stored.
     pub fn subscription(&self, open: bool) -> Subscription<Message> {
         let live = Subscription::run(events).map(event_message);
-        match open
-            && self
-                .current()
-                .is_some_and(|player| player.status == Status::Playing)
-        {
-            true => Subscription::batch([
-                live,
-                cosmic::iced::time::every(RESYNC)
-                    .map(|_| event_message(Event::Dispatch(Action::Resync))),
-            ]),
-            false => live,
+        if !open {
+            return live;
         }
+        let current = self.current();
+        let resync = match current.is_some_and(|player| player.status == Status::Playing) {
+            true => cosmic::iced::time::every(RESYNC)
+                .map(|_| event_message(Event::Dispatch(Action::Resync))),
+            false => Subscription::none(),
+        };
+        let art = match current.and_then(|player| player.art_url.as_ref()) {
+            Some(url) if !self.art.iter().any(|(known, _)| known == url) => {
+                Subscription::run_with(url.clone(), |url| {
+                    let url = url.clone();
+                    cosmic::iced::futures::stream::once(async move {
+                        let handle = art::load(url.clone()).await;
+                        Event::Art(url, handle)
+                    })
+                })
+                .map(event_message)
+            }
+            _ => Subscription::none(),
+        };
+        Subscription::batch([live, resync, art])
     }
 
     pub fn update(&mut self, event: Event) -> Task<Message> {
@@ -294,6 +348,9 @@ impl State {
             Event::Dismiss => {
                 self.scrub = None;
                 self.scrub_cancelled = false;
+                // A cover that failed may be there next time (a network that
+                // came back); one that loaded stays.
+                self.art.retain(|(_, handle)| handle.is_some());
                 Task::none()
             }
             Event::ScrubEnd => {
@@ -321,12 +378,34 @@ impl State {
                 let Some(bus) = self.current().map(|player| player.bus.clone()) else {
                     return Task::none();
                 };
+                let answer = match action {
+                    Action::Raise => Event::Raised,
+                    _ => Event::Acted,
+                };
                 Task::future(async move {
-                    cosmic::Action::App(event_message(Event::Acted(dispatch(bus, action).await)))
+                    cosmic::Action::App(event_message(answer(dispatch(bus, action).await)))
                 })
             }
             Event::Acted(result) => {
                 self.error = result.err();
+                Task::none()
+            }
+            Event::Raised(Ok(())) => {
+                self.error = None;
+                Task::done(cosmic::Action::App(Message::ClosePopupOf(
+                    crate::modules::ModuleId::Mpris,
+                )))
+            }
+            Event::Raised(Err(error)) => {
+                self.error = Some(error);
+                Task::none()
+            }
+            Event::Art(url, handle) => {
+                self.art.retain(|(known, _)| *known != url);
+                self.art.push((url, handle));
+                if self.art.len() > ART_KEPT {
+                    self.art.remove(0);
+                }
                 Task::none()
             }
         }
@@ -337,7 +416,7 @@ impl State {
         // The player, never the track: this sits on screen while screensharing.
         // waybar's format was `{player_icon} {player}` for the same reason. The
         // title lives in the popup, which only opens on a click.
-        Some(crate::theme::label(
+        let label = crate::theme::label(
             player.glyph(),
             popup::elide(&player.identity, LABEL_LIMIT),
             ctx.font_size,
@@ -346,12 +425,24 @@ impl State {
                 Status::Playing => ctx.palette.fg(),
                 _ => ctx.palette.overlay0,
             }),
-        ))
+        );
+        Some(match player.playhead() {
+            Some(playhead) => crate::progress::underline(
+                label,
+                playhead,
+                ctx.palette.surface0,
+                ctx.palette.green,
+                ctx.height as f32,
+                ctx.scale,
+            ),
+            None => label,
+        })
     }
 
-    /// The elapsed time and the seek bar live in the popup, and the bar cell
-    /// only carries the player's name: nothing on the bar changes each second,
-    /// so the fast clock is worth asking for only while the popup is open.
+    /// The elapsed time and the seek bar live in the popup, and the cell's
+    /// progress line schedules its own redraws (see [`crate::progress`]):
+    /// nothing on the bar needs the fast clock, so it is worth asking for only
+    /// while the popup is open.
     pub fn fast_tick(&self, open: bool) -> bool {
         open && self
             .players
@@ -402,7 +493,23 @@ impl State {
         if !player.album.is_empty() {
             track = track.push(popup::detail(player.album.as_str(), ctx));
         }
-        card = card.block(track);
+        // The cover sits beside the track it belongs to, and only once it is
+        // decoded: a placeholder square would read as a broken image.
+        card = card.block(match self.cover(player) {
+            Some(cover) => cosmic::widget::Row::new()
+                .push(
+                    cosmic::widget::image(cover)
+                        .width(Length::Fixed(ART_SIZE))
+                        .height(Length::Fixed(ART_SIZE))
+                        .content_fit(ContentFit::Cover)
+                        .border_radius(crate::theme::ROW_CORNERS),
+                )
+                .push(track)
+                .spacing(popup::ROW_GAP + 4.0)
+                .align_y(Alignment::Center)
+                .into(),
+            None => Element::from(track),
+        });
 
         let played = player.elapsed_us(ctx.now_ms);
         if player.length_us > 0 {
@@ -496,12 +603,36 @@ impl State {
         }
         card = card.block(popup::split(transport, modes));
 
+        // Which player this is, and the way to its window: a footer, because
+        // it hands off to the app rather than controlling the track.
+        if player.can_raise {
+            card = card.block(popup::split(
+                popup::detail(player.identity.as_str(), ctx),
+                [popup::glyph_chip(
+                    RAISE,
+                    "raise",
+                    Chip::Plain,
+                    ctx,
+                    Some(event_message(Event::Dispatch(Action::Raise))),
+                )],
+            ));
+        }
+
         Some(
             card.maybe(self.error.as_ref().map(|error| {
                 popup::detail(error.as_str(), ctx).class(cosmic::theme::Text::Color(palette.red))
             }))
             .build(),
         )
+    }
+
+    /// `player`'s cover, once decoded.
+    fn cover(&self, player: &Player) -> Option<cosmic::widget::image::Handle> {
+        let url = player.art_url.as_ref()?;
+        self.art
+            .iter()
+            .find(|(known, _)| known == url)
+            .and_then(|(_, handle)| handle.clone())
     }
 
     /// The player the bar speaks for: the pinned one, else the one that is
@@ -760,11 +891,8 @@ async fn session_on(connection: Connection, events: &mut Events) -> zbus::Result
                         resync(&connection, player).await;
                     }
                     changed = true;
-                } else if interface == ROOT_IFACE
-                    && let Some(identity) = updates.get("Identity").and_then(text)
-                {
-                    player.identity = identity;
-                    changed = true;
+                } else if interface == ROOT_IFACE {
+                    changed = apply_root(player, &updates);
                 }
             }
             Wire::Seeked(message) => {
@@ -844,11 +972,8 @@ async fn load(connection: &Connection, bus: &str) -> Option<Player> {
         rate: 1.0,
         ..Player::default()
     };
-    if let Ok(root) = properties.get_all(ROOT_IFACE.try_into().ok()?).await
-        && let Some(identity) = root.get("Identity").and_then(text)
-        && !identity.is_empty()
-    {
-        player.identity = identity;
+    if let Ok(root) = properties.get_all(ROOT_IFACE.try_into().ok()?).await {
+        apply_root(&mut player, &root);
     }
     // A name on the bus that does not answer for the Player interface is not a
     // player the bar can drive.
@@ -861,6 +986,23 @@ async fn load(connection: &Connection, bus: &str) -> Option<Player> {
         resync(connection, &mut player).await;
     }
     Some(player)
+}
+
+/// Fold the root interface's properties into a player. True when any of the
+/// ones the bar shows was there.
+fn apply_root(player: &mut Player, updates: &HashMap<String, OwnedValue>) -> bool {
+    let mut changed = false;
+    if let Some(identity) = updates.get("Identity").and_then(text)
+        && !identity.is_empty()
+    {
+        player.identity = identity;
+        changed = true;
+    }
+    if let Some(can) = updates.get("CanRaise").and_then(flag) {
+        player.can_raise = can;
+        changed = true;
+    }
+    changed
 }
 
 /// Fold a `GetAll` result or a `PropertiesChanged` payload into a player.
@@ -925,6 +1067,10 @@ fn apply(player: &mut Player, updates: &HashMap<String, OwnedValue>, now: i64) {
             .get("mpris:length")
             .and_then(|value| integer_value(value))
             .unwrap_or(0);
+        player.art_url = fields
+            .get("mpris:artUrl")
+            .and_then(|value| text_value(value))
+            .filter(|url| !url.is_empty());
     }
     if let Some(position) = updates.get("Position").and_then(integer) {
         player.position_us = position;
@@ -963,6 +1109,12 @@ async fn act(connection: &Connection, player: &Player, action: &Action) -> zbus:
             "Track changed before the seek could be sent".into(),
         ));
     }
+    if *action == Action::Raise {
+        return Proxy::new(connection, player.bus.clone(), OBJECT_PATH, ROOT_IFACE)
+            .await?
+            .call("Raise", &())
+            .await;
+    }
     let proxy = Proxy::new(connection, player.bus.clone(), OBJECT_PATH, PLAYER_IFACE).await?;
     match action {
         Action::Next => proxy.call("Next", &()).await,
@@ -990,8 +1142,8 @@ async fn act(connection: &Connection, player: &Player, action: &Action) -> zbus:
                 proxy.call("Seek", &offset).await
             }
         },
-        // Handled by the worker, which owns the player state.
-        Action::Resync => Ok(()),
+        // Handled by the worker, which owns the player state, and above.
+        Action::Resync | Action::Raise => Ok(()),
     }
 }
 
@@ -1084,6 +1236,62 @@ mod regression_tests {
             length_us: 100_000_000,
             ..Player::default()
         }
+    }
+
+    #[test]
+    fn art_url_and_raise_are_read_from_the_player() {
+        let mut player = Player::default();
+        let metadata: HashMap<String, Value<'static>> = HashMap::from([
+            ("mpris:artUrl".to_owned(), Value::from("file:///tmp/cover.jpg")),
+            ("xesam:title".to_owned(), Value::from("Song")),
+        ]);
+        let updates = HashMap::from([(
+            "Metadata".to_owned(),
+            OwnedValue::try_from(Value::from(metadata)).unwrap(),
+        )]);
+        apply(&mut player, &updates, 0);
+        assert_eq!(player.art_url.as_deref(), Some("file:///tmp/cover.jpg"));
+
+        let root = HashMap::from([
+            ("CanRaise".to_owned(), OwnedValue::from(true)),
+            (
+                "Identity".to_owned(),
+                OwnedValue::try_from(Value::from("Helium")).unwrap(),
+            ),
+        ]);
+        assert!(apply_root(&mut player, &root));
+        assert!(player.can_raise);
+        assert_eq!(player.identity, "Helium");
+        assert!(!apply_root(&mut player, &HashMap::new()));
+    }
+
+    #[test]
+    fn the_progress_line_is_only_for_a_playing_track_of_known_length() {
+        let mut player = playing("A", "/t");
+        assert!(player.playhead().is_some());
+        player.length_us = 0;
+        assert!(player.playhead().is_none(), "a live stream has no end");
+        let paused = Player {
+            status: Status::Paused,
+            ..playing("A", "/t")
+        };
+        assert!(paused.playhead().is_none());
+    }
+
+    #[test]
+    fn covers_are_kept_a_few_at_a_time_and_failures_retried_next_opening() {
+        let mut state = State::default();
+        let cover = || Some(cosmic::widget::image::Handle::from_rgba(1, 1, vec![0; 4]));
+        for index in 0..ART_KEPT + 2 {
+            let _ = state.update(Event::Art(format!("file:///{index}"), cover()));
+        }
+        assert_eq!(state.art.len(), ART_KEPT);
+        assert_eq!(state.art.last().unwrap().0, format!("file:///{}", ART_KEPT + 1));
+        let _ = state.update(Event::Art("https://gone".into(), None));
+        assert!(state.art.iter().any(|(url, _)| url == "https://gone"));
+        let _ = state.update(Event::Dismiss);
+        assert!(!state.art.iter().any(|(url, _)| url == "https://gone"));
+        assert_eq!(state.art.len(), ART_KEPT - 1);
     }
 
     #[test]

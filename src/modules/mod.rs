@@ -45,6 +45,9 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::Subscription;
 
+/// Config and control name of [`ModuleId::Overflow`].
+const OVERFLOW: &str = "overflow";
+
 /// Horizontal padding inside an island, in logical pixels.
 pub const ISLAND_PADDING: f32 = 10.0;
 
@@ -89,6 +92,9 @@ impl Ctx {
 
 /// Shared widget: wheel and right-click over a bar cell.
 pub mod pointer;
+
+/// niri's window and workspace tables, shared by `workspaces` and `taskbar`.
+pub mod niri;
 
 /// A module drawn by another process. Not in the registry below: extensions are
 /// declared in the config, so there are as many of them as the user asked for.
@@ -150,6 +156,9 @@ macro_rules! modules {
             /// A module whose cell and popup come from another process. The
             /// payload identifies its config name; see [`ModuleId::extension`].
             Extension(u32),
+            /// The `⋯` cell that holds what a narrow bar folds away. Drawn by
+            /// the bar itself, not a module; see [`crate::overflow`].
+            Overflow,
         }
 
         impl ModuleId {
@@ -162,7 +171,7 @@ macro_rules! modules {
             /// named by the config, so there is no fixed set to index into.
             pub fn bit(self) -> Option<u32> {
                 match self {
-                    Self::Extension(_) => None,
+                    Self::Extension(_) | Self::Overflow => None,
                     id => Self::ALL.iter().position(|other| *other == id).map(|at| at as u32),
                 }
             }
@@ -176,6 +185,7 @@ macro_rules! modules {
                     Self::Extension(index) => {
                         std::borrow::Cow::Owned(format!("extension:{}", interned(index)))
                     }
+                    Self::Overflow => std::borrow::Cow::Borrowed(OVERFLOW),
                 }
             }
 
@@ -191,6 +201,9 @@ macro_rules! modules {
                     // with no entry simply draws nothing.
                     return (!rest.is_empty()).then(|| Self::extension(rest));
                 }
+                if name == OVERFLOW {
+                    return Some(Self::Overflow);
+                }
                 Self::ALL.iter().copied().find(|id| id.name() == name)
             }
 
@@ -202,6 +215,9 @@ macro_rules! modules {
                 if let Some(rest) = name.strip_prefix("extension:") {
                     return interned_index(rest).map(Self::Extension);
                 }
+                if name == OVERFLOW {
+                    return Some(Self::Overflow);
+                }
                 Self::ALL.iter().copied().find(|id| id.name() == name)
             }
 
@@ -210,6 +226,7 @@ macro_rules! modules {
                 match self {
                     $(Self::$variant => $module::ISLAND,)*
                     Self::Extension(_) => extension::ISLAND,
+                    Self::Overflow => Island::Start,
                 }
             }
         }
@@ -220,6 +237,8 @@ macro_rules! modules {
             $($variant($module::Event),)*
             /// From the extension registered under this name index.
             Extension(u32, extension::Event),
+            /// From niri's event stream, which `workspaces` and `taskbar` share.
+            Niri(niri::Event),
         }
 
         impl ModuleEvent {
@@ -229,6 +248,7 @@ macro_rules! modules {
                 match self {
                     $(Self::$variant(_) => Cow::Borrowed(stringify!($module)),)*
                     Self::Extension(index, _) => ModuleId::Extension(*index).name(),
+                    Self::Niri(_) => Cow::Borrowed("niri"),
                 }
             }
         }
@@ -347,6 +367,10 @@ macro_rules! modules {
                         Some(state) => state.update(event),
                         None => Task::none(),
                     },
+                    ModuleEvent::Niri(event) => {
+                        self.niri(&event);
+                        Task::none()
+                    }
                 }
             }
 
@@ -357,6 +381,7 @@ macro_rules! modules {
                     ModuleId::Extension(index) => {
                         self.extensions.get(&index)?.view(ctx)
                     }
+                    ModuleId::Overflow => None,
                 }
             }
 
@@ -367,6 +392,7 @@ macro_rules! modules {
                 match id {
                     $(ModuleId::$variant => self.$module.popup(ctx),)*
                     ModuleId::Extension(index) => self.extensions.get(&index)?.popup(ctx),
+                    ModuleId::Overflow => None,
                 }
             }
 
@@ -378,6 +404,7 @@ macro_rules! modules {
                         .extensions
                         .get(&index)
                         .is_some_and(extension::State::has_popup),
+                    ModuleId::Overflow => false,
                 }
             }
 
@@ -429,6 +456,12 @@ impl Modules {
             ModuleId::Notifications => self.notifications.update(notifications::Event::Closed),
             ModuleId::Network => self.network.update(network::Event::Closed),
             ModuleId::Taskbar => self.taskbar.update(taskbar::Event::Dismissed),
+            ModuleId::Workspaces => self.workspaces.update(workspaces::Event::Dismissed),
+            // The calendar narrows its watch back to what the chip needs.
+            ModuleId::Date => {
+                self.date.set_open(false);
+                Task::none()
+            }
             // A scan started from the popup is the popup's: it must not keep
             // the radio busy, and the bus noisy, once nobody is looking.
             ModuleId::Bluetooth => self.bluetooth.update(bluetooth::Event::Closed),
@@ -440,16 +473,92 @@ impl Modules {
         }
     }
 
+    /// Apply what the config says to the modules that read it outside a frame.
+    /// Called at startup and on every reload.
+    pub fn configure(&mut self, config: &Config) {
+        let workspaces = config.wants(ModuleId::Workspaces);
+        let taskbar = config.wants(ModuleId::Taskbar);
+        let needs = niri::Needs::of(
+            workspaces && config.workspace_windows,
+            config.workspace_title,
+            taskbar,
+        );
+        self.workspaces.configure(
+            needs,
+            workspaces,
+            config.workspace_windows,
+            config.workspace_title,
+        );
+        self.taskbar.configure(needs, taskbar);
+        self.date.set_next_event(config.next_event);
+    }
+
+    /// One niri event, for both modules drawn from it. Both keep their own
+    /// copy of the tables, so neither depends on the other being placed: the
+    /// stream carries no more than the placed ones need, and a few dozen
+    /// windows cost nothing to keep twice.
+    fn niri(&mut self, event: &niri::Event) {
+        self.workspaces.niri(event);
+        self.taskbar.niri(event);
+    }
+
     /// `id`'s popup just came on screen. The counterpart of [`Self::dismissed`],
-    /// for the module that needs to know someone is looking again.
+    /// for the modules that need to know someone is looking again.
     fn opened(&mut self, id: ModuleId) {
         match id {
             ModuleId::Network => {
                 let _ = self.network.update(network::Event::Opened);
             }
+            // The calendar widens its watch to the popup's month grid.
+            ModuleId::Date => self.date.set_open(true),
             ModuleId::Tray => tray::popup_shown(true),
             ModuleId::Launcher => self.launcher.opened(),
             _ => {}
+        }
+    }
+
+    /// A cell a module adds at the end of its island, after its neighbours:
+    /// the date's next-event chip follows the time it is joined to. Clicking
+    /// it opens the module's own popup.
+    pub fn accessory(&self, id: ModuleId, ctx: &Ctx) -> Option<Element<'_, Message>> {
+        match id {
+            ModuleId::Date => self.date.accessory(ctx),
+            _ => None,
+        }
+    }
+
+    /// Keys `id`'s popup takes for itself while it is open, ahead of the
+    /// popup's own keyboard navigation; see [`crate::focus`]. Only modules
+    /// that read keys of their own are listed.
+    pub fn claims(&self, id: ModuleId) -> crate::focus::Claims {
+        match id {
+            ModuleId::Power => self.power.claims(),
+            ModuleId::Notifications => self.notifications.claims(),
+            ModuleId::Brightness => self.brightness.claims(),
+            ModuleId::Taskbar => self.taskbar.claims(),
+            ModuleId::Workspaces => self.workspaces.claims(),
+            ModuleId::Extension(index) => self
+                .extensions
+                .get(&index)
+                .map(extension::State::claims)
+                .unwrap_or_default(),
+            _ => crate::focus::Claims::default(),
+        }
+    }
+
+    /// A key for `id`'s open popup, offered to its module first when the
+    /// module claims [`crate::focus::Claims::text`].
+    pub fn key(
+        &mut self,
+        id: ModuleId,
+        key: &cosmic::iced::keyboard::Key,
+        modifiers: cosmic::iced::keyboard::Modifiers,
+        text: Option<&str>,
+    ) -> crate::focus::Keyed {
+        match id {
+            ModuleId::Taskbar => self.taskbar.key(key, modifiers, text),
+            ModuleId::Workspaces => self.workspaces.key(key, modifiers, text),
+            _ => crate::focus::Keyed::Pass,
         }
     }
 
@@ -459,6 +568,10 @@ impl Modules {
     /// bindings of the waybar config this replaces. Anything not listed falls
     /// through to the bar's default, which is to open the module's popup.
     pub fn right_click(&self, id: ModuleId) -> Option<Message> {
+        // An extension names its own verb in its frame, or has none.
+        if let ModuleId::Extension(index) = id {
+            return self.extensions.get(&index)?.right_click();
+        }
         let event = match id {
             // Pausing is the verb you want without looking, and the popup's own
             // controls stay for everything else.

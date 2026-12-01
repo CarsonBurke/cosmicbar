@@ -245,6 +245,14 @@ impl Island {
             other => other,
         }
     }
+
+    /// Whether a module with this island welds onto the island opened before
+    /// it in its region, `open`: only a continuation, and only of a real
+    /// island. The bar groups cells by this and the overflow fold measures by
+    /// it, so the two cannot disagree about where the hairlines are.
+    pub fn joins(self, open: Option<Self>) -> bool {
+        self == Self::Join && open == Some(Self::Start)
+    }
 }
 
 /// Container style for a module island.
@@ -325,6 +333,7 @@ pub fn chip(palette: Palette) -> cosmic::theme::Button {
         Some(base),
         palette.hover_over(base),
         palette.press_over(base),
+        palette.accent(),
         CHIP_RADIUS,
     )
 }
@@ -336,6 +345,8 @@ pub fn chip_accent(palette: Palette) -> cosmic::theme::Button {
         Some(palette.accent()),
         palette.hover_over(palette.accent()),
         palette.press_over(palette.accent()),
+        // An accent ring would vanish into an accent chip.
+        palette.fg(),
         CHIP_RADIUS,
     )
 }
@@ -347,6 +358,7 @@ pub fn chip_danger(palette: Palette) -> cosmic::theme::Button {
         Some(palette.red),
         palette.hover_over(palette.red),
         palette.press_over(palette.red),
+        palette.fg(),
         CHIP_RADIUS,
     )
 }
@@ -413,34 +425,53 @@ pub fn field(palette: Palette) -> cosmic::theme::Container<'static> {
     })
 }
 
+/// Width of the keyboard focus ring, drawn inside the control's own edge so it
+/// never needs room the layout did not give it.
+pub const RING_WIDTH: f32 = 2.0;
+
+/// The border a control draws while it has keyboard focus. A button only gains
+/// focus from an operation - a click takes it away - and only keyboard
+/// navigation runs one (see `focus`), so `focused` means "focused from the
+/// keyboard" and the ring never shows for the pointer.
+fn ring(focused: bool, color: Color) -> (f32, Color) {
+    match focused {
+        true => (RING_WIDTH, color),
+        false => (0.0, Color::TRANSPARENT),
+    }
+}
+
 fn button(
     text_color: Color,
     background: Option<Color>,
     hovered: Color,
     pressed: Color,
+    ring_color: Color,
     radius: f32,
 ) -> cosmic::theme::Button {
-    let style = move |background: Option<Color>| cosmic::widget::button::Style {
-        shadow_offset: cosmic::iced::Vector::ZERO,
-        background: background.map(Background::Color),
-        overlay: None,
-        border_radius: radius.into(),
-        border_width: 0.0,
-        border_color: Color::TRANSPARENT,
-        outline_width: 0.0,
-        outline_color: Color::TRANSPARENT,
-        icon_color: Some(text_color),
-        text_color: Some(text_color),
+    let style = move |background: Option<Color>, focused: bool| {
+        let (border_width, border_color) = ring(focused, ring_color);
+        cosmic::widget::button::Style {
+            shadow_offset: cosmic::iced::Vector::ZERO,
+            background: background.map(Background::Color),
+            overlay: None,
+            border_radius: radius.into(),
+            border_width,
+            border_color,
+            outline_width: 0.0,
+            outline_color: Color::TRANSPARENT,
+            icon_color: Some(text_color),
+            text_color: Some(text_color),
+        }
     };
     cosmic::theme::Button::Custom {
-        active: Box::new(move |_focused, _theme| style(background)),
-        hovered: Box::new(move |_focused, _theme| style(Some(hovered))),
-        pressed: Box::new(move |_focused, _theme| style(Some(pressed))),
+        active: Box::new(move |focused, _theme| style(background, focused)),
+        hovered: Box::new(move |focused, _theme| style(Some(hovered), focused)),
+        pressed: Box::new(move |focused, _theme| style(Some(pressed), focused)),
         disabled: Box::new(move |_theme| cosmic::widget::button::Style {
             // A disabled entry still has to read as text, not as a hole.
             text_color: Some(text_color.scale_alpha(0.5)),
             icon_color: Some(text_color.scale_alpha(0.5)),
-            ..style(background)
+            ..style(background, false)
         }),
     }
 }
@@ -449,24 +480,41 @@ fn button(
 /// item. `fill::fill` paints the background at every state, so the button only
 /// carries the text and icon colour and never repaints on hover - which is what
 /// makes the fade visible instead of being overwritten by a flat style.
+///
+/// Its keyboard focus ring is in the text colour, which is the one colour such
+/// a cell is sure to stand out in whatever it sits on (a calendar day on the
+/// accent, say). Only popup controls are ever focused.
 pub fn cell(text_color: Color, radius: [f32; 4]) -> cosmic::theme::Button {
-    let style = move || cosmic::widget::button::Style {
-        shadow_offset: cosmic::iced::Vector::ZERO,
-        background: None,
-        overlay: None,
-        border_radius: radius.into(),
-        border_width: 0.0,
-        border_color: Color::TRANSPARENT,
-        outline_width: 0.0,
-        outline_color: Color::TRANSPARENT,
-        icon_color: Some(text_color),
-        text_color: Some(text_color),
+    cell_ringed(text_color, text_color, radius)
+}
+
+/// A clickable row in a popup ([`crate::popup::row`]): a [`cell`] whose focus
+/// ring is the accent.
+pub fn row(palette: Palette) -> cosmic::theme::Button {
+    cell_ringed(palette.fg(), palette.accent(), ROW_CORNERS)
+}
+
+fn cell_ringed(text_color: Color, ring_color: Color, radius: [f32; 4]) -> cosmic::theme::Button {
+    let style = move |focused: bool| {
+        let (border_width, border_color) = ring(focused, ring_color);
+        cosmic::widget::button::Style {
+            shadow_offset: cosmic::iced::Vector::ZERO,
+            background: None,
+            overlay: None,
+            border_radius: radius.into(),
+            border_width,
+            border_color,
+            outline_width: 0.0,
+            outline_color: Color::TRANSPARENT,
+            icon_color: Some(text_color),
+            text_color: Some(text_color),
+        }
     };
     cosmic::theme::Button::Custom {
-        active: Box::new(move |_focused, _theme| style()),
-        hovered: Box::new(move |_focused, _theme| style()),
-        pressed: Box::new(move |_focused, _theme| style()),
-        disabled: Box::new(move |_theme| style()),
+        active: Box::new(move |focused, _theme| style(focused)),
+        hovered: Box::new(move |focused, _theme| style(focused)),
+        pressed: Box::new(move |focused, _theme| style(focused)),
+        disabled: Box::new(move |_theme| style(false)),
     }
 }
 
@@ -658,6 +706,70 @@ pub fn glyph_only<'a>(
             size * GLYPH_ONLY_SCALE,
         )),
     )
+}
+
+/// Gap between the readings of one cell: a sparkline and its number, a meter
+/// and its size. Tighter than [`GLYPH_GAP`], so the parts read as one reading.
+pub const READING_GAP: f32 = 4.0;
+
+/// A cell drawn as a glyph and then shapes and numbers (a sparkline, a meter):
+/// the glyph in `glyph_color`, its ink [`GLYPH_GAP`] from the first reading
+/// as in [`label`], and the readings [`READING_GAP`] apart.
+pub fn lead<'a>(
+    glyph: &'a str,
+    size: f32,
+    glyph_color: Color,
+    readings: impl IntoIterator<Item = cosmic::Element<'a, crate::bar::Message>>,
+) -> cosmic::Element<'a, crate::bar::Message> {
+    let bearing = crate::glyph::right_bearing(glyph) * size * GLYPH_SCALE;
+    let readings = readings.into_iter().fold(
+        cosmic::widget::Row::new()
+            .spacing(READING_GAP)
+            .align_y(cosmic::iced::Alignment::Center),
+        cosmic::widget::Row::push,
+    );
+    cosmic::widget::Row::new()
+        .push(glyph_text(glyph, size).class(cosmic::theme::Text::Color(glyph_color)))
+        .push(readings)
+        .spacing((GLYPH_GAP - bearing).max(0.0))
+        .align_y(cosmic::iced::Alignment::Center)
+        .into()
+}
+
+/// A count on a pill beside a glyph: pending updates, unread notifications.
+/// The pill is as tall as the bold digits plus a hair and at least as wide as
+/// it is tall, so a single digit sits in a circle.
+pub fn badge<'a>(
+    count: impl Into<std::borrow::Cow<'a, str>> + 'a,
+    size: f32,
+    background: Color,
+    foreground: Color,
+) -> cosmic::Element<'a, crate::bar::Message> {
+    let size = (size * 0.78).round();
+    let height = size + 3.0;
+    let label = text(count)
+        .size(size)
+        .font(font(true))
+        .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
+            cosmic::iced::Pixels(height),
+        ))
+        .class(cosmic::theme::Text::Color(foreground));
+    cosmic::widget::container(label)
+        .padding([0.0, 4.0])
+        .height(cosmic::iced::Length::Fixed(height))
+        .align_y(cosmic::iced::alignment::Vertical::Center)
+        .center_x(cosmic::iced::Length::Shrink)
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: Some(Background::Color(background)),
+                border: Border {
+                    radius: (height / 2.0).into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            }
+        }))
+        .into()
 }
 
 #[cfg(test)]

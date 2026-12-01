@@ -152,6 +152,16 @@ impl<K> Confirm<K> {
     /// `on_escape` must be a plain function, so iced can tell this listener
     /// apart from every other module's without a closure to compare.
     pub fn escape(&self, on_escape: fn() -> Message) -> Subscription<Message> {
+        self.escape_for(on_escape, |on_escape| on_escape())
+    }
+
+    /// [`Confirm::escape`] for one of several instances: `on_escape(instance)`.
+    /// The instance is part of the listener's identity, so two armed
+    /// extensions each keep their own.
+    pub fn escape_for<T>(&self, instance: T, on_escape: fn(T) -> Message) -> Subscription<Message>
+    where
+        T: std::hash::Hash + Clone + Send + Sync + 'static,
+    {
         if self.armed.is_none() {
             return Subscription::none();
         }
@@ -162,13 +172,22 @@ impl<K> Confirm<K> {
             }) if status == cosmic::iced::event::Status::Ignored => Some(()),
             _ => None,
         })
-        .with(on_escape)
-        .map(|(on_escape, ())| on_escape())
+        .with((instance, on_escape))
+        .map(|((instance, on_escape), ())| on_escape(instance))
     }
 }
 
 /// The one-shot timer behind an arming: `message(token)` after [`WINDOW`].
 pub fn expiry(token: Token, message: fn(Token) -> Message) -> Task<Message> {
+    expiry_with(token, message)
+}
+
+/// [`expiry`] for a confirm that is one of several instances, whose message
+/// has to carry which one (an extension's name index) along with the token.
+pub fn expiry_with(
+    token: Token,
+    message: impl FnOnce(Token) -> Message + Send + 'static,
+) -> Task<Message> {
     Task::future(async move {
         tokio::time::sleep(WINDOW).await;
         cosmic::Action::App(message(token))

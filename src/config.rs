@@ -3,6 +3,7 @@
 //! A malformed or missing config never prevents the bar from coming up; the
 //! defaults below are the shipped layout.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -55,12 +56,26 @@ pub struct Config {
     /// this bar's display, workspace by workspace, or `workspace` for only
     /// the windows of the workspace that display is showing right now.
     pub taskbar_scope: TaskbarScope,
+    /// Draw each workspace as a capsule holding its windows' icons, in column
+    /// order, instead of a dot. The separate `taskbar` module keeps working.
+    pub workspace_windows: bool,
+    /// With `workspace_windows`, show the title of the window each output is
+    /// showing next to its strip, on outputs wide enough to spare the room.
+    pub workspace_title: bool,
+    /// Show the next calendar event, within the hour or running now, as a chip
+    /// at the end of the date's island. Off by default because it is the one
+    /// thing that keeps a calendar connection open while the popup is shut.
+    pub next_event: bool,
     pub left: Vec<ModuleId>,
     pub center: Vec<ModuleId>,
     pub right: Vec<ModuleId>,
     /// Modules drawn by other processes. A region places one by name, as
     /// `extension:<name>`; see `docs/extensions.md`.
     pub extensions: Vec<Extension>,
+    /// Fold order on a bar too narrow for every cell, keyed by placement name:
+    /// lower folds into the `⋯` cell first. A module not named here keeps its
+    /// default; see [`crate::overflow::default_priority`].
+    pub overflow_priority: HashMap<ModuleId, u8>,
     /// Which built-in modules the three regions place, one bit per
     /// [`ModuleId::bit`]. Derived, never read from the file: iced recomputes
     /// every subscription after every message the bar handles, and answering
@@ -116,6 +131,12 @@ impl Default for Config {
             // and had no notion of a workspace to filter by, so the whole
             // display's windows is the behaviour being replaced.
             taskbar_scope: TaskbarScope::Output,
+            // Opt-in: the dots are the waybar behaviour being replaced, and a
+            // layout that places the taskbar as well would show every window
+            // twice.
+            workspace_windows: false,
+            workspace_title: false,
+            next_event: false,
             // The layout this replaced: `~/.config/waybar/config.jsonc`
             // modules-left/center/right, module for module — with the workspace
             // dots moved off the left edge of the centre group, where they now
@@ -145,6 +166,7 @@ impl Default for Config {
             // Nothing by default: an extension is another program, and the
             // shipped bar spawns none.
             extensions: Vec::new(),
+            overflow_priority: HashMap::new(),
             placed: 0,
         }
         .indexed()

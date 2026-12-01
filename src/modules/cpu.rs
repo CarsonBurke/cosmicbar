@@ -12,6 +12,13 @@
 //! a blocking thread so a few thousand `/proc/<pid>/stat` opens never stall the
 //! compositor frame loop.
 //!
+//! The cell is a two-minute sparkline of usage and the current percent,
+//! coloured by CPU pressure (`/proc/pressure/cpu`, read on the same tick)
+//! rather than by percent used: every core busy is a machine doing its job,
+//! tasks queueing for a core is the one that has fallen behind. The package
+//! temperature appears only within ten degrees of its limit. The popup charts
+//! the last three minutes of both.
+//!
 //! The hwmon device is resolved by name rather than by path: waybar hardcodes
 //! `/sys/class/hwmon/hwmon4/temp1_input`, and hwmon numbering is discovery
 //! order, so on this machine that number now belongs to the DIMM sensor
@@ -29,9 +36,12 @@ use cosmic::widget;
 use cosmic::{Apply, Element};
 
 use crate::bar::Message;
+use crate::history::{History, Ticks};
 use crate::modules::gpu::sysfs::{Attr, Text};
 use crate::modules::{Ctx, ModuleEvent};
+use crate::plot::{self, Plot};
 use crate::popup::{self, Card};
+use crate::pressure::Pressure;
 use crate::theme::{Island, Palette};
 
 /// waybar: `#temperature`/`#custom-cpu_usage` sit on `@temperature` = mantle.
@@ -43,23 +53,39 @@ const POLL: Duration = Duration::from_secs(2);
 /// instead of showing nothing for two seconds.
 const PRIME: Duration = Duration::from_millis(250);
 
-/// waybar `cpu.jsonc`: `states.warning` / `states.critical`.
+/// waybar `cpu.jsonc`: `states.warning` / `states.critical`. Now only the
+/// per-core meters' colours, and the cell's when the kernel has no PSI.
 const WARNING: f32 = 75.0;
 const CRITICAL: f32 = 90.0;
-/// waybar `temperature.jsonc`: `critical-threshold`. It declares no warning
-/// threshold; Tctl runs hot on Zen 5 by design, so warn only near the limit.
-const TEMP_CRITICAL: f32 = 90.0;
-const TEMP_WARNING: f32 = 85.0;
+/// `some avg10` of `/proc/pressure/cpu`, in percent: the share of the last ten
+/// seconds in which a runnable task waited for a core. A desktop sits in single
+/// digits, and a training run that keeps every core at 100% stays there too
+/// while it is the only thing asking; a quarter of the time is work visibly
+/// queueing, and most of it is a machine that is behind.
+const PRESSURE_NOTICE: f32 = 25.0;
+const PRESSURE_ALERT: f32 = 60.0;
+/// Where the package starts throttling when hwmon does not say. k10temp
+/// publishes no limit, and 95°C is AMD's Tjmax for Zen 2, 4 and 5 desktop
+/// parts (Zen 3's is 90°C, which this reports five degrees late).
+const TEMP_LIMIT: f32 = 95.0;
+/// The cell shows the temperature from this close to the limit.
+const TEMP_MARGIN: f32 = 10.0;
+
+/// Sparkline length in history slots: two minutes.
+const SPARK_SLOTS: usize = 60;
+/// Polls a near-limit temperature stays in the cell after it cools, so a
+/// reading hovering at the threshold does not make the cell jump.
+const HOLD: usize = 5;
 
 /// md-memory: waybar's cpu glyph.
 const ICON: &str = "\u{f035b}";
-/// md-alert_circle: waybar's `format-warning`/`format-critical` for cpu.
-const ICON_ALERT: &str = "\u{f0028}";
-/// md-thermometer_low / md-thermometer / md-thermometer_high: waybar's
-/// `temperature.format-icons`, ramped across the critical threshold.
+/// md-thermometer_low / md-thermometer / md-thermometer_high, ramped up to the
+/// limit for the popup's sensors.
 const TEMP_ICONS: [&str; 3] = ["\u{f10c3}", "\u{f050f}", "\u{f10c2}"];
 /// md-alert: waybar's `temperature.format-critical`.
 const TEMP_ALERT: &str = "\u{f0026}";
+/// md-timer_sand, for the pressure row.
+const ICON_STALL: &str = "\u{f051f}";
 /// md-speedometer, for the clock row.
 const ICON_CLOCK: &str = "\u{f04c5}";
 /// md-pulse, for the load row.
@@ -94,24 +120,13 @@ pub struct Sample {
     temps: Vec<(String, f32)>,
     /// Package temperature: `Tctl` when present.
     package_c: Option<f32>,
+    /// Where the package throttles: hwmon's `_crit` or `_max` for it, or
+    /// [`TEMP_LIMIT`].
+    limit_c: f32,
+    /// `some avg10` of `/proc/pressure/cpu`; `None` without PSI.
+    pressure: Option<f32>,
     /// Only sampled while the popup is on screen.
     detail: Option<Detail>,
-}
-
-/// What the bar cell draws, and nothing else. Mirrors `view`: the temperature
-/// and usage as they are formatted (whole degrees, whole percent) plus the
-/// glyph and colour tier each is in. Two samples with the same key paint the
-/// same cell, so the second one is not worth a frame.
-type BarKey = (Option<(i32, &'static str, u8)>, i32, u8);
-
-impl Sample {
-    fn bar_key(&self) -> BarKey {
-        let temp = self.package_c.map(|temp| {
-            let (icon, tier) = temp_visual(temp);
-            (temp.round() as i32, icon, tier)
-        });
-        (temp, self.total.round() as i32, usage_tier(self.total))
-    }
 }
 
 /// The part of a sample only the popup shows, and which costs real syscalls:
@@ -139,6 +154,12 @@ struct TopProcess {
 #[derive(Debug, Default)]
 pub struct State {
     sample: Option<Arc<Sample>>,
+    ticks: Ticks,
+    /// Total busy percent and package °C, one slot per poll.
+    usage: History,
+    temp: History,
+    spark: Plot,
+    chart: Plot,
 }
 
 /// One poller either way; `open` is part of the subscription's identity, so
@@ -149,8 +170,6 @@ fn stream(open: &bool) -> impl Stream<Item = Message> + use<> {
     cosmic::iced::stream::channel(4, async move |mut sender| {
         let mut sampler = Sampler::default();
         let mut delay = Some(PRIME);
-        // What the last sample sent to the bar drew, while the popup is shut.
-        let mut drawn = None;
         loop {
             // Up to ~2k `/proc/<pid>/stat` opens while the popup is open: not
             // work for the runtime's one worker. With it shut a poll is one
@@ -173,23 +192,17 @@ fn stream(open: &bool) -> impl Stream<Item = Message> + use<> {
             match sampled {
                 Ok((next, sample)) => {
                     sampler = next;
-                    if let Some(sample) = sample {
-                        // With the popup shut the cell is the whole module, and
-                        // at rest most polls read back the same two numbers in
-                        // the same colour: sending one costs a frame and draws
-                        // the identical pixels, so skip it.
-                        let key = sample.bar_key();
-                        if detailed || drawn != Some(key) {
-                            drawn = Some(key);
-                            if sender
-                                .send(event_message(Event::Sample(Arc::new(sample))))
-                                .await
-                                .is_err()
-                            {
-                                // The bar dropped the subscription.
-                                return;
-                            }
-                        }
+                    // Every poll is sent: the sparkline moves along by a slot
+                    // each time, so no two of them draw the same cell, and
+                    // the history needs every reading.
+                    if let Some(sample) = sample
+                        && sender
+                            .send(event_message(Event::Sample(Arc::new(sample))))
+                            .await
+                            .is_err()
+                    {
+                        // The bar dropped the subscription.
+                        return;
                     }
                 }
                 // The sampling thread died with its counters; start a fresh
@@ -216,37 +229,65 @@ impl State {
 
     pub fn update(&mut self, event: Event) -> Task<Message> {
         match event {
-            Event::Sample(sample) => self.sample = Some(sample),
+            Event::Sample(sample) => {
+                self.record(std::time::Instant::now(), &sample);
+                self.sample = Some(sample);
+            }
         }
         Task::none()
+    }
+
+    fn record(&mut self, now: std::time::Instant, sample: &Sample) {
+        let step = self.ticks.advance(now);
+        self.usage.record(step, sample.total);
+        self.temp
+            .record(step, sample.package_c.unwrap_or(f32::NAN));
+        self.spark.invalidate();
+        self.chart.invalidate();
+    }
+
+    /// The package temperature while it is near its limit, or was within the
+    /// last few polls.
+    fn hot(&self, sample: &Sample) -> Option<f32> {
+        let temp = sample.package_c?;
+        let near = |temp: f32| temp + TEMP_MARGIN >= sample.limit_c;
+        (near(temp) || self.temp.any_recent(HOLD, near)).then_some(temp)
     }
 
     pub fn view(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         let sample = self.sample.as_ref()?;
         let palette = &ctx.palette;
-        let mut row = widget::Row::new().spacing(8).align_y(Alignment::Center);
-
-        if let Some(temp) = sample.package_c {
-            let (icon, color) = temp_state(temp, palette);
-            row = row.push(crate::theme::label_fixed(
-                icon,
-                format!("{temp:.0}°C"),
-                "100°C",
+        let color = attention(sample, palette);
+        let (width, height) = plot::cell_sparkline_size(ctx.font_size);
+        let usage = [
+            plot::sparkline(self.usage.last(SPARK_SLOTS), color, height, ctx.scale)
+                .min(Some(0.0))
+                .max(Some(100.0))
+                .width(width)
+                .slots(SPARK_SLOTS)
+                .cache(&self.spark)
+                .into(),
+            crate::theme::text_fixed(
+                format!("{:.0}%", sample.total),
+                "100%",
                 ctx.font_size,
                 cosmic::theme::Text::Color(color),
-            ));
-        }
-
-        let (icon, color) = usage_state(sample.total, palette);
-        row = row.push(crate::theme::label_fixed(
-            icon,
-            format!("{:.0}%", sample.total),
-            "100%",
+            ),
+        ];
+        let temp = self.hot(sample).map(|temp| {
+            crate::theme::text_fixed(
+                format!("{temp:.0}°"),
+                "100°",
+                ctx.font_size,
+                cosmic::theme::Text::Color(temp_color(temp, sample.limit_c, palette)),
+            )
+        });
+        Some(crate::theme::lead(
+            ICON,
             ctx.font_size,
-            cosmic::theme::Text::Color(color),
-        ));
-
-        Some(row.into())
+            palette.muted(),
+            usage.into_iter().chain(temp),
+        ))
     }
 
     /// The data arrives on this module's own timer, so the bar clock does not
@@ -264,7 +305,7 @@ impl State {
     pub fn popup(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         let sample = self.sample.as_ref()?;
         let palette = &ctx.palette;
-        let (_, usage_color) = usage_state(sample.total, palette);
+        let usage_color = attention(sample, palette);
 
         let model = sample
             .detail
@@ -281,6 +322,21 @@ impl State {
                 ))
                 .push(meter(sample.total / 100.0, palette, METER_HEIGHT)),
         );
+
+        card = card.block(plot::history(
+            &self.chart,
+            [
+                (
+                    plot::Line::percent(self.usage.all(), palette.blue, plot::Style::Area),
+                    "usage %",
+                ),
+                (
+                    plot::Line::percent(self.temp.all(), palette.peach, plot::Style::Dashed),
+                    "package °C",
+                ),
+            ],
+            ctx,
+        ));
 
         if !sample.cores.is_empty() {
             card = card.block(
@@ -304,6 +360,13 @@ impl State {
                         .glyph(ICON_LOAD)
                         .color(palette.muted()),
                 );
+            if let Some(stalled) = sample.pressure {
+                block = block.push(
+                    popup::detail_row("waiting", stalled_text(stalled), ctx)
+                        .glyph(ICON_STALL)
+                        .color(usage_color),
+                );
+            }
             if detail.mhz_max > 0.0 {
                 let clock = format!(
                     "{:.2} GHz avg   {:.2} GHz peak",
@@ -322,7 +385,7 @@ impl State {
         if !sample.temps.is_empty() {
             let mut block = popup::column().push(popup::section("temperatures", ctx));
             for (label, value) in &sample.temps {
-                let (icon, color) = temp_state(*value, palette);
+                let (icon, color) = temp_state(*value, sample.limit_c, palette);
                 block = block.push(
                     popup::detail_row(label.as_str(), format!("{value:.1}°C"), ctx)
                         .glyph(icon)
@@ -360,41 +423,52 @@ fn event_message(event: Event) -> Message {
     Message::Module(ModuleEvent::Cpu(event))
 }
 
-/// Which of waybar's three cpu states a reading is in: plain below 75%,
-/// warning from 75%, critical from 90%. Split out from the colour so a sample
-/// can be compared for "draws the same" without a palette in hand.
-fn usage_tier(usage: f32) -> u8 {
-    (usage >= WARNING) as u8 + (usage >= CRITICAL) as u8
-}
-
-fn usage_state(usage: f32, palette: &Palette) -> (&'static str, Color) {
-    match usage_tier(usage) {
-        0 => (ICON, palette.fg()),
-        1 => (ICON_ALERT, palette.yellow),
-        _ => (ICON_ALERT, palette.red),
+/// How much trouble the cpu is in: 0 calm, 1 worth a look, 2 behind. Read
+/// from pressure where the kernel has it, and from percent used (waybar's
+/// 75% and 90%) where it does not.
+fn tier(sample: &Sample) -> u8 {
+    match sample.pressure {
+        Some(stalled) => (stalled >= PRESSURE_NOTICE) as u8 + (stalled >= PRESSURE_ALERT) as u8,
+        None => (sample.total >= WARNING) as u8 + (sample.total >= CRITICAL) as u8,
     }
 }
 
-/// waybar ramps `format-icons` across `0..critical-threshold` and swaps in
-/// `format-critical` at the threshold: the glyph and the colour step
-/// separately, so both belong in the visual identity of a reading.
-fn temp_visual(temp: f32) -> (&'static str, u8) {
-    if temp >= TEMP_CRITICAL {
-        return (TEMP_ALERT, 2);
-    }
-    let step = TEMP_CRITICAL / TEMP_ICONS.len() as f32;
-    let index = ((temp / step) as usize).min(TEMP_ICONS.len() - 1);
-    (TEMP_ICONS[index], (temp >= TEMP_WARNING) as u8)
-}
-
-fn temp_state(temp: f32, palette: &Palette) -> (&'static str, Color) {
-    let (icon, tier) = temp_visual(temp);
-    let color = match tier {
+fn attention(sample: &Sample, palette: &Palette) -> Color {
+    match tier(sample) {
         0 => palette.fg(),
         1 => palette.yellow,
         _ => palette.red,
+    }
+}
+
+fn stalled_text(stalled: f32) -> String {
+    format!("{stalled:.1}% of the last 10 s")
+}
+
+/// Yellow from [`TEMP_MARGIN`] below the limit, red at it.
+fn temp_color(temp: f32, limit: f32, palette: &Palette) -> Color {
+    match temp_tier(temp, limit) {
+        0 => palette.fg(),
+        1 => palette.yellow,
+        _ => palette.red,
+    }
+}
+
+fn temp_tier(temp: f32, limit: f32) -> u8 {
+    (temp + TEMP_MARGIN >= limit) as u8 + (temp >= limit) as u8
+}
+
+/// The thermometer ramps across `0..limit`, and the alert glyph takes over at
+/// the limit.
+fn temp_state(temp: f32, limit: f32, palette: &Palette) -> (&'static str, Color) {
+    let icon = match temp >= limit {
+        true => TEMP_ALERT,
+        false => {
+            let step = limit / TEMP_ICONS.len() as f32;
+            TEMP_ICONS[((temp / step) as usize).min(TEMP_ICONS.len() - 1)]
+        }
     };
-    (icon, color)
+    (icon, temp_color(temp, limit, palette))
 }
 
 /// Colour a meter by the same thresholds as the bar text, so a hot core is
@@ -474,6 +548,10 @@ struct Sampler {
     uid: Option<u32>,
     /// Model name, resolved on the first detailed poll and then shared.
     model: Option<Arc<str>>,
+    /// `/proc/pressure/cpu`, held open from the first poll.
+    pressure: Option<Pressure>,
+    /// The package's throttling point, resolved with the sensors.
+    limit_c: Option<f32>,
 }
 
 impl Sampler {
@@ -541,6 +619,11 @@ impl Sampler {
             cores: busy[1..].to_vec(),
             temps,
             package_c,
+            limit_c: *self.limit_c.get_or_insert_with(package_limit),
+            pressure: self
+                .pressure
+                .get_or_insert_with(Pressure::cpu)
+                .some_avg10(),
             detail,
         })
     }
@@ -669,6 +752,33 @@ fn resolve_sensors() -> Vec<(String, Attr)> {
     Vec::new()
 }
 
+/// Where `Tctl` throttles: its `_crit`, or failing that `_max`, when the
+/// k10temp device publishes one, which current kernels do not.
+fn package_limit() -> f32 {
+    let Ok(entries) = std::fs::read_dir("/sys/class/hwmon") else {
+        return TEMP_LIMIT;
+    };
+    for entry in entries.flatten() {
+        let device = entry.path();
+        let name = std::fs::read_to_string(device.join("name")).unwrap_or_default();
+        if name.trim() != "k10temp" {
+            continue;
+        }
+        let read = |name: String| std::fs::read_to_string(device.join(name)).ok();
+        let tctl = (1..=16).find(|index| {
+            read(format!("temp{index}_label")).is_some_and(|label| label.trim() == "Tctl")
+        });
+        let limit = tctl.and_then(|index| {
+            ["crit", "max"].into_iter().find_map(|kind| {
+                let milli: f32 = read(format!("temp{index}_{kind}"))?.trim().parse().ok()?;
+                (milli > 0.0).then_some(milli / 1000.0)
+            })
+        });
+        return limit.unwrap_or(TEMP_LIMIT);
+    }
+    TEMP_LIMIT
+}
+
 /// Current per-thread clocks: average and peak MHz across `/proc/cpuinfo`.
 fn read_clocks() -> (f32, f32) {
     let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") else {
@@ -759,4 +869,72 @@ fn read_process_times(uid: u32) -> HashMap<u32, u64> {
         }
     }
     times
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history;
+
+    fn sample(total: f32, package_c: f32, pressure: Option<f32>) -> Sample {
+        Sample {
+            total,
+            package_c: Some(package_c),
+            limit_c: TEMP_LIMIT,
+            pressure,
+            ..Sample::default()
+        }
+    }
+
+    #[test]
+    fn every_core_busy_is_calm_until_tasks_queue_for_one() {
+        assert_eq!(tier(&sample(100.0, 60.0, Some(3.0))), 0);
+        assert_eq!(tier(&sample(100.0, 60.0, Some(30.0))), 1);
+        assert_eq!(tier(&sample(40.0, 60.0, Some(75.0))), 2);
+        // Without PSI, percent used is all there is.
+        assert_eq!(tier(&sample(80.0, 60.0, None)), 1);
+        assert_eq!(tier(&sample(95.0, 60.0, None)), 2);
+    }
+
+    #[test]
+    fn the_temperature_shows_near_its_limit_and_lingers_briefly() {
+        let start = std::time::Instant::now();
+        let mut state = State::default();
+        let poll = |state: &mut State, index: u64, temp: f32| {
+            let reading = sample(10.0, temp, Some(0.0));
+            state.record(start + history::PERIOD * index as u32, &reading);
+            state.hot(&reading)
+        };
+        assert_eq!(poll(&mut state, 0, 70.0), None);
+        assert_eq!(poll(&mut state, 1, 86.0), Some(86.0));
+        // Cooled, but only just: still shown for a few polls.
+        assert_eq!(poll(&mut state, 2, 80.0), Some(80.0));
+        // The hot reading stays among the last `HOLD` polls this long.
+        for index in 3..1 + HOLD as u64 {
+            assert!(poll(&mut state, index, 80.0).is_some());
+        }
+        assert_eq!(poll(&mut state, 1 + HOLD as u64, 80.0), None);
+        assert_eq!(temp_tier(84.9, 95.0), 0);
+        assert_eq!(temp_tier(85.0, 95.0), 1);
+        assert_eq!(temp_tier(95.0, 95.0), 2);
+    }
+
+    #[test]
+    fn readings_fill_the_history_one_slot_per_poll() {
+        let start = std::time::Instant::now();
+        let mut state = State::default();
+        state.record(start, &sample(10.0, 50.0, None));
+        state.record(start + history::PERIOD, &sample(20.0, 51.0, None));
+        // A restarted sampler's quick first reading replaces its slot.
+        state.record(
+            start + history::PERIOD + std::time::Duration::from_millis(250),
+            &sample(30.0, 52.0, None),
+        );
+        let usage = state.usage.all();
+        assert_eq!(usage, [10.0, 30.0]);
+        let mut cold = sample(5.0, 0.0, None);
+        cold.package_c = None;
+        state.record(start + history::PERIOD * 2, &cold);
+        assert!(state.temp.latest().unwrap().is_nan());
+    }
 }

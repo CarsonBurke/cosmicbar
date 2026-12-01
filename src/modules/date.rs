@@ -555,10 +555,8 @@ impl State {
             }
             (_, Some(snapshot)) => {
                 let events = snapshot.on(selected, zone);
+                // An empty day says so once, in the header's count.
                 count = Some(events.len());
-                if events.is_empty() {
-                    items = items.push(popup::detail("No events", ctx));
-                }
                 let now_secs = now.timestamp().as_second();
                 let is_today = selected == today;
                 // The badge goes on the event the bar's chip would show.

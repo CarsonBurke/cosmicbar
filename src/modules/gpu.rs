@@ -30,7 +30,8 @@
 
 mod amdgpu;
 mod nvml;
-mod sysfs;
+/// Held-open kernel files; the cpu and memory samplers poll through them too.
+pub(crate) mod sysfs;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -120,13 +121,39 @@ enum Reading {
 
 /// The device's driver, opened once per session. Both are boxed: NVML's
 /// function table is kilobytes, amdgpu's resolved paths hundreds of bytes, and
-/// the backend moves to a blocking thread and back every poll.
+/// the backend can move to a blocking thread and back every poll.
 enum Backend {
     Nvml(Box<nvml::Session>),
     Amdgpu(Box<amdgpu::Device>),
 }
 
+/// Holds a backend for a session and lets go of it off the runtime: dropping
+/// an NVML session runs `nvmlShutdown` and unloads the library, which takes
+/// milliseconds, and the session ends every time the popup opens or closes.
+struct Held(Option<Backend>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(backend @ Backend::Nvml(_)) = self.0.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            drop(runtime.spawn_blocking(move || drop(backend)));
+        }
+    }
+}
+
 impl Backend {
+    /// Whether a poll can block: every NVML call goes through the driver, and
+    /// an amdgpu poll scans `/proc/*/fd` for the popup's process list. A shut
+    /// popup's amdgpu poll is a handful of `pread`s on held sysfs files,
+    /// cheaper than the trip to a blocking thread.
+    fn blocks(&self, depth: Depth) -> bool {
+        match self {
+            Self::Nvml(_) => true,
+            Self::Amdgpu(_) => depth != Depth::Cell,
+        }
+    }
+
     fn open() -> Option<Self> {
         let nvml = match nvml::Session::open() {
             Ok(session) => return Some(Self::Nvml(Box::new(session))),
@@ -368,23 +395,33 @@ fn stream(depth: &Depth) -> impl Stream<Item = Message> + use<> {
 /// re-open after the caller's backoff.
 async fn session(
     sender: &mut cosmic::iced::futures::channel::mpsc::Sender<Message>,
-    mut backend: Backend,
+    backend: Backend,
     depth: Depth,
 ) -> Option<()> {
+    let mut held = Held(Some(backend));
     // What the last reading sent to the bar drew, while the popup is shut.
     let mut drawn = None;
     loop {
-        let sampled = tokio::task::spawn_blocking(move || {
-            let sampled = backend.sample(depth);
-            (backend, sampled)
-        })
-        .await;
+        let mut backend = held.0.take()?;
+        let sampled = match backend.blocks(depth) {
+            true => {
+                tokio::task::spawn_blocking(move || {
+                    let sampled = backend.sample(depth);
+                    (backend, sampled)
+                })
+                .await
+            }
+            false => {
+                let sampled = backend.sample(depth);
+                Ok((backend, sampled))
+            }
+        };
         let Ok((returned, sampled)) = sampled else {
             // The backend went down with the blocking task; the ladder retries
             // instead of leaving the module dead for the session.
             return Some(());
         };
-        backend = returned;
+        let backend = held.0.insert(returned);
 
         let (key, event) = match sampled {
             Ok(Reading::Active(sample)) => (
@@ -398,7 +435,7 @@ async fn session(
             ),
             Ok(Reading::Asleep) => (Drawn::Asleep, Event::Asleep(backend.info().clone())),
             Ok(Reading::Unchanged) => {
-                tokio::time::sleep(POLL).await;
+                tokio::time::sleep_until(crate::bar::beat(POLL)).await;
                 continue;
             }
             Err(error) => {
@@ -415,7 +452,7 @@ async fn session(
             // Only here does `None` mean the bar is gone.
             sender.send(event_message(event)).await.ok()?;
         }
-        tokio::time::sleep(POLL).await;
+        tokio::time::sleep_until(crate::bar::beat(POLL)).await;
     }
 }
 

@@ -1,25 +1,27 @@
 //! Popup anchors in visible surface coordinates, including scrolled bar regions.
+//!
+//! Each clickable cell writes where it is drawn into a table the bar shares,
+//! straight from the widget. The table is read in one place, when a popup is
+//! anchored, so a cell moving is not news anybody has to be woken for: as a
+//! message, every shift of the cells (a clock growing a digit, a window
+//! opening in the taskbar) cost one more relayout and repaint of every bar.
 
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
-use cosmic::iced::Subscription;
-use cosmic::iced::advanced::widget::{Operation, Tree, tree};
+use cosmic::iced::advanced::widget::{Operation, Tree};
 use cosmic::iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
-use cosmic::iced::futures::{SinkExt, StreamExt, channel::mpsc};
 use cosmic::iced::{Event, Length, Rectangle, Size, Vector};
 use cosmic::{Element, Renderer, Theme};
 
 use crate::bar::{Message, TrackedRect};
 
-#[derive(Debug, Clone)]
-pub enum Update {
-    Init(Tracker),
-    Rectangle((TrackedRect, Option<Rectangle>)),
-}
-
-#[derive(Debug, Clone)]
+/// Where every tracked cell was last drawn, by surface and module. Shared
+/// between the bar and the widgets it builds, all on the UI thread.
+#[derive(Debug, Clone, Default)]
 pub struct Tracker {
-    sender: mpsc::UnboundedSender<(TrackedRect, Option<Rectangle>)>,
+    rects: Rc<RefCell<HashMap<TrackedRect, Rectangle>>>,
 }
 
 impl Tracker {
@@ -34,42 +36,35 @@ impl Tracker {
             tracker: self.clone(),
         })
     }
-}
 
-pub fn subscription() -> Subscription<Message> {
-    Subscription::run(|| {
-        cosmic::iced::stream::channel(4, async |mut output| {
-            let (sender, mut updates) = mpsc::unbounded();
-            if output
-                .send(Message::Rect(Update::Init(Tracker { sender })))
-                .await
-                .is_err()
-            {
-                return;
+    /// Where `key`'s cell is on screen, if it is visible.
+    pub fn get(&self, key: &TrackedRect) -> Option<Rectangle> {
+        self.rects.borrow().get(key).copied()
+    }
+
+    /// Forget every cell `keep` turns down, such as a removed surface's.
+    pub fn retain(&self, mut keep: impl FnMut(&TrackedRect) -> bool) {
+        self.rects.borrow_mut().retain(|key, _| keep(key));
+    }
+
+    /// `None` is a cell scrolled or clipped out of sight.
+    fn record(&self, key: TrackedRect, bounds: Option<Rectangle>) {
+        let mut rects = self.rects.borrow_mut();
+        match bounds {
+            Some(bounds) => {
+                rects.insert(key, bounds);
             }
-            while let Some(update) = updates.next().await {
-                if output
-                    .send(Message::Rect(Update::Rectangle(update)))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
+            None => {
+                rects.remove(&key);
             }
-        })
-    })
+        }
+    }
 }
 
 struct Tracked<'a> {
     key: TrackedRect,
     content: Element<'a, Message>,
     tracker: Tracker,
-}
-
-#[derive(Default)]
-struct State {
-    // Outer None means no report yet; the rectangle None means clipped out.
-    last: Cell<Option<(TrackedRect, Option<Rectangle>)>>,
 }
 
 fn visible_bounds(layout: Layout<'_>, viewport: &Rectangle) -> Option<Rectangle> {
@@ -85,12 +80,6 @@ fn visible_bounds(layout: Layout<'_>, viewport: &Rectangle) -> Option<Rectangle>
 }
 
 impl Widget<Message, Theme, Renderer> for Tracked<'_> {
-    fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<State>()
-    }
-    fn state(&self) -> tree::State {
-        tree::State::new(State::default())
-    }
     fn size(&self) -> Size<Length> {
         self.content.as_widget().size()
     }
@@ -135,24 +124,11 @@ impl Widget<Message, Theme, Renderer> for Tracked<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        // Publish before the click message so a click immediately after a wheel
-        // event cannot open its popup using geometry from the previous frame.
-        let bounds = visible_bounds(layout, viewport);
-        let last = &tree.state.downcast_ref::<State>().last;
-        let changed = last.replace(Some((self.key, bounds))) != Some((self.key, bounds));
-        let clicking = matches!(
-            event,
-            Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::ButtonReleased(_))
-                | Event::Touch(
-                    cosmic::iced::touch::Event::FingerPressed { .. }
-                        | cosmic::iced::touch::Event::FingerLifted { .. }
-                )
-        ) && cursor.is_over(layout.bounds());
-        // A draw may have cached this geometry while its subscription message
-        // is still queued. Clicks need their own direct report before Toggle.
-        if changed || clicking {
-            shell.publish(Message::Rect(Update::Rectangle((self.key, bounds))));
-        }
+        // Recorded before the content sees the event, so a click right after a
+        // scroll anchors its popup where the cell is now, not where the last
+        // draw left it.
+        self.tracker
+            .record(self.key, visible_bounds(layout, viewport));
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -190,11 +166,8 @@ impl Widget<Message, Theme, Renderer> for Tracked<'_> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let bounds = visible_bounds(layout, viewport);
-        let last = &tree.state.downcast_ref::<State>().last;
-        if last.replace(Some((self.key, bounds))) != Some((self.key, bounds)) {
-            let _ = self.tracker.sender.unbounded_send((self.key, bounds));
-        }
+        self.tracker
+            .record(self.key, visible_bounds(layout, viewport));
         self.content.as_widget().draw(
             &tree.children[0],
             renderer,
@@ -273,8 +246,7 @@ mod tests {
     fn reused_same_geometry_reports_its_new_module_key() {
         use crate::modules::ModuleId;
         let parent = cosmic::iced::window::Id::unique();
-        let (sender, _updates) = mpsc::unbounded();
-        let tracker = Tracker { sender };
+        let tracker = Tracker::default();
         let mut old = tracker.container(
             (parent, ModuleId::Cpu),
             button(100.0, parent, ModuleId::Cpu),
@@ -301,27 +273,7 @@ mod tests {
             &mut Shell::new(&mut messages),
             &viewport,
         );
-        messages.clear();
-        // Matching cached bounds may have come from a draw whose asynchronous
-        // report has not reached the app. A click still publishes them directly.
-        old.as_widget_mut().update(
-            &mut tree,
-            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-            Layout::new(&node),
-            mouse::Cursor::Available(Point::new(10.0, 10.0)),
-            &renderer,
-            &mut cosmic::iced::advanced::clipboard::Null,
-            &mut Shell::new(&mut messages),
-            &viewport,
-        );
-        assert!(matches!(
-            messages.first(),
-            Some(Message::Rect(Update::Rectangle((
-                (_, ModuleId::Cpu),
-                Some(_)
-            ))))
-        ));
-        messages.clear();
+        assert!(tracker.get(&(parent, ModuleId::Cpu)).is_some());
         let mut replacement = tracker.container(
             (parent, ModuleId::Memory),
             button(100.0, parent, ModuleId::Memory),
@@ -337,17 +289,14 @@ mod tests {
             &mut Shell::new(&mut messages),
             &viewport,
         );
-        assert!(
-            matches!(messages.first(), Some(Message::Rect(Update::Rectangle(((id, ModuleId::Memory), Some(_))))) if *id == parent)
-        );
+        assert!(tracker.get(&(parent, ModuleId::Memory)).is_some());
     }
 
     #[test]
     fn click_after_scroll_publishes_visible_anchor_before_toggle() {
         use crate::modules::ModuleId;
         let parent = cosmic::iced::window::Id::unique();
-        let (sender, _updates) = mpsc::unbounded();
-        let tracker = Tracker { sender };
+        let tracker = Tracker::default();
         let left = cosmic::widget::Row::new()
             .push(tracker.container(
                 (parent, ModuleId::Cpu),
@@ -393,12 +342,14 @@ mod tests {
                 &viewport,
             );
         }
-        let toggle = messages
-            .iter()
-            .position(|message| matches!(message, Message::Toggle(_, ModuleId::Memory)))
-            .expect("hidden cell becomes reachable");
-        assert!(messages[..toggle].iter().any(|message| matches!(message,
-            Message::Rect(Update::Rectangle(((_, ModuleId::Memory), Some(rect)))) if rect.x == 0.0 && rect.width == 88.0)));
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::Toggle(_, ModuleId::Memory))),
+            "hidden cell becomes reachable"
+        );
+        let rect = tracker.get(&(parent, ModuleId::Memory)).expect("anchor");
+        assert_eq!((rect.x, rect.width), (0.0, 88.0));
     }
 
     #[test]
@@ -406,8 +357,7 @@ mod tests {
         use crate::modules::ModuleId;
         let parent = cosmic::iced::window::Id::unique();
         let key = (parent, ModuleId::Memory);
-        let (sender, _updates) = mpsc::unbounded();
-        let tracker = Tracker { sender };
+        let tracker = Tracker::default();
         let mut content = tracker.container(key, button(200.0, parent, ModuleId::Memory));
         let mut tree = Tree::new(&content);
         let renderer = Renderer::new(cosmic::iced::Font::DEFAULT, cosmic::iced::Pixels(16.0));
@@ -426,10 +376,6 @@ mod tests {
             width: 100.0,
             height: 24.0,
         };
-        tree.state
-            .downcast_ref::<State>()
-            .last
-            .set(Some((key, visible_bounds(layout, &viewport))));
         let mut messages = Vec::new();
         for event in [
             Event::Touch(cosmic::iced::touch::Event::FingerPressed {
@@ -452,9 +398,8 @@ mod tests {
                 &viewport,
             );
         }
-        assert!(
-            matches!(messages.first(), Some(Message::Rect(Update::Rectangle(((_, ModuleId::Memory), Some(rect))))) if rect.x == 80.0 && rect.width == 100.0)
-        );
+        let rect = tracker.get(&key).expect("anchor");
+        assert_eq!((rect.x, rect.width), (80.0, 100.0));
         assert!(matches!(
             messages.last(),
             Some(Message::Toggle(_, ModuleId::Memory))

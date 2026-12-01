@@ -9,9 +9,18 @@
 //! `bluetoothctl`, and no property is read twice: every update is applied to
 //! the tree in memory.
 //!
+//! While any client is discovering, every device in range readvertises its
+//! RSSI and manufacturer data several times a second, and decoding that stream
+//! was most of what the bar did at rest. So with the popup shut and a scan
+//! running, `PropertiesChanged` is only asked of the objects the cell can
+//! draw, the adapter and devices that are paired or connected, and
+//! path-scoped match rules leave the rest at the bus. Without a scan the tree
+//! is quiet and all of it is heard.
+//!
 //! Mutations (`Connect`, `Disconnect`, `Pair`, `Powered`, discovery) go out on
 //! a cached connection that lives as long as the bar, because BlueZ stops a
-//! discovery session as soon as the client that started it disconnects.
+//! discovery session as soon as the client that started it disconnects. The
+//! bar's own discovery session belongs to the popup: closing it stops the scan.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,6 +29,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use cosmic::Element;
 use cosmic::app::Task;
+use cosmic::iced::futures::stream::{AbortHandle, Abortable, SelectAll, abortable};
 use cosmic::iced::futures::{SinkExt, Stream, StreamExt, channel::mpsc::Sender};
 use cosmic::iced::{Alignment, Subscription};
 use cosmic::widget;
@@ -89,6 +99,10 @@ pub enum Event {
     /// Flip the adapter's power, whichever way it is set right now.
     TogglePowered,
     SetDiscovering(bool),
+    /// `StartDiscovery` answered.
+    Started(Result<(), String>),
+    /// The popup left the screen.
+    Closed,
     Connect(String),
     Disconnect(String),
     Pair(String),
@@ -108,6 +122,10 @@ pub struct State {
     /// Object path with a call in flight: its row shows `…` instead of a button.
     busy: Option<String>,
     error: Option<String>,
+    /// This bar holds a BlueZ discovery session, or has asked for one. Only a
+    /// session of its own is the bar's to stop: discovery is shared between
+    /// clients, and another one's scan is not undone by closing a popup.
+    scanning: bool,
 }
 
 /// The BlueZ object tree, reduced to what the module renders.
@@ -151,6 +169,11 @@ impl State {
     pub fn update(&mut self, event: Event) -> Task<Message> {
         match event {
             Event::Snapshot(snapshot) => {
+                // Powering the adapter off, or losing it, ends every
+                // discovery session on it, the bar's included.
+                if !snapshot.adapter.as_ref().is_some_and(|adapter| adapter.powered) {
+                    self.scanning = false;
+                }
                 self.snapshot = Some(snapshot);
                 self.available = true;
                 Task::none()
@@ -158,6 +181,8 @@ impl State {
             Event::Unavailable => {
                 self.available = false;
                 self.busy = None;
+                // BlueZ ends a session with the client or daemon behind it.
+                self.scanning = false;
                 Task::none()
             }
             Event::SetPowered(powered) => match self.adapter_path() {
@@ -185,20 +210,42 @@ impl State {
                 Some(adapter) => {
                     self.busy = Some(adapter.clone());
                     self.error = None;
-                    mutate(adapter.clone(), async move {
-                        call(
-                            &adapter,
-                            IF_ADAPTER,
-                            if discovering {
-                                "StartDiscovery"
-                            } else {
-                                "StopDiscovery"
-                            },
-                        )
-                        .await
-                    })
+                    self.scanning = discovering;
+                    if discovering {
+                        Task::future(async move {
+                            let result = call(&adapter, IF_ADAPTER, "StartDiscovery").await;
+                            cosmic::Action::App(event_message(Event::Started(
+                                result.map_err(|error| format!("{error:#}")),
+                            )))
+                        })
+                    } else {
+                        mutate(adapter.clone(), async move {
+                            call(&adapter, IF_ADAPTER, "StopDiscovery").await
+                        })
+                    }
                 }
                 None => Task::none(),
+            },
+            Event::Started(result) => {
+                if self.busy.as_deref() == self.adapter_path().as_deref() {
+                    self.busy = None;
+                }
+                match result {
+                    // The popup closed, or the scan was stopped, while the
+                    // call was in flight. The stop that went out then reached
+                    // BlueZ before this session existed, so it is sent again.
+                    Ok(()) if !self.scanning => self.stop_scan(),
+                    Ok(()) => Task::none(),
+                    Err(error) => {
+                        self.scanning = false;
+                        self.error = Some(error);
+                        Task::none()
+                    }
+                }
+            }
+            Event::Closed => match std::mem::take(&mut self.scanning) {
+                true => self.stop_scan(),
+                false => Task::none(),
             },
             Event::Connect(device) => {
                 self.busy = Some(device.clone());
@@ -365,12 +412,14 @@ impl State {
             Event::SetPowered(!adapter.powered),
         )];
         if adapter.powered {
+            // The chip drives the bar's own session. Another client's scan
+            // still fills the nearby list, but it is not this button's to stop.
             controls.push(self.action(
                 ctx,
-                if adapter.discovering { "stop" } else { "scan" },
+                if self.scanning { "stop" } else { "scan" },
                 Chip::Plain,
                 &adapter.path,
-                Event::SetDiscovering(!adapter.discovering),
+                Event::SetDiscovering(!self.scanning),
             ));
         }
         let mut card = Card::new().block(popup::split(identity, controls));
@@ -535,6 +584,21 @@ impl State {
         .maybe(self.error.as_ref().map(|error| {
             popup::detail(error.as_str(), ctx).class(cosmic::theme::Text::Color(ctx.palette.red))
         }))
+    }
+
+    /// End the bar's own discovery session, with nobody left to tell: the
+    /// popup that asked for it is gone, and a session BlueZ already ended
+    /// (adapter powered off, daemon restarted) refuses the call harmlessly.
+    fn stop_scan(&self) -> Task<Message> {
+        let Some(adapter) = self.adapter_path() else {
+            return Task::none();
+        };
+        Task::future(async move {
+            if let Err(error) = call(&adapter, IF_ADAPTER, "StopDiscovery").await {
+                log::debug!("bluetooth: stopping discovery: {error:#}");
+            }
+            cosmic::Action::None
+        })
     }
 
     fn adapter_path(&self) -> Option<String> {
@@ -706,9 +770,12 @@ async fn session_on(
     let mut owner = signals(
         &conn,
         DBUS,
-        Some(DBUS),
-        Some("NameOwnerChanged"),
-        Some(BLUEZ),
+        Rule {
+            interface: Some(DBUS),
+            member: Some("NameOwnerChanged"),
+            arg0: Some(BLUEZ),
+            path: None,
+        },
     )
     .await?;
     if !has_owner(&conn, BLUEZ).await? {
@@ -722,18 +789,37 @@ async fn session_on(
         }
     }
 
-    let interfaces = signals(&conn, BLUEZ, Some(IF_OBJECT_MANAGER), None, None).await?;
-    let changed = signals(
+    let interfaces = signals(
         &conn,
         BLUEZ,
-        Some(IF_PROPERTIES),
-        Some("PropertiesChanged"),
-        None,
+        Rule {
+            interface: Some(IF_OBJECT_MANAGER),
+            ..Rule::default()
+        },
     )
     .await?;
-    let mut signals = futures::stream::select_all(vec![interfaces, changed, owner]);
+    let mut signals = SelectAll::new();
+    signals.push(abortable(owner).0);
+    signals.push(abortable(interfaces).0);
+    // The popup renders the whole tree, so it hears every object; the cell
+    // only ever draws the adapter and the devices `Scope` follows.
+    let mut scope = match detailed {
+        true => {
+            signals.push(abortable(properties_changed(&conn, None).await?).0);
+            None
+        }
+        false => Some(Scope::default()),
+    };
 
     let mut snapshot = read_tree(&conn).await?;
+    if let Some(scope) = &mut scope {
+        // The first read says which objects to follow, and a change between it
+        // and the rules taking effect would be lost, so the tree is read again
+        // once they are in place.
+        while scope.follow(&conn, &snapshot, &mut signals).await? {
+            snapshot = read_tree(&conn).await?;
+        }
+    }
     snapshot.sort();
     // What the cell drew last. The first snapshot always goes out: it is what
     // populates the module.
@@ -787,7 +873,8 @@ async fn session_on(
             }
         };
 
-        match apply(&message?, &mut snapshot) {
+        let change = apply(&message?, &mut snapshot);
+        match change {
             Change::Ignore => {}
             // Patched in memory, but not worth waking the bar for: the cell
             // cannot draw the difference, and the popup that can is not on
@@ -796,8 +883,27 @@ async fn session_on(
             // worst one round trip behind and never diverges.
             Change::Detail => dirty |= detailed,
             Change::Patch => dirty = true,
+            // An object grew under a device nobody was following: it is
+            // connecting, and its `Connected` went by unheard. The tree is read
+            // again below, which is also what starts following it.
+            Change::Resync => {
+                dirty = true;
+                if scope.is_some() {
+                    snapshot = read_tree(&conn).await?;
+                }
+            }
             // BlueZ restarted: every object path we hold is stale.
             Change::Restart => return Ok(()),
+        }
+        // A device that paired, connected, unpaired or vanished changes which
+        // objects the cell depends on.
+        if change >= Change::Detail
+            && let Some(scope) = &mut scope
+        {
+            while scope.follow(&conn, &snapshot, &mut signals).await? {
+                snapshot = read_tree(&conn).await?;
+                dirty = true;
+            }
         }
         if dirty && deadline.is_none() {
             deadline = Some(tokio::time::Instant::now() + COALESCE);
@@ -830,6 +936,10 @@ enum Change {
     /// The tree was updated in place and the cell can draw the difference;
     /// emit it.
     Patch,
+    /// Something happened on an object whose properties are not being
+    /// followed (see [`Scope`]), so the tree in memory may be behind: read it
+    /// again.
+    Resync,
     Restart,
 }
 
@@ -858,13 +968,25 @@ fn apply(message: &BusMessage, snapshot: &mut Snapshot) -> Change {
                 return Change::Ignore;
             };
             let path = path.as_str().to_owned();
+            // New interfaces on a device that is known but neither paired nor
+            // connected — `Battery1` on the device, a transport or a GATT
+            // service under it — come with a connection. The popup's session
+            // heard `Connected` itself; a session following only paired and
+            // connected devices did not.
+            let resync = snapshot
+                .devices
+                .iter()
+                .any(|device| !device.paired && !device.connected && within(&path, &device.path));
             let mut interfaces: Vec<_> = interfaces.iter().collect();
             interfaces.sort_by_key(|(interface, _)| merge_order(interface));
             let mut change = Change::Ignore;
             for (interface, props) in interfaces {
                 change = change.max(merge(snapshot, &path, interface, props));
             }
-            change
+            match resync {
+                true => change.max(Change::Resync),
+                false => change,
+            }
         }
         "InterfacesRemoved" => {
             let Ok((path, interfaces)) = message
@@ -1132,27 +1254,141 @@ async fn read_tree(conn: &Connection) -> anyhow::Result<Snapshot> {
     Ok(snapshot)
 }
 
+/// Whether `path` is the object `root` or one below it.
+fn within(path: &str, root: &str) -> bool {
+    path.strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// What a match rule narrows signals to, beyond their sender.
+#[derive(Default)]
+struct Rule<'a> {
+    interface: Option<&'a str>,
+    member: Option<&'a str>,
+    arg0: Option<&'a str>,
+    /// One object, exactly.
+    path: Option<&'a str>,
+}
+
 /// A signal stream for one match rule, filtered by the bus.
-async fn signals(
-    conn: &Connection,
-    sender: &str,
-    interface: Option<&str>,
-    member: Option<&str>,
-    arg0: Option<&str>,
-) -> anyhow::Result<MessageStream> {
+async fn signals(conn: &Connection, sender: &str, filter: Rule<'_>) -> anyhow::Result<MessageStream> {
     let mut rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
         .sender(sender.to_owned())?;
-    if let Some(interface) = interface {
+    if let Some(interface) = filter.interface {
         rule = rule.interface(interface.to_owned())?;
     }
-    if let Some(member) = member {
+    if let Some(member) = filter.member {
         rule = rule.member(member.to_owned())?;
     }
-    if let Some(arg0) = arg0 {
+    if let Some(arg0) = filter.arg0 {
         rule = rule.add_arg(arg0.to_owned())?;
     }
+    if let Some(path) = filter.path {
+        rule = rule.path(path.to_owned())?;
+    }
     Ok(MessageStream::for_match_rule(rule.build(), conn, Some(SIGNAL_QUEUE)).await?)
+}
+
+/// BlueZ's `PropertiesChanged`, of one object or of all of them.
+async fn properties_changed(conn: &Connection, path: Option<&str>) -> anyhow::Result<MessageStream> {
+    signals(
+        conn,
+        BLUEZ,
+        Rule {
+            interface: Some(IF_PROPERTIES),
+            member: Some("PropertiesChanged"),
+            path,
+            ..Rule::default()
+        },
+    )
+    .await
+}
+
+/// What a session with the popup shut hears `PropertiesChanged` from.
+///
+/// While no client is discovering the tree is quiet, so the whole of it is
+/// heard: a device that connects is noticed whatever it is, paired or not.
+/// While one is, every device in range readvertises its RSSI and manufacturer
+/// data several times a second, so only the objects the cell can draw are
+/// heard: the adapter, and devices that are paired or connected. A paired
+/// device that is off is followed too, since its `Connected` is the change
+/// that matters most. Each of those objects has its own rule, so the bus drops
+/// the rest of the tree's traffic before it reaches the bar.
+#[derive(Default)]
+struct Scope {
+    /// The rule for the whole tree, while nobody discovers.
+    everything: Option<AbortHandle>,
+    /// One rule per followed object, while somebody does.
+    rules: HashMap<String, AbortHandle>,
+}
+
+impl Scope {
+    /// Bring the rules in line with `snapshot`. Returns whether anything is
+    /// newly heard: what it did before its rule existed was not, so the caller
+    /// reads the tree again. Leaving a scan is such a case: whatever paired
+    /// or connected during it, unfollowed, shows up in that read.
+    ///
+    /// New rules are in place before old ones go, so no change falls between.
+    async fn follow(
+        &mut self,
+        conn: &Connection,
+        snapshot: &Snapshot,
+        signals: &mut SelectAll<Abortable<MessageStream>>,
+    ) -> anyhow::Result<bool> {
+        let discovering = snapshot
+            .adapter
+            .as_ref()
+            .is_some_and(|adapter| adapter.discovering);
+        if !discovering {
+            let grew = self.everything.is_none();
+            if grew {
+                let (stream, rule) = abortable(properties_changed(conn, None).await?);
+                signals.push(stream);
+                self.everything = Some(rule);
+            }
+            // An aborted stream ends, `SelectAll` drops it, and dropping it
+            // removes its match rule from the bus.
+            for (_, rule) in self.rules.drain() {
+                rule.abort();
+            }
+            return Ok(grew);
+        }
+
+        let wanted: std::collections::HashSet<&str> = snapshot
+            .adapter
+            .iter()
+            .map(|adapter| adapter.path.as_str())
+            .chain(
+                snapshot
+                    .devices
+                    .iter()
+                    .filter(|device| device.paired || device.connected)
+                    .map(|device| device.path.as_str()),
+            )
+            .collect();
+        let mut grew = false;
+        for &path in &wanted {
+            if self.rules.contains_key(path) {
+                continue;
+            }
+            let (stream, rule) = abortable(properties_changed(conn, Some(path)).await?);
+            signals.push(stream);
+            self.rules.insert(path.to_owned(), rule);
+            grew = true;
+        }
+        self.rules.retain(|path, rule| {
+            let keep = wanted.contains(path.as_str());
+            if !keep {
+                rule.abort();
+            }
+            keep
+        });
+        if let Some(everything) = self.everything.take() {
+            everything.abort();
+        }
+        Ok(grew)
+    }
 }
 
 /// Third field of `NameOwnerChanged(name, old_owner, new_owner)`.
@@ -1308,25 +1544,73 @@ mod regression_tests {
         assert!(next_before_deadline(&mut signals, expired).await.is_err());
     }
 
-    struct BluezTree;
+    type Tree = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+
+    /// An `ObjectManager` serving a tree the test can edit, as BlueZ's root
+    /// object does.
+    struct BluezTree(Arc<std::sync::Mutex<Tree>>);
 
     #[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
     impl BluezTree {
-        fn get_managed_objects(
-            &self,
-        ) -> HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>> {
-            HashMap::from([(
-                OwnedObjectPath::try_from("/org/bluez/hci0").unwrap(),
-                HashMap::from([(
-                    IF_ADAPTER.into(),
-                    HashMap::from([("Powered".into(), OwnedValue::from(true))]),
-                )]),
-            )])
+        fn get_managed_objects(&self) -> Tree {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(path, interfaces)| {
+                    let interfaces = interfaces
+                        .iter()
+                        .map(|(name, props)| {
+                            let props = props
+                                .iter()
+                                .map(|(key, value)| (key.clone(), value.try_clone().unwrap()))
+                                .collect();
+                            (name.clone(), props)
+                        })
+                        .collect();
+                    (path.clone(), interfaces)
+                })
+                .collect()
         }
     }
 
-    #[tokio::test]
-    async fn continuous_discovery_signals_do_not_starve_popup_updates() {
+    const ADAPTER: &str = "/org/bluez/hci0";
+    const HEADSET: &str = "/org/bluez/hci0/dev_00_00_00_00_00_01";
+    const STRANGER: &str = "/org/bluez/hci0/dev_00_00_00_00_00_02";
+
+    fn object(interface: &str, props: &[(&str, OwnedValue)]) -> HashMap<String, HashMap<String, OwnedValue>> {
+        HashMap::from([(
+            interface.to_owned(),
+            props
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.try_clone().unwrap()))
+                .collect(),
+        )])
+    }
+
+    /// A powered adapter alone.
+    fn adapter_only() -> Tree {
+        HashMap::from([(
+            OwnedObjectPath::try_from(ADAPTER).unwrap(),
+            object(IF_ADAPTER, &[("Powered", OwnedValue::from(true))]),
+        )])
+    }
+
+    /// A powered adapter alone, that some client is discovering with.
+    fn scanning_adapter() -> Tree {
+        HashMap::from([(
+            OwnedObjectPath::try_from(ADAPTER).unwrap(),
+            object(
+                IF_ADAPTER,
+                &[("Powered", OwnedValue::from(true)), ("Discovering", OwnedValue::from(true))],
+            ),
+        )])
+    }
+
+    /// A private bus with `tree` served as BlueZ, and a client connection on it.
+    async fn bluez(
+        tree: Arc<std::sync::Mutex<Tree>>,
+    ) -> (tokio::process::Child, Connection, Connection) {
         use tokio::io::{AsyncBufReadExt, BufReader};
         let mut daemon = tokio::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--print-address=1"])
@@ -1343,7 +1627,7 @@ mod regression_tests {
             .unwrap()
             .name(BLUEZ)
             .unwrap()
-            .serve_at("/", BluezTree)
+            .serve_at("/", BluezTree(tree))
             .unwrap()
             .build()
             .await
@@ -1353,6 +1637,270 @@ mod regression_tests {
             .build()
             .await
             .unwrap();
+        (daemon, service, client)
+    }
+
+    async fn changed(service: &Connection, path: &str, interface: &str, key: &str, value: OwnedValue) {
+        service
+            .emit_signal(
+                None::<&str>,
+                path,
+                IF_PROPERTIES,
+                "PropertiesChanged",
+                &(interface, HashMap::from([(key.to_owned(), value)]), Vec::<String>::new()),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The next snapshot the session sends, if one comes within `wait`.
+    async fn next_snapshot(
+        receiver: &mut cosmic::iced::futures::channel::mpsc::Receiver<Message>,
+        wait: Duration,
+    ) -> Option<Arc<Snapshot>> {
+        match tokio::time::timeout(wait, receiver.next()).await {
+            Ok(Some(Message::Module(ModuleEvent::Bluetooth(Event::Snapshot(snapshot))))) => {
+                Some(snapshot)
+            }
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shut_popup_hears_only_the_objects_the_cell_draws_during_a_scan() {
+        let mut tree = scanning_adapter();
+        tree.insert(
+            OwnedObjectPath::try_from(HEADSET).unwrap(),
+            object(IF_DEVICE, &[("Paired", OwnedValue::from(true)), ("Connected", OwnedValue::from(false))]),
+        );
+        tree.insert(
+            OwnedObjectPath::try_from(STRANGER).unwrap(),
+            object(IF_DEVICE, &[("Paired", OwnedValue::from(false)), ("Connected", OwnedValue::from(false))]),
+        );
+        let (mut daemon, service, client) = bluez(Arc::new(tree.into())).await;
+        let (mut sender, mut receiver) = cosmic::iced::futures::channel::mpsc::channel(8);
+        let worker = tokio::spawn(async move { session_on(&mut sender, false, client).await });
+        let first = next_snapshot(&mut receiver, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(first.bar_key(), BarKey::On { connected: 0, battery: None });
+
+        // A device the cell cannot count is not followed: even a change the
+        // cell would draw never reaches the bar.
+        changed(&service, STRANGER, IF_DEVICE, "Connected", OwnedValue::from(true)).await;
+        assert!(next_snapshot(&mut receiver, Duration::from_millis(500)).await.is_none());
+
+        // The paired headset is followed, battery and all.
+        changed(&service, HEADSET, IF_DEVICE, "Connected", OwnedValue::from(true)).await;
+        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(snapshot.bar_key(), BarKey::On { connected: 1, battery: None });
+        service
+            .emit_signal(
+                None::<&str>,
+                "/",
+                IF_OBJECT_MANAGER,
+                "InterfacesAdded",
+                &(
+                    OwnedObjectPath::try_from(HEADSET).unwrap(),
+                    object(IF_BATTERY, &[("Percentage", OwnedValue::from(80u8))]),
+                ),
+            )
+            .await
+            .unwrap();
+        // A battery at 80% is not drawn, so it is not a frame either.
+        assert!(next_snapshot(&mut receiver, Duration::from_millis(500)).await.is_none());
+        changed(&service, HEADSET, IF_BATTERY, "Percentage", OwnedValue::from(30u8)).await;
+        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(snapshot.bar_key(), BarKey::On { connected: 1, battery: Some((30, 1)) });
+
+        changed(&service, ADAPTER, IF_ADAPTER, "Powered", OwnedValue::from(false)).await;
+        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(snapshot.bar_key(), BarKey::Off);
+
+        worker.abort();
+        daemon.kill().await.unwrap();
+        daemon.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_object_growing_under_an_unfollowed_device_rereads_the_tree() {
+        let tree = Arc::new(std::sync::Mutex::new(scanning_adapter()));
+        let (mut daemon, service, client) = bluez(tree.clone()).await;
+        let (mut sender, mut receiver) = cosmic::iced::futures::channel::mpsc::channel(8);
+        let worker = tokio::spawn(async move { session_on(&mut sender, false, client).await });
+        next_snapshot(&mut receiver, Duration::from_secs(5)).await.unwrap();
+        let stranger = |connected: bool| {
+            object(
+                IF_DEVICE,
+                &[
+                    ("Paired", OwnedValue::from(false)),
+                    ("Connected", OwnedValue::from(connected)),
+                ],
+            )
+        };
+        // Found by someone else's scan: a stranger, so not followed.
+        service
+            .emit_signal(
+                None::<&str>,
+                "/",
+                IF_OBJECT_MANAGER,
+                "InterfacesAdded",
+                &(OwnedObjectPath::try_from(STRANGER).unwrap(), stranger(false)),
+            )
+            .await
+            .unwrap();
+        assert!(next_snapshot(&mut receiver, Duration::from_millis(500)).await.is_none());
+        // It connects: `Connected` goes unheard, but the transport that
+        // appears under it is heard, and the session reads the tree again.
+        tree.lock().unwrap().insert(
+            OwnedObjectPath::try_from(STRANGER).unwrap(),
+            stranger(true),
+        );
+        changed(&service, STRANGER, IF_DEVICE, "Connected", OwnedValue::from(true)).await;
+        service
+            .emit_signal(
+                None::<&str>,
+                "/",
+                IF_OBJECT_MANAGER,
+                "InterfacesAdded",
+                &(
+                    OwnedObjectPath::try_from(format!("{STRANGER}/fd0")).unwrap(),
+                    object("org.bluez.MediaTransport1", &[]),
+                ),
+            )
+            .await
+            .unwrap();
+        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(snapshot.bar_key(), BarKey::On { connected: 1, battery: None });
+        // Connected, it is followed now, so its disconnect is heard directly.
+        tree.lock().unwrap().insert(
+            OwnedObjectPath::try_from(STRANGER).unwrap(),
+            stranger(false),
+        );
+        changed(&service, STRANGER, IF_DEVICE, "Connected", OwnedValue::from(false)).await;
+        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(snapshot.bar_key(), BarKey::On { connected: 0, battery: None });
+        worker.abort();
+        daemon.kill().await.unwrap();
+        daemon.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_a_scan_any_device_that_connects_is_heard() {
+        let mut tree = adapter_only();
+        tree.insert(
+            OwnedObjectPath::try_from(STRANGER).unwrap(),
+            object(IF_DEVICE, &[("Paired", OwnedValue::from(false)), ("Connected", OwnedValue::from(false))]),
+        );
+        let (mut daemon, service, client) = bluez(Arc::new(tree.into())).await;
+        let (mut sender, mut receiver) = cosmic::iced::futures::channel::mpsc::channel(8);
+        let worker = tokio::spawn(async move { session_on(&mut sender, false, client).await });
+        next_snapshot(&mut receiver, Duration::from_secs(5)).await.unwrap();
+        // Trusted but never paired, and nothing new appears under it: only
+        // its own `Connected` says it is there.
+        changed(&service, STRANGER, IF_DEVICE, "Connected", OwnedValue::from(true)).await;
+        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(snapshot.bar_key(), BarKey::On { connected: 1, battery: None });
+        worker.abort();
+        daemon.kill().await.unwrap();
+        daemon.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_scan_ending_rereads_what_happened_unheard_during_it() {
+        let mut tree = scanning_adapter();
+        tree.insert(
+            OwnedObjectPath::try_from(STRANGER).unwrap(),
+            object(IF_DEVICE, &[("Paired", OwnedValue::from(false)), ("Connected", OwnedValue::from(false))]),
+        );
+        let tree = Arc::new(std::sync::Mutex::new(tree));
+        let (mut daemon, service, client) = bluez(tree.clone()).await;
+        let (mut sender, mut receiver) = cosmic::iced::futures::channel::mpsc::channel(8);
+        let worker = tokio::spawn(async move { session_on(&mut sender, false, client).await });
+        next_snapshot(&mut receiver, Duration::from_secs(5)).await.unwrap();
+        // The stranger connects during the scan, unheard.
+        {
+            let mut tree = tree.lock().unwrap();
+            tree.insert(
+                OwnedObjectPath::try_from(STRANGER).unwrap(),
+                object(IF_DEVICE, &[("Paired", OwnedValue::from(false)), ("Connected", OwnedValue::from(true))]),
+            );
+            tree.insert(OwnedObjectPath::try_from(ADAPTER).unwrap(), adapter_only().into_values().next().unwrap());
+        }
+        changed(&service, STRANGER, IF_DEVICE, "Connected", OwnedValue::from(true)).await;
+        assert!(next_snapshot(&mut receiver, Duration::from_millis(500)).await.is_none());
+        // The scan ends: the whole tree is heard again, and read again.
+        changed(&service, ADAPTER, IF_ADAPTER, "Discovering", OwnedValue::from(false)).await;
+        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(snapshot.bar_key(), BarKey::On { connected: 1, battery: None });
+        // And from then on, the stranger's own changes are heard.
+        changed(&service, STRANGER, IF_DEVICE, "Connected", OwnedValue::from(false)).await;
+        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(snapshot.bar_key(), BarKey::On { connected: 0, battery: None });
+        worker.abort();
+        daemon.kill().await.unwrap();
+        daemon.wait().await.unwrap();
+    }
+
+    fn powered_state() -> State {
+        let mut state = State::default();
+        let _ = state.update(Event::Snapshot(Arc::new(Snapshot {
+            adapter: Some(Adapter {
+                path: ADAPTER.into(),
+                powered: true,
+                ..Adapter::default()
+            }),
+            devices: Vec::new(),
+        })));
+        state
+    }
+
+    #[test]
+    fn closing_the_popup_stops_only_the_bars_own_scan() {
+        let mut state = powered_state();
+        // Someone else's scan: nothing of the bar's to stop.
+        assert_eq!(state.update(Event::Closed).units(), 0);
+
+        let _ = state.update(Event::SetDiscovering(true));
+        assert!(state.scanning);
+        let _ = state.update(Event::Started(Ok(())));
+        assert_eq!(state.update(Event::Closed).units(), 1);
+        assert!(!state.scanning);
+        assert_eq!(state.update(Event::Closed).units(), 0);
+    }
+
+    #[test]
+    fn powering_the_adapter_off_ends_the_bars_scan() {
+        let mut state = powered_state();
+        let _ = state.update(Event::SetDiscovering(true));
+        let _ = state.update(Event::Started(Ok(())));
+        let _ = state.update(Event::Snapshot(Arc::new(Snapshot {
+            adapter: Some(Adapter {
+                path: ADAPTER.into(),
+                powered: false,
+                ..Adapter::default()
+            }),
+            devices: Vec::new(),
+        })));
+        assert!(!state.scanning);
+        assert_eq!(state.update(Event::Closed).units(), 0);
+    }
+
+    #[test]
+    fn a_scan_that_starts_after_the_popup_closed_is_stopped() {
+        let mut state = powered_state();
+        let _ = state.update(Event::SetDiscovering(true));
+        // Closed while `StartDiscovery` was in flight: that stop can overtake
+        // the start, so the start's answer stops it again.
+        let _ = state.update(Event::Closed);
+        assert_eq!(state.update(Event::Started(Ok(()))).units(), 1);
+        // A scan the popup is still showing is left alone.
+        let _ = state.update(Event::SetDiscovering(true));
+        assert_eq!(state.update(Event::Started(Ok(()))).units(), 0);
+        assert!(state.scanning);
+    }
+
+    #[tokio::test]
+    async fn continuous_discovery_signals_do_not_starve_popup_updates() {
+        let (mut daemon, service, client) = bluez(Arc::new(adapter_only().into())).await;
         let (mut sender, mut receiver) = cosmic::iced::futures::channel::mpsc::channel(8);
         let worker = tokio::spawn(async move { session_on(&mut sender, true, client).await });
         assert!(matches!(

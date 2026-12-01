@@ -278,6 +278,19 @@ macro_rules! modules {
                     Self::Group(_) => Cow::Borrowed("group"),
                 }
             }
+
+            /// The one module whose state the event changes, if there is one:
+            /// niri's stream feeds both `workspaces` and `taskbar`.
+            pub fn module(&self) -> Option<ModuleId> {
+                match self {
+                    $(Self::$variant(_) => Some(ModuleId::$variant),)*
+                    Self::Extension(index, _) => Some(ModuleId::Extension(*index)),
+                    Self::Niri(_) => None,
+                    // The process table and mlq's queue are shared by the
+                    // charted tabs of any group.
+                    Self::Group(_) => None,
+                }
+            }
         }
 
         /// All module state, owned by the bar.
@@ -366,8 +379,10 @@ macro_rules! modules {
             }
 
             /// Tell each extension whether its popup is the one on screen, so a
-            /// program only gathers popup detail while it can be seen.
-            pub fn set_popup(&mut self, open: Option<Open>) {
+            /// program only gathers popup detail while it can be seen. Returns
+            /// the work a module's dismissal left to do, such as ending a scan
+            /// the popup started.
+            pub fn set_popup(&mut self, open: Option<Open>) -> Task<Message> {
                 // Popup dismissal can originate at the compositor, output
                 // removal or another module. Transient gestures, destructive
                 // confirmations and settled row outcomes belong to the
@@ -375,6 +390,7 @@ macro_rules! modules {
                 // several modules, and moving between its members hides one
                 // and shows another without the popup closing.
                 let before = self.open;
+                let mut dismissed = Vec::new();
                 if before != open {
                     let gone: Vec<ModuleId> = self
                         .candidates(before)
@@ -384,7 +400,7 @@ macro_rules! modules {
                         .candidates(open)
                         .filter(|&id| self.shows(open, id) && !self.shows(before, id))
                         .collect();
-                    gone.into_iter().for_each(|id| self.dismissed(id));
+                    dismissed = gone.into_iter().map(|id| self.dismissed(id)).collect();
                     new.into_iter().for_each(|id| self.opened(id));
                     let table = self.group.table(open);
                     self.cpu.set_table(table);
@@ -399,6 +415,7 @@ macro_rules! modules {
                         open.is_some_and(|open| group.shows(open, ModuleId::Extension(*index))),
                     );
                 }
+                Task::batch(dismissed)
             }
 
             pub fn update(&mut self, event: ModuleEvent) -> Task<Message> {
@@ -551,9 +568,9 @@ impl Modules {
     }
 
     /// `id`'s popup just left the screen. Only modules holding state that
-    /// belongs to an open popup are told; their dismissals return no work.
-    fn dismissed(&mut self, id: ModuleId) {
-        let _ = match id {
+    /// belongs to an open popup are told.
+    fn dismissed(&mut self, id: ModuleId) -> Task<Message> {
+        match id {
             ModuleId::Power => self.power.update(power::Event::Dismiss),
             ModuleId::Mpris => self.mpris.update(mpris::Event::Dismiss),
             ModuleId::Notifications => self.notifications.update(notifications::Event::Closed),
@@ -561,9 +578,19 @@ impl Modules {
             ModuleId::Taskbar => self.taskbar.update(taskbar::Event::Dismissed),
             ModuleId::Workspaces => self.workspaces.update(workspaces::Event::Dismissed),
             // The calendar narrows its watch back to what the chip needs.
-            ModuleId::Date => return self.date.set_open(false),
-            _ => return,
-        };
+            ModuleId::Date => {
+                self.date.set_open(false);
+                Task::none()
+            }
+            // A scan started from the popup is the popup's: it must not keep
+            // the radio busy, and the bus noisy, once nobody is looking.
+            ModuleId::Bluetooth => self.bluetooth.update(bluetooth::Event::Closed),
+            ModuleId::Tray => {
+                tray::popup_shown(false);
+                Task::none()
+            }
+            _ => Task::none(),
+        }
     }
 
     /// Apply what the config says to the modules that read it outside a frame.
@@ -605,6 +632,8 @@ impl Modules {
             }
             // The calendar widens its watch to the popup's month grid.
             ModuleId::Date => self.date.set_open(true),
+            ModuleId::Tray => tray::popup_shown(true),
+            ModuleId::Launcher => self.launcher.opened(),
             _ => {}
         }
     }

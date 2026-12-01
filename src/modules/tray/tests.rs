@@ -543,3 +543,77 @@ async fn unavailable_initial_items_do_not_end_the_session() {
     assert!(!task.is_finished());
     task.abort();
 }
+
+fn held_kinds(held: &Held) -> Vec<(&str, &'static str)> {
+    held.0
+        .iter()
+        .map(|(address, update)| {
+            let kind = match update {
+                UpdateEvent::Title(_) => "title",
+                UpdateEvent::Tooltip(_) => "tooltip",
+                UpdateEvent::Menu(_) => "menu",
+                UpdateEvent::MenuDiff(_) => "diff",
+                _ => "other",
+            };
+            (&**address, kind)
+        })
+        .collect()
+}
+
+#[test]
+fn only_popup_detail_is_held() {
+    assert!(Held::popup_only(&UpdateEvent::Tooltip(None)));
+    assert!(Held::popup_only(&UpdateEvent::MenuDiff(Vec::new())));
+    assert!(!Held::popup_only(&UpdateEvent::Status(
+        system_tray::item::Status::Active
+    )));
+    assert!(!Held::popup_only(&UpdateEvent::Icon {
+        icon_name: Some("a".into()),
+        icon_pixmap: None,
+    }));
+}
+
+#[test]
+fn held_updates_keep_only_what_is_still_current() {
+    let mut held = Held::default();
+    let menu = || {
+        UpdateEvent::Menu(system_tray::menu::TrayMenu {
+            id: 0,
+            submenus: Vec::new(),
+        })
+    };
+    let a: Arc<str> = "a".into();
+    let b: Arc<str> = "b".into();
+    held.hold(a.clone(), UpdateEvent::Title(Some("1".into())));
+    held.hold(a.clone(), UpdateEvent::MenuDiff(Vec::new()));
+    held.hold(b.clone(), UpdateEvent::Title(Some("x".into())));
+    held.hold(a.clone(), UpdateEvent::Title(Some("2".into())));
+    // A whole layout drops the diffs before it, and only for its own item.
+    held.hold(b.clone(), UpdateEvent::MenuDiff(Vec::new()));
+    held.hold(a.clone(), menu());
+    held.hold(a.clone(), UpdateEvent::MenuDiff(Vec::new()));
+    assert_eq!(
+        held_kinds(&held),
+        [
+            ("b", "title"),
+            ("a", "title"),
+            ("b", "diff"),
+            ("a", "menu"),
+            ("a", "diff")
+        ]
+    );
+    held.forget("a");
+    assert_eq!(held_kinds(&held), [("b", "title"), ("b", "diff")]);
+    assert!(matches!(held.take(), Some(Event::Held(updates)) if updates.len() == 2));
+    assert!(held.take().is_none());
+}
+
+#[test]
+fn a_queue_that_only_grows_goes_out_at_its_limit() {
+    let mut held = Held::default();
+    let a: Arc<str> = "a".into();
+    for _ in 1..HELD_LIMIT {
+        assert!(!held.hold(a.clone(), UpdateEvent::MenuDiff(Vec::new())));
+    }
+    assert!(held.hold(a, UpdateEvent::MenuDiff(Vec::new())));
+}

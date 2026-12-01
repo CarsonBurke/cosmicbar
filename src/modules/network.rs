@@ -1404,7 +1404,7 @@ fn rate_stream(iface: &Arc<str>) -> Boxed {
                 }
                 previous = Some((now, rx, tx));
             }
-            tokio::time::sleep(RATE_INTERVAL).await;
+            tokio::time::sleep_until(crate::bar::beat(RATE_INTERVAL)).await;
         }
     }))
 }

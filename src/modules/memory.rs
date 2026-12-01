@@ -11,8 +11,9 @@
 //! (`Memory Used: {used:0.1f} GB / {total:0.1f} GB`). `/proc/meminfo` has no
 //! push interface — it is a synthesised text file, and inotify never fires on
 //! procfs — so this module polls on a 2s timer inside its own subscription
-//! (waybar polled at 10s), on a blocking thread because the popup's
-//! process list opens `/proc/<pid>/statm` for every process.
+//! (waybar polled at 10s), on the bar's shared sampling beat. The popup's
+//! process list opens `/proc/<pid>/statm` for every process, so that part
+//! runs on a blocking thread.
 
 pub(crate) mod origin;
 
@@ -26,6 +27,7 @@ use cosmic::Element;
 
 use crate::bar::Message;
 use crate::history::{History, Ticks};
+use crate::modules::gpu::sysfs::Text;
 use crate::modules::{Ctx, ModuleEvent};
 use crate::plot::{self, Plot};
 use crate::popup::{self, Card};
@@ -168,11 +170,21 @@ fn stream(depth: &Depth) -> impl Stream<Item = Message> + use<> {
         let mut pressure = Pressure::memory();
         // What the last sample sent to the bar drew, while the popup is shut.
         let mut drawn = None;
+        let mut meminfo = None;
         loop {
-            // The meminfo read is trivial, the per-process scan is not; both go
-            // to a blocking thread so the surface's executor keeps running.
-            match tokio::task::spawn_blocking(move || sample(processes)).await {
-                Ok(Some(sample)) => {
+            // The meminfo read is one `pread` of a held file, cheaper than a
+            // trip to a blocking thread; the per-process scan is not, and only
+            // runs while the popup is open, on a blocking thread so the
+            // runtime's one worker keeps running.
+            let mut sampled = read_meminfo(&mut meminfo);
+            if processes && let Some(sample) = sampled.as_mut() {
+                match tokio::task::spawn_blocking(top_processes).await {
+                    Ok(top) => sample.top = top,
+                    Err(error) => log::debug!("memory sampler failed: {error}"),
+                }
+            }
+            match sampled {
+                Some(sample) => {
                     // Used memory holds still for minutes at a time on an idle
                     // desktop: a poll that reads back the same cell is not worth
                     // waking the bar for.
@@ -194,13 +206,11 @@ fn stream(depth: &Depth) -> impl Stream<Item = Message> + use<> {
                         }
                     }
                 }
-                // Unreadable /proc/meminfo, or a sampling thread that died:
-                // leave the last value on screen and try again next tick rather
-                // than ending the subscription.
-                Ok(None) => log::debug!("/proc/meminfo unreadable"),
-                Err(error) => log::debug!("memory sampler failed: {error}"),
+                // Unreadable /proc/meminfo: leave the last value on screen and
+                // try again next tick rather than ending the subscription.
+                None => log::debug!("/proc/meminfo unreadable"),
             }
-            tokio::time::sleep(POLL).await;
+            tokio::time::sleep_until(crate::bar::beat(POLL)).await;
         }
     })
 }
@@ -457,11 +467,23 @@ fn meter<'a>(sample: &Sample, palette: &Palette, height: f32) -> Element<'a, Mes
     popup::meter(fraction, color, palette, height)
 }
 
-/// `None` only when `/proc/meminfo` is unreadable, which keeps the last good
-/// value on screen instead of showing zeroes. `processes` adds the popup-only
-/// per-process scan.
-fn sample(processes: bool) -> Option<Sample> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+/// One read of `/proc/meminfo` through `file`, opened on first use and again
+/// after a failed read. `None` only when it is unreadable, which keeps the
+/// last good value on screen instead of showing zeroes.
+fn read_meminfo(file: &mut Option<Text>) -> Option<Sample> {
+    if file.is_none() {
+        *file = Text::open(std::path::Path::new("/proc/meminfo")).ok();
+    }
+    match file.as_mut()?.read() {
+        Ok(text) => parse_meminfo(text),
+        Err(_) => {
+            *file = None;
+            None
+        }
+    }
+}
+
+fn parse_meminfo(text: &str) -> Option<Sample> {
     let mut sample = Sample::default();
     for line in text.lines() {
         let Some((key, value)) = line.split_once(':') else {
@@ -486,9 +508,6 @@ fn sample(processes: bool) -> Option<Sample> {
     }
     if sample.total_kib == 0 {
         return None;
-    }
-    if processes {
-        sample.top = top_processes();
     }
     Some(sample)
 }

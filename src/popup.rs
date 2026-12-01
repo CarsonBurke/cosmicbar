@@ -220,18 +220,28 @@ pub fn scroll<'a>(content: Element<'a, Message>, max_height: f32) -> Element<'a,
             left: PAD_X,
         })
         .width(Length::Fill)
-        .apply(|content| scroll_bare(content.into(), max_height))
+        .apply(|content| scroll_bare(content.into(), max_height, Length::Fill))
 }
 
 /// A whole card that scrolls once it is taller than `max_height`, and is
 /// exactly as tall as its content until then: see [`scroll`]. The card pads
 /// its own blocks, so the thumb floats in their right inset as it does in a
 /// list.
+///
+/// The region is as wide as the card asks to be. A [`Card::build_fit`] card
+/// is `Shrink`, and a `Fill` region around it would stretch the popup surface
+/// to the widest the bar allows and leave the card's background running on
+/// past its last block.
 pub fn scroll_card<'a>(card: Element<'a, Message>, max_height: f32) -> Element<'a, Message> {
-    scroll_bare(card, max_height)
+    let width = card.as_widget().size().width;
+    scroll_bare(card, max_height, width)
 }
 
-fn scroll_bare<'a>(content: Element<'a, Message>, max_height: f32) -> Element<'a, Message> {
+fn scroll_bare<'a>(
+    content: Element<'a, Message>,
+    max_height: f32,
+    width: Length,
+) -> Element<'a, Message> {
     content
         .apply(widget::scrollable)
         .direction(scrollbar())
@@ -241,10 +251,10 @@ fn scroll_bare<'a>(content: Element<'a, Message>, max_height: f32) -> Element<'a
         // side of a Catppuccin card.
         .class(cosmic::theme::iced::Scrollable::Minimal)
         .height(Length::Shrink)
-        .width(Length::Fill)
+        .width(width)
         .apply(widget::container)
         .max_height(max_height)
-        .width(Length::Fill)
+        .width(width)
         .into()
 }
 
@@ -474,6 +484,24 @@ pub fn elide(text: &str, limit: usize) -> Cow<'_, str> {
         line.push('…');
     }
     Cow::Owned(line)
+}
+
+/// `text` held to one line, cut with `…` wherever the width it is laid out in
+/// runs out.
+///
+/// [`elide`] counts characters, which is the right bound for a label whose
+/// space grows with the card. A label in a box whose width and height are both
+/// fixed - a quick-settings tile - needs the cut where the pixels end instead:
+/// twenty characters of a proportional font can be any width, and text that
+/// wraps there spills a second line the box then clips through the middle.
+/// Pass it through [`elide`] first when it may hold line breaks: each line
+/// would be drawn, and cut, on its own.
+pub fn one_line(text: Text<'_>) -> Text<'_> {
+    use cosmic::iced::advanced::text::EllipsizeHeightLimit;
+    use cosmic::iced::widget::text::{Ellipsize, Wrapping};
+
+    text.wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
 }
 
 /// How loud an action is.

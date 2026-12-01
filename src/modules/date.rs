@@ -82,6 +82,12 @@ pub struct State {
     /// Why the worker is restarting. The last answer stays: a backend
     /// restart should not blank an open agenda.
     failure: Option<String>,
+    /// Whether the agenda last had rows to lay out, which sets its width. It
+    /// is kept while the next answer is on its way - every open and every
+    /// month change - so reopening on a busy day does not open narrow and
+    /// widen a moment later. Only the first open after start has nothing to
+    /// go on, and opens narrow.
+    agenda_wide: bool,
     /// The cell's text, rebuilt when the day changes rather than on every
     /// frame the bar draws: a hover repaints the bar, and that should not
     /// reformat the date.
@@ -120,6 +126,7 @@ impl State {
             requests: None,
             agenda: None,
             failure: None,
+            agenda_wide: false,
             label: now.strftime("%m-%d").to_string(),
         }
     }
@@ -147,6 +154,7 @@ impl State {
         if moved {
             self.request();
         }
+        self.remember_width();
     }
 
     /// The worker stops when the popup closes. What it said goes
@@ -163,6 +171,7 @@ impl State {
             self.open = open;
             self.request();
             if !open {
+                self.remember_width();
                 self.release();
             }
         }
@@ -209,6 +218,31 @@ impl State {
     }
 
     pub fn update(&mut self, event: Event) -> Task<Message> {
+        let task = self.apply(event);
+        self.remember_width();
+        task
+    }
+
+    /// Note the agenda's width once there is an answer to take it from. Every
+    /// mutator calls this, so what is kept is what was last drawn.
+    fn remember_width(&mut self) {
+        if let Some(listed) = self.agenda_listed() {
+            self.agenda_wide = listed;
+        }
+    }
+
+    /// Whether the agenda has rows to lay out for the selected day - its events
+    /// or why there are none to read - or `None` while the answer that would
+    /// say is still on its way.
+    fn agenda_listed(&self) -> Option<bool> {
+        if self.zone.is_empty() || self.failure.is_some() {
+            return Some(true);
+        }
+        let selected = self.calendar.selected;
+        Some(self.snapshot_for(selected)?.any_on(selected, &self.tz))
+    }
+
+    fn apply(&mut self, event: Event) -> Task<Message> {
         match event {
             Event::Agenda(AgendaUpdate(update)) => {
                 match update {
@@ -512,11 +546,19 @@ impl State {
                 }
             }
         }
-        // The grid keeps its native cell size. Only agenda text wraps when the
-        // popup's maximum width is reached; short text is measured, not padded
-        // out to the cap. The scrollbar claims space only when needed.
+        // A day with rows takes the agenda's whole width, whatever its titles
+        // measure, so clicking from one busy day to the next keeps the grid
+        // where it is instead of sliding it by each day's longest line; text
+        // wraps at that width. A day with nothing to list is only its header,
+        // and the popup closes in around the grid; one still loading keeps
+        // the width the agenda last had. The grid keeps its native cell size
+        // either way, and the scrollbar claims space only when needed.
+        let width = match self.agenda_listed().unwrap_or(self.agenda_wide) {
+            true => Length::Fixed(AGENDA_WIDTH),
+            false => Length::Shrink,
+        };
         let events = widget::scrollable(items)
-            .width(Length::Shrink)
+            .width(width)
             .height(Length::Shrink)
             .scrollbar_width(6.0)
             .scroller_width(6.0)
@@ -524,9 +566,9 @@ impl State {
             .class(cosmic::theme::iced::Scrollable::Minimal)
             .apply(widget::container)
             .max_height(240.0)
-            .width(Length::Shrink);
+            .width(width);
         popup::column()
-            .width(Length::Shrink)
+            .width(width)
             .push(
                 popup::lines()
                     .width(Length::Shrink)
@@ -547,9 +589,6 @@ impl State {
                     )),
             )
             .push(events)
-            .max_width(
-                crate::bar::CALENDAR_MAX_WIDTH - CALENDAR_WIDTH - AGENDA_GAP - 2.0 * popup::PAD_X,
-            )
             .into()
     }
 
@@ -782,6 +821,10 @@ const DAY_SIZE: f32 = 28.0;
 const DAY_GAP: f32 = 4.0;
 const CALENDAR_WIDTH: f32 = 7.0 * DAY_SIZE + 6.0 * DAY_GAP;
 const AGENDA_GAP: f32 = 24.0;
+/// The agenda of a day with rows to list: what is left of the widest popup the
+/// bar allows beside the grid.
+const AGENDA_WIDTH: f32 =
+    crate::bar::CALENDAR_MAX_WIDTH - CALENDAR_WIDTH - AGENDA_GAP - 2.0 * popup::PAD_X;
 /// Agenda time column: fits "all day" and "until" at the detail size.
 const TIME_WIDTH: f32 = 44.0;
 const EVENT_BAR_WIDTH: f32 = 3.0;
@@ -1059,6 +1102,41 @@ mod tests {
         state.set_open(false);
         assert!(wants.has_changed().is_err(), "request channel released");
         assert!(state.agenda.is_none());
+    }
+
+    #[test]
+    fn the_agenda_keeps_its_width_while_the_next_answer_loads() {
+        let busy = Date::new(2026, 11, 12).unwrap();
+        let mut state = state_at(busy);
+        let _wants = connected(&mut state);
+        state.set_open(true);
+        assert_eq!(state.agenda_listed(), None, "loading says nothing yet");
+        assert!(!state.agenda_wide);
+
+        let snapshot: Snapshot = serde_json::from_value(serde_json::json!({
+            "zone": ZONE,
+            "ranges": [["2026-10-26", "2026-12-08"]],
+            "calendars": [],
+            "events": [{
+                "title": "Standup", "start": stamp(busy, 9, 0), "end": stamp(busy, 9, 15),
+                "all_day": false, "calendar": 0,
+            }],
+        }))
+        .unwrap();
+        drop(state.update(Event::Agenda(AgendaUpdate(Update::Snapshot(Arc::new(
+            snapshot,
+        ))))));
+        assert!(state.agenda_wide, "a day with events lays out its rows");
+
+        drop(state.update(Event::Select(Date::new(2026, 11, 13).unwrap())));
+        assert!(!state.agenda_wide, "an empty day fits");
+        drop(state.update(Event::Select(busy)));
+        assert!(state.agenda_wide);
+
+        // The next month's answer is on its way: the width holds until it lands.
+        drop(state.update(Event::NextMonth));
+        assert_eq!(state.agenda_listed(), None);
+        assert!(state.agenda_wide);
     }
 
     #[test]

@@ -547,8 +547,9 @@ impl State {
                         Cow::Owned(format!("do not disturb · until {}", clock(timed.until_ms)))
                     }
                     (true, None) => Cow::Borrowed("do not disturb"),
-                    // Names the chips beside it.
-                    (false, _) => Cow::Borrowed("do not disturb:"),
+                    // The state, as the two lines above say theirs; the chips
+                    // beside it are the ways to turn it on.
+                    (false, _) => Cow::Borrowed("do not disturb · off"),
                 },
                 ctx,
             ));
@@ -599,14 +600,7 @@ impl State {
                 // its line is just enough to recognise what was restored.
                 for notification in &history {
                     list = list.push(popup::split(
-                        popup::detail(
-                            format!(
-                                "{} · {}",
-                                notification.app_name,
-                                popup::elide(&notification.summary, SUMMARY_LIMIT)
-                            ),
-                            ctx,
-                        ),
+                        popup::one_line(popup::detail(notification.recap(), ctx)),
                         self.ago(notification.id, ctx)
                             .map(|ago| popup::detail(ago, ctx).into()),
                     ));
@@ -1060,6 +1054,25 @@ fn groups(waiting: &[Notification]) -> Vec<Vec<usize>> {
     groups
 }
 
+impl Notification {
+    /// One line to recognise a dismissed notification by: its app and summary,
+    /// or the body when it has neither. A part the sender left empty is
+    /// dropped with its separator rather than leaving a ` · ` hanging off the
+    /// line - an app that sets only a desktop entry has no app name at all.
+    fn recap(&self) -> String {
+        let summary = popup::elide(&self.summary, SUMMARY_LIMIT);
+        let line = [self.app_name.as_str(), &summary]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        match line.is_empty() {
+            true => popup::elide(&self.body, SUMMARY_LIMIT).into_owned(),
+            false => line,
+        }
+    }
+}
+
 /// How long ago, as briefly as a glance needs: `now`, `4m`, `2h`, `3d`.
 fn ago(now_ms: i64, at_ms: i64) -> String {
     let minutes = (now_ms - at_ms).max(0) / 60_000;
@@ -1432,6 +1445,24 @@ mod tests {
                 false => vec!["default".into()],
             },
         })
+    }
+
+    #[test]
+    fn recap_joins_only_the_parts_that_are_there() {
+        let recap = |app: &str, summary: &str, body: &str| {
+            Notification {
+                app_name: app.into(),
+                summary: summary.into(),
+                body: body.into(),
+                ..note(1, "", 1)
+            }
+            .recap()
+        };
+        assert_eq!(recap("niri", "Screenshot captured", ""), "niri · Screenshot captured");
+        assert_eq!(recap("", "Claude Code · done", "x"), "Claude Code · done");
+        assert_eq!(recap("mlq", "", "x"), "mlq");
+        assert_eq!(recap("", "", "only a body"), "only a body");
+        assert_eq!(recap("", "", ""), "");
     }
 
     #[test]

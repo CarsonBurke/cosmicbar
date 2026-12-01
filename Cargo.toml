@@ -45,12 +45,14 @@ system-tray = "0.8.9"
 # resolver libcosmic itself uses, so a bar icon and a COSMIC icon agree.
 freedesktop-icons = { git = "https://github.com/pop-os/freedesktop-icons", package = "cosmic-freedesktop-icons", version = "0.4.0" }
 
-# Pinned: libcosmic is git-only. This rev is master as of 2026-08-10 and is the
-# same generation as the installed COSMIC 1.5 packages, so its wlr-layer-shell
-# path is exercised by cosmic-osd/cosmic-launcher on this machine.
+# Pinned: libcosmic is git-only. This is the `cosmicbar` branch of a fork:
+# pop-os master as of 2026-08-10 (1f8d878, the generation of the installed
+# COSMIC 1.5 packages) plus fixes for the idle cost of a bar, in libcosmic and
+# in its iced (damage-only presents, banded rounded rectangles, skipping
+# windows an update left unchanged, and honouring `Application::Executor`).
 [dependencies.libcosmic]
-git = "https://github.com/pop-os/libcosmic"
-rev = "1f8d8786940cc6db59d412153c5a03f69a20375c"
+git = "https://github.com/CarsonBurke/libcosmic"
+rev = "e7c2d630237c35842f26a8d069e65328cddc6dec"
 default-features = false
 features = ["autosize", "multi-window", "tokio", "wayland", "winit"]
 

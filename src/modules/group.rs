@@ -7,8 +7,10 @@
 //!
 //! - quick settings: a tile for each member that is a switch (Wi-Fi,
 //!   Bluetooth, do not disturb, stay awake), a slider for each level (output,
-//!   input, every display), the brightness modes as chips, and the expanded
-//!   member's own popup below them;
+//!   input, every display) with the audio ones' device chips disclosing the
+//!   devices to switch to, the brightness modes as chips, and the expanded
+//!   member's own popup below them. No media: the config keeps mpris and
+//!   extensions out of a quick group ([`GroupLayout::quick_holds`]);
 //! - tabs: one tab per member, the expanded one shown. The cpu, memory and gpu
 //!   tabs chart their history with mlq jobs' starts and ends marked on it, and
 //!   share one process table sorted by the tab.
@@ -43,9 +45,11 @@ const CHARTED: [ModuleId; 3] = [ModuleId::Cpu, ModuleId::Memory, ModuleId::Gpu];
 /// while the popup is shut.
 const LIVE_IN_QUICK: [ModuleId; 1] = [ModuleId::Brightness];
 
-/// nf-md-chevron_right and nf-md-chevron_down.
-const CHEVRON_CLOSED: &str = "\u{f0142}";
-const CHEVRON_OPEN: &str = "\u{f0140}";
+/// Members with nothing to expand in quick settings: the volume's devices
+/// open under its own sliders, and what is playing is not quick settings'.
+/// Their cells open the popup, or close it, rather than expanding an empty
+/// part in place of the one that is open.
+const SECTIONLESS_IN_QUICK: [ModuleId; 1] = [ModuleId::Volume];
 /// A tile is two lines of text and its padding.
 const TILE_HEIGHT: f32 = 44.0;
 /// Process table columns, right-aligned.
@@ -128,7 +132,7 @@ impl State {
         let group = self.get(id)?;
         let wanted = expanded.filter(|member| group.members.contains(member) && has_popup(*member));
         match group.layout {
-            GroupLayout::Quick => wanted,
+            GroupLayout::Quick => wanted.filter(|member| !SECTIONLESS_IN_QUICK.contains(member)),
             GroupLayout::Tabs => wanted.or_else(|| {
                 group
                     .members
@@ -286,7 +290,7 @@ fn quick<'a>(
         }
         match member {
             ModuleId::Volume => {
-                for row in modules.volume.levels(ctx, expand(expanded, member)) {
+                for row in modules.volume.levels(ctx) {
                     levels = levels.push(row);
                     leveled = true;
                 }
@@ -328,9 +332,9 @@ fn quick<'a>(
     }
 
     // Wi-Fi's networks and Bluetooth's devices open under the tiles, where
-    // the click was; the mixer, the modes and the rest under the levels.
+    // the click was; the modes and the rest under the levels. The volume is
+    // never expanded here (`SECTIONLESS_IN_QUICK`).
     let section = expanded.and_then(|member| match member {
-        ModuleId::Volume => modules.volume.mixer(ctx),
         ModuleId::Brightness => Some(modules.brightness.section(ctx)),
         member => modules.popup(member, ctx),
     });
@@ -454,8 +458,8 @@ fn tile_view<'a>(
 
 fn chevron<'a>(open: bool, ctx: &Ctx) -> cosmic::widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
     crate::theme::icon_text(match open {
-        true => CHEVRON_OPEN,
-        false => CHEVRON_CLOSED,
+        true => popup::CHEVRON_OPEN,
+        false => popup::CHEVRON_CLOSED,
     })
     .size(ctx.small())
 }
@@ -728,13 +732,16 @@ mod tests {
         );
         assert_eq!(state.expanded(status, None, all), None);
         assert_eq!(
-            state.expanded(status, Some(ModuleId::Volume), all),
-            Some(ModuleId::Volume)
+            state.expanded(status, Some(ModuleId::Network), all),
+            Some(ModuleId::Network)
         );
         assert_eq!(
-            state.expanded(status, Some(ModuleId::Volume), |_| false),
+            state.expanded(status, Some(ModuleId::Network), |_| false),
             None
         );
+        // The volume has no part to expand in quick settings: its cell opens
+        // the popup, or closes it, and never swaps the open part for nothing.
+        assert_eq!(state.expanded(status, Some(ModuleId::Volume), all), None);
     }
 
     fn process(pid: u32, cpu: f32, rss_bytes: u64, name: &str, job: Option<i64>) -> Process {

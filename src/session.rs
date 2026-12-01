@@ -144,7 +144,7 @@ fn connection_error(backend: &WeakBackend) -> Option<WaylandError> {
 ///
 /// The kernel sends the signal when the *thread* that spawned the child exits,
 /// so spawn only from async code on the runtime's worker thread
-/// (`cosmic::executor::Default` runs one, for the bar's lifetime). A
+/// (the bar's `Executor` runs one, for the bar's lifetime). A
 /// `spawn_blocking` thread exits after idling and would take the helper with
 /// it, and `block_in_place` hands the current worker's role to a new thread, so
 /// the old one can retire later in the same way.

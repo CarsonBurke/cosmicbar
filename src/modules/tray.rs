@@ -114,6 +114,8 @@ pub enum Event {
     Disconnected,
     Added(Arc<str>, Box<StatusNotifierItem>),
     Updated(Arc<str>, UpdateEvent),
+    /// Updates only the popup draws, held back while it was shut; see [`Held`].
+    Held(Vec<(Arc<str>, UpdateEvent)>),
     Removed(Arc<str>),
     /// Left click: the item's default activation.
     Activate(Arc<str>),
@@ -212,9 +214,12 @@ impl State {
                 Task::none()
             }
             Event::Updated(address, update) => {
-                let target = ICON_TARGET.load(std::sync::atomic::Ordering::Relaxed);
-                if let Some(index) = self.index_of(&address) {
-                    self.items[index].merge(update, target);
+                self.merge(&address, update);
+                Task::none()
+            }
+            Event::Held(updates) => {
+                for (address, update) in updates {
+                    self.merge(&address, update);
                 }
                 Task::none()
             }
@@ -279,6 +284,13 @@ impl State {
                 self.error = result.err();
                 Task::none()
             }
+        }
+    }
+
+    fn merge(&mut self, address: &str, update: UpdateEvent) {
+        let target = ICON_TARGET.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(index) = self.index_of(address) {
+            self.items[index].merge(update, target);
         }
     }
 
@@ -861,6 +873,70 @@ impl Item {
     }
 }
 
+/// Whether the tray popup is on screen, for the session that decides which
+/// updates are worth a frame. Set by the registry on open and close.
+static POPUP_SHOWN: LazyLock<tokio::sync::watch::Sender<bool>> =
+    LazyLock::new(|| tokio::sync::watch::Sender::new(false));
+
+/// The tray popup came on screen or left it.
+pub fn popup_shown(shown: bool) {
+    POPUP_SHOWN.send_if_modified(|current| std::mem::replace(current, shown) != shown);
+}
+
+/// Most held updates kept before they go out anyway: an app that only ever
+/// sends menu diffs would otherwise grow the queue for as long as the popup
+/// stays shut. One frame per this many updates is still a small cost.
+const HELD_LIMIT: usize = 64;
+
+/// Item updates only the popup draws, held while it is shut. Apps rewrite
+/// tooltips and menus far more often than their icons (a download counter in
+/// a tooltip, a clock in a menu), and each one sent on would cost a full
+/// relayout and repaint of every bar for pixels nobody can see. They are
+/// coalesced here and handed over in one message when the popup opens.
+#[derive(Default)]
+struct Held(Vec<(Arc<str>, UpdateEvent)>);
+
+impl Held {
+    /// Whether `update` changes only what the popup draws: the cell is the
+    /// item's icon, badge and status, and nothing else.
+    fn popup_only(update: &UpdateEvent) -> bool {
+        matches!(
+            update,
+            UpdateEvent::Title(_)
+                | UpdateEvent::Tooltip(_)
+                | UpdateEvent::Menu(_)
+                | UpdateEvent::MenuDiff(_)
+        )
+    }
+
+    /// Queue `update`, dropping what it supersedes. Returns whether the queue
+    /// is due to go out regardless.
+    fn hold(&mut self, address: Arc<str>, update: UpdateEvent) -> bool {
+        let supersedes = |held: &UpdateEvent| match &update {
+            UpdateEvent::Title(_) => matches!(held, UpdateEvent::Title(_)),
+            UpdateEvent::Tooltip(_) => matches!(held, UpdateEvent::Tooltip(_)),
+            // A whole layout replaces the layout and every diff before it.
+            UpdateEvent::Menu(_) => {
+                matches!(held, UpdateEvent::Menu(_) | UpdateEvent::MenuDiff(_))
+            }
+            _ => false,
+        };
+        self.0
+            .retain(|(held_address, held)| *held_address != address || !supersedes(held));
+        self.0.push((address, update));
+        self.0.len() >= HELD_LIMIT
+    }
+
+    /// The item left or registered afresh: what was held for it is moot.
+    fn forget(&mut self, address: &str) {
+        self.0.retain(|(held, _)| &**held != address);
+    }
+
+    fn take(&mut self) -> Option<Event> {
+        (!self.0.is_empty()).then(|| Event::Held(std::mem::take(&mut self.0)))
+    }
+}
+
 /// Icon edge the bar currently renders at. `Item::resolve` runs in `update`,
 /// which has no `Ctx`, and a sized lookup picks a better file out of the
 /// theme, so `view` publishes the size it is drawing at.
@@ -1210,7 +1286,11 @@ async fn session(
     enum SessionEvent {
         Removed(Arc<str>),
         Client(Result<ClientEvent, tokio::sync::broadcast::error::RecvError>),
+        /// The popup opened or closed.
+        Shown,
     }
+    let mut shown = POPUP_SHOWN.subscribe();
+    let mut held = Held::default();
 
     loop {
         let received: anyhow::Result<SessionEvent> = if settling {
@@ -1224,6 +1304,7 @@ async fn session(
                             Ok(SessionEvent::Removed(address.into()))
                         }
                         event = events.recv() => Ok(SessionEvent::Client(event)),
+                        _ = shown.changed() => Ok(SessionEvent::Shown),
                     }
                 },
             )
@@ -1273,11 +1354,21 @@ async fn session(
                     Ok(SessionEvent::Removed(address.into()))
                 }
                 event = events.recv() => Ok(SessionEvent::Client(event)),
+                _ = shown.changed() => Ok(SessionEvent::Shown),
             }
         };
 
         match received? {
+            SessionEvent::Shown => {
+                if *shown.borrow_and_update()
+                    && let Some(event) = held.take()
+                    && sender.send(event).await.is_err()
+                {
+                    return Ok(());
+                }
+            }
             SessionEvent::Removed(address) => {
+                held.forget(&address);
                 if let Ok(mut items) = client.items().lock() {
                     items.remove(address.as_ref());
                 }
@@ -1296,6 +1387,7 @@ async fn session(
                         continue;
                     }
                     let address: Arc<str> = address.into();
+                    held.forget(&address);
                     if settling {
                         announced.insert(address.clone());
                         if expected.iter().all(|address| announced.contains(address)) {
@@ -1306,16 +1398,33 @@ async fn session(
                         return Ok(());
                     }
                 }
+                // The menu moving to another bus name changes nothing drawn:
+                // its layout arrives as a `Menu` of its own.
+                Ok(ClientEvent::Update(_, UpdateEvent::MenuConnect(_))) => {}
                 Ok(ClientEvent::Update(address, update)) => {
-                    if sender
-                        .send(Event::Updated(address.into(), update))
-                        .await
-                        .is_err()
+                    let address: Arc<str> = address.into();
+                    let event = match (Held::popup_only(&update), *shown.borrow()) {
+                        (true, false) => match held.hold(address, update) {
+                            true => held.take(),
+                            false => None,
+                        },
+                        // The popup has opened, but this session may not have
+                        // flushed yet: what is held is older than this update
+                        // and has to land before it.
+                        (true, true) if !held.0.is_empty() => {
+                            held.hold(address, update);
+                            held.take()
+                        }
+                        _ => Some(Event::Updated(address, update)),
+                    };
+                    if let Some(event) = event
+                        && sender.send(event).await.is_err()
                     {
                         return Ok(());
                     }
                 }
                 Ok(ClientEvent::Remove(address)) => {
+                    held.forget(&address);
                     if sender.send(Event::Removed(address.into())).await.is_err() {
                         return Ok(());
                     }

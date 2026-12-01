@@ -9,6 +9,7 @@
 //! Everything is started in its own process group with no stdio and reaped in
 //! the background, so a launched app is never a child the bar has to wait on.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, RwLock};
@@ -41,6 +42,10 @@ pub enum Event {
 #[derive(Debug, Default)]
 pub struct State {
     error: Option<String>,
+    /// The card's entries, resolved once per opening for the terminal they
+    /// were resolved with: `popup` runs on every frame while the card is
+    /// open, and resolving reads the `mimeapps.list` chain and desktop files.
+    entries: RefCell<Option<(String, Vec<Entry>)>>,
 }
 
 impl State {
@@ -97,9 +102,27 @@ impl State {
         true
     }
 
+    /// The card is coming on screen: resolve its entries afresh, so a newly
+    /// installed app or a changed default browser shows up on the next look.
+    pub fn opened(&mut self) {
+        *self.entries.get_mut() = None;
+    }
+
+    fn entries(&self, ctx: &Ctx) -> Vec<Entry> {
+        let mut cache = self.entries.borrow_mut();
+        match &*cache {
+            Some((terminal, entries)) if *terminal == ctx.terminal => entries.clone(),
+            _ => {
+                let entries = entries(ctx);
+                *cache = Some((ctx.terminal.clone(), entries.clone()));
+                entries
+            }
+        }
+    }
+
     pub fn popup(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         let mut menu = popup::column();
-        for entry in entries(ctx) {
+        for entry in self.entries(ctx) {
             let hint: Element<'_, Message> = popup::detail(entry.hint, ctx).into();
             menu = menu.push(popup::row(
                 popup::split(
@@ -135,6 +158,7 @@ fn event_message(event: Event) -> Message {
     Message::Module(ModuleEvent::Launcher(event))
 }
 
+#[derive(Debug, Clone)]
 struct Entry {
     glyph: &'static str,
     label: String,

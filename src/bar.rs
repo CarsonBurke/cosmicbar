@@ -1,9 +1,7 @@
 //! The bar application: one wlr-layer-shell surface per output, plus the
 //! popup surfaces its modules open.
 
-use std::collections::HashMap;
-
-use crate::tracked::{Tracker, Update as RectangleUpdate};
+use crate::tracked::Tracker;
 use cosmic::app::{Core, Task};
 use cosmic::cctk::sctk::reexports::client::protocol::wl_output::WlOutput;
 use cosmic::cctk::sctk::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer};
@@ -26,6 +24,8 @@ use cosmic::{Apply, Element};
 
 use crate::config::Config;
 use crate::modules::{self, Ctx, ModuleId, Modules};
+use std::collections::HashMap;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
 /// How long to wait for the `Done` of a popup closed before iced reported it
 /// open, before sending the next popup anyway. Such a popup may never have been
@@ -52,7 +52,6 @@ pub enum Message {
     /// An output appeared (or its info changed): place a bar on it.
     OutputReady(WlOutput, Option<String>),
     OutputRemoved(WlOutput),
-    Rect(RectangleUpdate),
     /// A module was clicked on a particular bar surface.
     Toggle(SurfaceId, ModuleId),
     /// The compositor told a bar surface how wide it is. Modules that can grow
@@ -106,20 +105,6 @@ impl Message {
             Self::OutputRemoved(_) => "OutputRemoved".into(),
             Self::Sized(_, width) => format!("Sized({width})"),
             Self::Scaled(_, scale) => format!("Scaled({scale})"),
-            Self::Rect(RectangleUpdate::Init(_)) => "Rect(Init)".into(),
-            Self::Rect(RectangleUpdate::Rectangle(((_, id), Some(rect)))) => {
-                format!(
-                    "Rect({} @ {},{} {}x{})",
-                    id.name(),
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height
-                )
-            }
-            Self::Rect(RectangleUpdate::Rectangle(((_, id), None))) => {
-                format!("Rect({} hidden)", id.name())
-            }
             Self::Toggle(_, id) => format!("Toggle({})", id.name()),
             Self::ClosePopup => "ClosePopup".into(),
             Self::ClosePopupOf(id) => format!("ClosePopupOf({})", id.name()),
@@ -219,17 +204,54 @@ pub struct Bar {
     /// by then, and the note that it did travels to libcosmic on the same
     /// channel ahead of our request.
     closing: Option<SurfaceId>,
-    tracker: Option<Tracker>,
-    rects: HashMap<TrackedRect, Rectangle>,
+    /// Where each clickable cell is, for anchoring its popup.
+    tracker: Tracker,
     /// The bar surface switched to Exclusive keyboard interactivity for a
     /// popup without a grab, if any.
     exclusive: Option<SurfaceId>,
     /// Where the bars' layouts send fold plans, once its subscription is up.
     fold_reporter: Option<crate::overflow::Reporter>,
+    /// What each surface shows, as far as updates go: see `view_key`.
+    revisions: Revisions,
+}
+
+/// Counts the updates that may have changed what a surface shows, so a
+/// surface whose count is unchanged keeps the frame it has.
+#[derive(Default)]
+struct Revisions {
+    /// Every update: each module has a cell on the bar.
+    all: u64,
+    /// Updates that were not for one module. These may change anything.
+    shared: u64,
+    /// Updates for each module, which change only its cell and its popup.
+    modules: HashMap<ModuleId, u64>,
+}
+
+impl Revisions {
+    /// Counts an update, for `module` alone if it changes only that module.
+    fn record(&mut self, module: Option<ModuleId>) {
+        self.all += 1;
+        match module {
+            Some(module) => *self.modules.entry(module).or_default() += 1,
+            None => self.shared += 1,
+        }
+    }
+
+    /// A key that changes whenever the popup of `module` may have.
+    fn popup(&self, module: ModuleId) -> u64 {
+        if module == ModuleId::Overflow {
+            return self.all;
+        }
+        BuildHasherDefault::<DefaultHasher>::default()
+            .hash_one((self.shared, self.modules.get(&module)))
+    }
 }
 
 impl cosmic::Application for Bar {
-    type Executor = cosmic::executor::Default;
+    /// One worker: the bar's async work is waiting on sockets and timers, and
+    /// anything slow runs in `spawn_blocking`. A pool would hand every wakeup
+    /// from one parked thread to another.
+    type Executor = cosmic::SingleThreadExecutor;
     type Flags = Config;
     type Message = Message;
     const APP_ID: &'static str = "dev.cosmicbar.Bar";
@@ -254,10 +276,10 @@ impl cosmic::Application for Bar {
                 bars: Vec::new(),
                 popup: None,
                 closing: None,
-                tracker: None,
-                rects: HashMap::new(),
+                tracker: Tracker::default(),
                 exclusive: None,
                 fold_reporter: None,
+                revisions: Revisions::default(),
             },
             modules::brightness::State::load_modes(),
         )
@@ -273,6 +295,10 @@ impl cosmic::Application for Bar {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         log::debug!("update {}", message.label());
+        self.revisions.record(match &message {
+            Message::Module(event) => event.module(),
+            _ => None,
+        });
         let task = match message {
             Message::OutputReady(output, name) => self.output_ready(output, name),
             Message::OutputRemoved(output) => {
@@ -286,18 +312,6 @@ impl cosmic::Application for Bar {
             Message::Fold(crate::overflow::Update::Plan(surface, plan)) => {
                 if let Some(bar) = self.bars.iter_mut().find(|bar| bar.surface == surface) {
                     bar.folded = plan;
-                }
-                Task::none()
-            }
-            Message::Rect(RectangleUpdate::Init(tracker)) => {
-                self.tracker = Some(tracker);
-                Task::none()
-            }
-            Message::Rect(RectangleUpdate::Rectangle((key, rect))) => {
-                if let Some(rect) = rect {
-                    self.rects.insert(key, rect);
-                } else {
-                    self.rects.remove(&key);
                 }
                 Task::none()
             }
@@ -446,7 +460,8 @@ impl cosmic::Application for Bar {
         // Extensions are told which popup is open here rather than at each site
         // that opens or closes one: the compositor dismisses popups on its own,
         // so the only reliable moment is after whatever just happened.
-        self.modules
+        let dismissed = self
+            .modules
             .set_popup(self.popup.as_ref().map(|popup| popup.module));
         crate::focus::publish(
             self.popup.is_some(),
@@ -454,7 +469,7 @@ impl cosmic::Application for Bar {
                 .as_ref()
                 .map_or_else(Default::default, |popup| self.modules.claims(popup.module)),
         );
-        task
+        join(task, dismissed)
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -466,7 +481,6 @@ impl cosmic::Application for Bar {
         subscriptions.push(crate::control::subscription());
         subscriptions.push(Config::watch());
 
-        subscriptions.push(crate::tracked::subscription());
         subscriptions.push(crate::overflow::subscription());
 
         subscriptions.push(listen_with(|event, status, id| {
@@ -527,6 +541,18 @@ impl cosmic::Application for Bar {
     /// Unused: the bar has no main window.
     fn view(&self) -> Element<'_, Message> {
         widget::text("").into()
+    }
+
+    /// A popup shows one module, so an update for another module leaves it
+    /// as it is: with a popup open, the samplers' beat would otherwise rebuild
+    /// and redraw the card once for each module that reported. The overflow
+    /// popup shows the cells of many, and the bars a cell of every module, so
+    /// those change with any update.
+    fn view_key(&self, id: SurfaceId) -> Option<u64> {
+        Some(match &self.popup {
+            Some(popup) if popup.id == id => self.revisions.popup(popup.module),
+            _ => self.revisions.all,
+        })
     }
 
     fn view_window(&self, id: SurfaceId) -> Element<'_, Message> {
@@ -634,8 +660,8 @@ impl Bar {
             return Task::none();
         };
         let removed = self.bars.remove(index);
-        self.rects
-            .retain(|(surface, _), _| *surface != removed.surface);
+        self.tracker
+            .retain(|(surface, _)| *surface != removed.surface);
         let mut tasks = vec![destroy_layer_surface(removed.surface)];
         if self
             .popup
@@ -803,15 +829,12 @@ impl Bar {
             true => ModuleId::Overflow,
             false => module,
         };
-        self.rects
-            .get(&(parent, cell))
-            .copied()
-            .unwrap_or(Rectangle {
-                x: 0.0,
-                y: 0.0,
-                width: 1.0,
-                height: self.config.height as f32,
-            })
+        self.tracker.get(&(parent, cell)).unwrap_or(Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: self.config.height as f32,
+        })
     }
 
     fn toggle_popup(&mut self, parent: SurfaceId, module: ModuleId, grab: bool) -> Task<Message> {
@@ -1169,9 +1192,9 @@ impl Bar {
             // rectangle is read in exactly one place, to anchor that popup,
             // and the tracker reports changed geometry and the geometry
             // behind a click.
-            let cell = match (&self.tracker, track && self.has_popup(surface, id)) {
-                (Some(tracker), true) => tracker.container((surface, id), cell),
-                _ => cell,
+            let cell = match track && self.has_popup(surface, id) {
+                true => self.tracker.container((surface, id), cell),
+                false => cell,
             };
             inner = inner.push(fold.probe(slot, cell));
             // Joined cells share one pill; the hairline is what still says
@@ -1307,6 +1330,43 @@ fn popup_positioner(anchor: Rectangle, size: (u32, u32), module: ModuleId) -> Sc
     }
 }
 
+/// The next beat of `period` on the bar's shared sampling grid.
+///
+/// Every periodic reader in the bar (cpu, memory, gpu, the network popup's
+/// rates) sleeps until a multiple of its period counted from one process-wide
+/// origin, instead of `period` after its own last read. Deadlines that land on
+/// the same instant land in the same timer-wheel slot, so the runtime wakes
+/// once per beat for all of them rather than once per reader at three
+/// unrelated phases, and their messages reach the bar together and share one
+/// frame.
+///
+/// At least half a period away, so every window a reader measures is at least
+/// that long: a reader that has just taken its first reading, at any phase of
+/// the grid, does not take its second a few milliseconds later and divide a
+/// tick of `/proc/stat` by nothing. A reader that wakes on a beat and reads
+/// in less than half a period meets the very next one.
+pub fn beat(period: std::time::Duration) -> tokio::time::Instant {
+    static ORIGIN: std::sync::LazyLock<tokio::time::Instant> =
+        std::sync::LazyLock::new(tokio::time::Instant::now);
+    let elapsed = ORIGIN.elapsed().as_nanos();
+    let period_ns = period.as_nanos().max(1);
+    let beats = (elapsed + period_ns / 2) / period_ns + 1;
+    *ORIGIN + std::time::Duration::from_nanos((beats * period_ns) as u64)
+}
+
+/// Both tasks, without a batch when either is empty. `Task::batch` always
+/// builds and spawns a stream, even around two empty tasks, and this runs after
+/// every message the bar handles.
+fn join(first: Task<Message>, second: Task<Message>) -> Task<Message> {
+    // Every task constructor that does work counts one unit, so zero units is
+    // a task with nothing to run.
+    match (first.units(), second.units()) {
+        (_, 0) => first,
+        (0, _) => second,
+        _ => Task::batch([first, second]),
+    }
+}
+
 /// Wall clock for a `Ctx::now_ms` timestamp.
 ///
 /// A timestamp is absolute, so it converts straight into the system zone: going
@@ -1347,6 +1407,62 @@ fn tick(fast: bool) -> Subscription<Message> {
             }
         })
     })
+}
+
+#[cfg(test)]
+mod beat_tests {
+    use std::time::Duration;
+
+    #[test]
+    fn readers_of_one_period_share_a_deadline() {
+        let period = Duration::from_millis(50);
+        let first = super::beat(period);
+        std::thread::sleep(Duration::from_millis(3));
+        let second = super::beat(period);
+        // Unless the 3 ms straddled a beat, both name the same instant.
+        assert!(first == second || second - first == period);
+        // A reader of a multiple of the period meets the faster one's beats.
+        let slow = super::beat(period * 4);
+        let fast = super::beat(period);
+        assert!(slow >= fast);
+        assert_eq!((slow - fast).as_nanos() % period.as_nanos(), 0);
+    }
+
+    #[test]
+    fn a_beat_is_never_less_than_half_a_period_away() {
+        let period = Duration::from_millis(40);
+        for _ in 0..20 {
+            let now = tokio::time::Instant::now();
+            let next = super::beat(period);
+            assert!(next - now >= period / 2, "{:?}", next - now);
+            assert!(next - now <= period * 3 / 2 + Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(7));
+        }
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    #[test]
+    fn a_popup_changes_with_its_module_and_shared_state_only() {
+        let mut revisions = Revisions::default();
+        let cpu = revisions.popup(ModuleId::Cpu);
+        let overflow = revisions.popup(ModuleId::Overflow);
+
+        revisions.record(Some(ModuleId::Memory));
+        assert_eq!(revisions.popup(ModuleId::Cpu), cpu);
+        assert_ne!(revisions.popup(ModuleId::Overflow), overflow);
+
+        revisions.record(Some(ModuleId::Cpu));
+        let cpu_after = revisions.popup(ModuleId::Cpu);
+        assert_ne!(cpu_after, cpu);
+
+        revisions.record(None);
+        assert_ne!(revisions.popup(ModuleId::Cpu), cpu_after);
+        assert_eq!(revisions.all, 3);
+    }
 }
 
 #[cfg(test)]

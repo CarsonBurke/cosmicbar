@@ -1,4 +1,4 @@
-//! sysfs attributes held open for polling.
+//! sysfs attributes and procfs files held open for polling.
 //!
 //! kernfs regenerates an attribute's text on every read at offset 0, so a
 //! poll that keeps the file open is one `pread`. Opening it again each time
@@ -15,6 +15,7 @@ const NUMBER_BYTES: usize = 32;
 /// sysfs text never exceeds a page.
 const PAGE_BYTES: usize = 4096;
 
+#[derive(Debug)]
 pub struct Attr(File);
 
 impl Attr {
@@ -27,6 +28,12 @@ impl Attr {
     /// Opens the attribute if it exists; an absent one hides its row.
     pub fn optional(path: &Path) -> Option<Self> {
         Self::open(path).ok()
+    }
+
+    /// A signed reading, such as an hwmon temperature in millidegrees.
+    pub fn i64(&self) -> io::Result<i64> {
+        let mut buf = [0; NUMBER_BYTES];
+        parse(self.read(&mut buf)?)
     }
 
     pub fn u64(&self) -> io::Result<u64> {
@@ -59,6 +66,42 @@ impl Attr {
         std::str::from_utf8(&buf[..len])
             .map(str::trim)
             .map_err(invalid)
+    }
+}
+
+/// A procfs table such as `/proc/stat`, held open and read whole at offset 0
+/// into a buffer kept between polls. procfs regenerates the text on a read
+/// from the start just as kernfs does, and the buffer grows once to the file's
+/// size, so a poll is one `pread` and no allocation.
+#[derive(Debug)]
+pub struct Text {
+    file: File,
+    buf: Vec<u8>,
+}
+
+impl Text {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            file: File::open(path)?,
+            buf: Vec::new(),
+        })
+    }
+
+    /// The whole file. A read that fills the buffer may have more behind it,
+    /// so the buffer doubles and the read starts over: a seq_file generates
+    /// the text afresh at offset 0, never half of an old one and half new.
+    pub fn read(&mut self) -> io::Result<&str> {
+        if self.buf.is_empty() {
+            self.buf.resize(PAGE_BYTES, 0);
+        }
+        loop {
+            let len = self.file.read_at(&mut self.buf, 0)?;
+            if len < self.buf.len() {
+                return std::str::from_utf8(&self.buf[..len]).map_err(invalid);
+            }
+            let grown = self.buf.len() * 2;
+            self.buf.resize(grown, 0);
+        }
     }
 }
 
@@ -117,5 +160,28 @@ mod tests {
         std::fs::write(&path, "1".repeat(NUMBER_BYTES)).unwrap();
         assert!(attr.u64().is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_held_table_reads_whole_however_long_it_grows() {
+        let dir = std::env::temp_dir().join(format!("cosmicbar-text-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("table");
+        std::fs::write(&path, "short\n").unwrap();
+        let mut text = Text::open(&path).unwrap();
+        assert_eq!(text.read().unwrap(), "short\n");
+        let long = "line\n".repeat(3 * PAGE_BYTES / 5 + 7);
+        std::fs::write(&path, &long).unwrap();
+        assert_eq!(text.read().unwrap(), long);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn proc_stat_reads_through_a_held_file() {
+        let mut stat = Text::open(Path::new("/proc/stat")).unwrap();
+        let first = stat.read().unwrap().to_owned();
+        assert!(first.starts_with("cpu "));
+        // procfs regenerates on a read from offset 0.
+        assert!(stat.read().unwrap().starts_with("cpu "));
     }
 }

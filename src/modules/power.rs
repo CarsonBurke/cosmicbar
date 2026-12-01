@@ -908,10 +908,10 @@ mod regression_tests {
     #[test]
     fn dismissing_confirmation_returns_to_the_action_menu() {
         let mut modules = crate::modules::Modules::default();
-        modules.set_popup(Some(ModuleId::Power));
+        let _ = modules.set_popup(Some(ModuleId::Power));
         let _ = modules.power.update(Event::Fire(Action::PowerOff));
         assert!(modules.power.confirm.is_armed(&Action::PowerOff));
-        modules.set_popup(None);
+        let _ = modules.set_popup(None);
         assert_eq!(modules.power.confirm.armed(), None);
     }
 

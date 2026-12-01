@@ -499,6 +499,15 @@ impl State {
         true
     }
 
+    /// An armed confirmation cancels on Esc (see `subscription`), so Esc does
+    /// not also close the popup.
+    pub fn claims(&self) -> crate::focus::Claims {
+        crate::focus::Claims {
+            escape: self.confirm.armed().is_some(),
+            ..Default::default()
+        }
+    }
+
     pub fn popup(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         let palette = ctx.palette;
         let pending = self.pending();

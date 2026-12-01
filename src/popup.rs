@@ -548,11 +548,16 @@ fn button<'a>(
     ctx: &Ctx,
     on_press: Option<Message>,
 ) -> Element<'a, Message> {
-    widget::button::custom(label)
+    let pressable = on_press.is_some();
+    let chip = widget::button::custom(label)
         .class(style.class(ctx.palette))
         .padding([CHIP_PAD, ROW_GAP])
-        .on_press_maybe(on_press)
-        .into()
+        .on_press_maybe(on_press);
+    // A disabled chip is not somewhere the keyboard should stop.
+    match pressable {
+        true => chip.into(),
+        false => crate::focus::inert(chip),
+    }
 }
 
 /// A one-line text field, the height of the chips beside it: same text size,
@@ -833,7 +838,7 @@ pub fn row<'a>(
     let button = widget::button::custom(content.into())
         .width(Length::Fill)
         .padding([ROW_INSET_Y, ROW_INSET_X])
-        .class(crate::theme::cell(palette.fg(), crate::theme::ROW_CORNERS))
+        .class(crate::theme::row(palette))
         .on_press_maybe(on_press);
     // A row with nothing to press is a line of text that happens to be laid out
     // like a row: lighting up under the pointer would promise a click it does
@@ -845,7 +850,7 @@ pub fn row<'a>(
             crate::theme::row_fill(palette),
             crate::theme::ROW_CORNERS,
         ),
-        false => button.into(),
+        false => crate::focus::inert(button),
     }
 }
 

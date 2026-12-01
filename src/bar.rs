@@ -10,7 +10,7 @@ use cosmic::cctk::sctk::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer}
 use cosmic::iced::event::wayland::{Event as WaylandEvent, OutputEvent};
 use cosmic::iced::event::{self, listen_with};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
-    destroy_layer_surface, get_layer_surface,
+    destroy_layer_surface, get_layer_surface, set_keyboard_interactivity,
 };
 use cosmic::iced::platform_specific::shell::commands::popup::{
     destroy_popup, get_popup, reposition,
@@ -75,9 +75,15 @@ pub enum Message {
     Module(modules::ModuleEvent),
     /// Wall-clock tick: minute aligned, or per-second while a module asks.
     Tick,
-    /// A key nothing on the surface it reached took, while a popup is open.
-    /// It goes on to the popup's focused slider; see [`crate::slider::route`].
-    PopupKey(SurfaceId, cosmic::iced::keyboard::Key),
+    /// A key nothing on the surface it reached took, while a popup is open,
+    /// with the text it types. It goes to the popup's module if that reads
+    /// text, and then on to the popup; see [`crate::focus`].
+    PopupKey(
+        SurfaceId,
+        cosmic::iced::keyboard::Key,
+        cosmic::iced::keyboard::Modifiers,
+        Option<cosmic::iced::core::SmolStr>,
+    ),
     /// The pointer left a bar surface. iced clears the hovered widget's own
     /// state when it sees this, but a `request_redraw` from that path does not
     /// reach a layer surface, so the stale lit cell stays on screen until
@@ -120,7 +126,7 @@ impl Message {
             Self::Module(event) => format!("Module({})", event.label()),
             Self::Tick => "Tick".into(),
             Self::CursorLeft => "CursorLeft".into(),
-            Self::PopupKey(_, key) => format!("PopupKey({key:?})"),
+            Self::PopupKey(_, key, ..) => format!("PopupKey({key:?})"),
         }
     }
 }
@@ -167,10 +173,14 @@ struct Popup {
     id: SurfaceId,
     parent: SurfaceId,
     module: ModuleId,
+    /// Whether a pointer press opened it, so it grabs. One opened from a
+    /// keybind has no input serial to grab with, and so no keyboard either
+    /// until the bar takes it; see [`Bar::keyboard`]. Kept for a deferred open
+    /// and follows the latest toggle until then; once sent it is fixed for the
+    /// surface's life, so a reposition to another module keeps the grab it had.
+    grab: bool,
     /// Last compositor-confirmed geometry, required by xdg-popup reposition.
     size: (u32, u32),
-    /// Whether a pointer press opened it, so it grabs; kept for a deferred open.
-    grab: bool,
     /// Whether `get_popup` has been sent. It is held back while an earlier
     /// popup is still being torn down: see [`Bar::closing`].
     requested: bool,
@@ -203,6 +213,9 @@ pub struct Bar {
     closing: Option<SurfaceId>,
     tracker: Option<Tracker>,
     rects: HashMap<TrackedRect, Rectangle>,
+    /// The bar surface switched to Exclusive keyboard interactivity for a
+    /// popup without a grab, if any.
+    exclusive: Option<SurfaceId>,
 }
 
 impl cosmic::Application for Bar {
@@ -211,7 +224,13 @@ impl cosmic::Application for Bar {
     type Message = Message;
     const APP_ID: &'static str = "dev.cosmicbar.Bar";
 
-    fn init(core: Core, config: Config) -> (Self, Task<Message>) {
+    fn init(mut core: Core, config: Config) -> (Self, Task<Message>) {
+        // libcosmic's own Tab handling runs iced's `focus_next` over every
+        // surface at once, bar cells included, and turns Esc into
+        // `on_escape`. Popups have their own keyboard model (`focus`), and the
+        // raw listener behind libcosmic's was handed every event, pointer
+        // motion included, to look for those two keys.
+        core.set_keyboard_nav(false);
         let mut modules = Modules::default();
         modules.sync_extensions(&config);
         modules.configure(&config);
@@ -227,6 +246,7 @@ impl cosmic::Application for Bar {
                 closing: None,
                 tracker: None,
                 rects: HashMap::new(),
+                exclusive: None,
             },
             modules::brightness::State::load_modes(),
         )
@@ -316,8 +336,19 @@ impl cosmic::Application for Bar {
             Message::CursorLeft => Task::none(),
             // A key the popup saw itself already reached its widgets; only one
             // that landed on a bar surface needs carrying over.
-            Message::PopupKey(surface, key) => match &self.popup {
-                Some(popup) if popup.id != surface => crate::slider::route(key),
+            Message::PopupKey(surface, key, modifiers, text) => match &self.popup {
+                Some(popup) if popup.id != surface => {
+                    let module = popup.module;
+                    match self.modules.key(module, &key, modifiers, text.as_deref()) {
+                        crate::focus::Keyed::Taken => crate::focus::unfocus(),
+                        crate::focus::Keyed::Pass => {
+                            crate::focus::deliver(module, key, modifiers, None)
+                        }
+                        crate::focus::Keyed::Otherwise(message) => {
+                            crate::focus::deliver(module, key, modifiers, Some(message))
+                        }
+                    }
+                }
                 _ => Task::none(),
             },
             // Popups resize too; only a bar has a width or a scale to keep. A
@@ -387,12 +418,21 @@ impl cosmic::Application for Bar {
             true => Task::batch([task, self.close_popup()]),
             false => task,
         };
+        // After every message for the same reason as `set_popup` below: a
+        // popup leaves by Esc, a toggle, the compositor or its output going
+        // away, and the keyboard has to come back on every one of those paths.
+        let task = Task::batch([task, self.keyboard()]);
         // Extensions are told which popup is open here rather than at each site
         // that opens or closes one: the compositor dismisses popups on its own,
         // so the only reliable moment is after whatever just happened.
         self.modules
             .set_popup(self.popup.as_ref().map(|popup| popup.module));
-        crate::slider::set_routing(self.popup.is_some());
+        crate::focus::publish(
+            self.popup.is_some(),
+            self.popup
+                .as_ref()
+                .map_or_else(Default::default, |popup| self.modules.claims(popup.module)),
+        );
         task
     }
 
@@ -414,19 +454,17 @@ impl cosmic::Application for Bar {
                 crate::slider::modifiers_changed(modifiers);
             }
             match event {
-                // A key a popup's slider could use, that nothing where it
-                // landed took. Read here rather than by a listener of its own
-                // while a popup is open: every listener is handed every event,
-                // pointer motion included, on its own channel and wake. And
-                // only while a popup is open, or each arrow key on a focused
-                // bar would rebuild every surface to do nothing.
+                // A key the open popup uses, that nothing where it landed
+                // took. Read here rather than by a listener of its own while a
+                // popup is open: every listener is handed every event, pointer
+                // motion included, on its own channel and wake.
                 event::Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
-                    key, ..
-                }) if status == event::Status::Ignored
-                    && crate::slider::routing()
-                    && crate::slider::steps(&key) =>
-                {
-                    Some(Message::PopupKey(id, key))
+                    key,
+                    modifiers,
+                    text,
+                    ..
+                }) if status == event::Status::Ignored && crate::focus::wanted(&key, modifiers) => {
+                    Some(Message::PopupKey(id, key, modifiers, text))
                 }
                 // A layer surface learns its width from the compositor's configure,
                 // as `Opened` first and `Resized` on every change after.
@@ -627,6 +665,48 @@ impl Bar {
         Task::batch(tasks)
     }
 
+    /// Give the bar the keyboard while a popup without a grab is up, and hand
+    /// it back once that popup is gone.
+    ///
+    /// A popup opened from a keybind has no input serial, so it gets no grab
+    /// and the compositor gives no surface of ours the keyboard: its keys
+    /// would go to the window that had focus. Exclusive interactivity on the
+    /// bar it hangs from takes the keyboard for as long as it is up (keys then
+    /// reach the popup through `focus`), and OnDemand gives it back: the
+    /// compositor returns focus to whatever had it, since nothing of ours was
+    /// clicked. A pointer-opened popup needs none of this - the click already
+    /// gave the bar on-demand focus.
+    fn keyboard(&mut self) -> Task<Message> {
+        let wanted = self
+            .popup
+            .as_ref()
+            .filter(|popup| !popup.grab)
+            .map(|popup| popup.parent);
+        if wanted == self.exclusive {
+            return Task::none();
+        }
+        let previous = std::mem::replace(&mut self.exclusive, wanted);
+        let mut tasks = Vec::new();
+        // A bar that went with its output has no interactivity to restore.
+        if let Some(previous) = previous.filter(|surface| self.has_bar(*surface)) {
+            tasks.push(set_keyboard_interactivity(
+                previous,
+                KeyboardInteractivity::OnDemand,
+            ));
+        }
+        if let Some(wanted) = wanted {
+            tasks.push(set_keyboard_interactivity(
+                wanted,
+                KeyboardInteractivity::Exclusive,
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    fn has_bar(&self, surface: SurfaceId) -> bool {
+        self.bars.iter().any(|bar| bar.surface == surface)
+    }
+
     fn close_popup(&mut self) -> Task<Message> {
         match self.popup.take() {
             Some(popup) if popup.requested => {
@@ -736,8 +816,8 @@ impl Bar {
             id: SurfaceId::unique(),
             parent,
             module,
-            size: (360, 240),
             grab,
+            size: (360, 240),
             requested: false,
             opened: false,
         });
@@ -766,7 +846,7 @@ impl Bar {
 
         autosize::autosize(
             crate::popup::transition(
-                crate::hover::guard(content)
+                crate::hover::guard(crate::focus::scope(content, popup.module))
                     .apply(widget::container)
                     .class(crate::theme::popup(ctx.palette)),
                 popup.module,
@@ -1214,6 +1294,34 @@ mod tests {
             h.bar.popup.as_ref().map(|popup| popup.parent),
             Some(h.parent)
         );
+    }
+
+    #[tokio::test]
+    async fn a_held_back_keybind_popup_has_the_keyboard_while_it_waits() {
+        let mut h = Harness::new();
+        h.toggle(A);
+        let old = h.id();
+        h.opened();
+        assert_eq!(h.bar.exclusive, None, "a grabbing popup needs no help");
+
+        // A keybind opens B on another bar while A is torn down. The keyboard
+        // moves at once, or typing would reach the window under the popup
+        // for as long as the teardown takes.
+        let keybind = SurfaceId::unique();
+        let _ = h.bar.toggle_popup(keybind, B, false);
+        h.step(Message::CursorLeft);
+        assert!(!h.bar.popup.as_ref().unwrap().requested, "held back");
+        assert_eq!(h.bar.exclusive, Some(keybind));
+        let (sent, _) = h.done(old);
+        assert_eq!(sent, [Sent::Open(h.id())]);
+        assert_eq!(h.bar.exclusive, Some(keybind));
+
+        // Dropped before it was ever sent, it gives the keyboard straight back.
+        h.toggle(A);
+        let _ = h.bar.toggle_popup(keybind, B, false);
+        h.step(Message::CursorLeft);
+        h.step(Message::ClosePopup);
+        assert_eq!((h.bar.popup.is_none(), h.bar.exclusive), (true, None));
     }
 
     #[tokio::test]

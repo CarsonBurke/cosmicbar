@@ -14,6 +14,7 @@
 //! draw no title, so [`Projector`] keeps what was last sent and passes an event
 //! on only when what it carries for the bar differs.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow};
 use cosmic::app::Task;
 use cosmic::iced::futures::{SinkExt, Stream};
+use cosmic::iced::keyboard::{Key, Modifiers, key::Named};
 use cosmic::iced::{Alignment, Length, Subscription};
 use cosmic::widget;
 use cosmic::{Apply, Element};
@@ -30,6 +32,7 @@ use niri_ipc::socket::Socket;
 use niri_ipc::{Action, Event as NiriEvent, Request, Window, WindowLayout, Workspace};
 
 use crate::bar::Message;
+use crate::focus::Keyed;
 use crate::modules::{Ctx, ModuleEvent};
 use crate::popup::{self, Card, Chip};
 
@@ -625,7 +628,8 @@ impl Model {
 
     /// Every window on this output grouped by workspace, as a popup card: the
     /// switcher waybar could not draw. `on` turns a row's verb into the
-    /// module's message, so each module's failures come back to it.
+    /// module's message, so each module's failures come back to it, and
+    /// `filter` narrows it to what has been typed.
     ///
     /// The list has no upper bound, so it is the card's one scrolling block,
     /// headings and all.
@@ -633,18 +637,30 @@ impl Model {
         &'a self,
         ctx: &Ctx,
         on: fn(Verb) -> Message,
+        filter: &'a Filter,
         failure: Option<(&'static str, &'a str)>,
     ) -> Element<'a, Message> {
         let palette = ctx.palette;
         let icon_size = list_icon_size(ctx);
         let mut list = popup::column();
         let mut total = 0usize;
+        let mut shown = 0usize;
+        filter.first.set(None);
 
         for space in self.spaces(ctx.output.as_deref()) {
-            if space.windows.is_empty() {
-                continue;
-            }
             total += space.windows.len();
+            let mut windows = space
+                .windows
+                .iter()
+                .filter_map(|id| self.window(*id))
+                .filter(|win| filter.matches(win))
+                .peekable();
+            let Some(first) = windows.peek() else {
+                continue;
+            };
+            if filter.first.get().is_none() {
+                filter.first.set(Some(first.id));
+            }
             // A heading is a row like any other because clicking it switches to
             // that workspace.
             let heading = popup::section(&*space.heading, ctx);
@@ -658,7 +674,8 @@ impl Model {
                 Some(on(Verb::FocusWorkspace(space.id))),
             ));
 
-            for win in space.windows.iter().filter_map(|id| self.window(*id)) {
+            for win in windows {
+                shown += 1;
                 let mut lines = popup::lines().push(popup::item(
                     popup::elide(win.title(), LIST_TITLE_LIMIT),
                     ctx,
@@ -690,20 +707,22 @@ impl Model {
             }
         }
 
-        let mut card = Card::new().block(popup::split(
-            popup::title(
-                match total {
-                    1 => "1 window".to_owned(),
-                    total => format!("{total} windows"),
-                },
-                ctx,
-            ),
-            [],
-        ));
-        if total > 0 {
+        filter.listed.set(total > 0);
+        let count = match (filter.query().is_empty(), total) {
+            (true, 1) => "1 window".to_owned(),
+            (true, total) => format!("{total} windows"),
+            (false, 1) => format!("{shown} of 1 window"),
+            (false, total) => format!("{shown} of {total} windows"),
+        };
+        let mut card = Card::new()
+            .block(popup::split(popup::title(count, ctx), []))
+            // Typing goes here whatever has focus; the field says so.
+            .maybe((total > 0).then(|| popup::field(filter.query(), "type to filter", ctx)));
+        if shown > 0 {
             card = card.list(list);
         }
-        card.maybe((total == 0).then(|| popup::detail("no windows on this output", ctx)))
+        card.maybe((total > 0 && shown == 0).then(|| popup::detail("no window matches", ctx)))
+            .maybe((total == 0).then(|| popup::detail("no windows on this output", ctx)))
             .maybe((!self.connected).then(|| {
                 popup::lines()
                     .push(
@@ -723,6 +742,131 @@ impl Model {
             }))
             .build()
     }
+}
+
+/// What has been typed into the window list to narrow it: the windows whose
+/// title or app id contain it, ignoring case. Workspaces with no window left
+/// drop out with their heading.
+///
+/// The keys reach the bar's layer surface, not the popup (see
+/// `popup::field`); the list's module claims [`Claims::text`] so the bar hands
+/// them here first (see [`crate::focus`]). While the query is empty, only text
+/// is taken and the list navigates like any popup. Once it holds text, Esc
+/// clears it and Enter presses the focused row, or focuses the first window
+/// shown if no row is focused, as a launcher would. Each edit takes the focus
+/// off whatever row it was on, since that row may now be another window.
+///
+/// [`Claims::text`]: crate::focus::Claims::text
+#[derive(Debug, Default)]
+pub struct Filter {
+    query: String,
+    /// `query` trimmed and lowercased, once per key rather than once per
+    /// frame.
+    folded: String,
+    /// What the list last showed, recorded as it is built: the windows it
+    /// shows depend on the output its popup is on, which only the view knows.
+    /// The first window, for Enter, and whether there were any to filter.
+    first: Cell<Option<u64>>,
+    listed: Cell<bool>,
+}
+
+impl Filter {
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn clear(&mut self) {
+        self.query.clear();
+        self.folded.clear();
+    }
+
+    /// Whether the list reads typing: always, while it is open.
+    pub fn claims(&self) -> crate::focus::Claims {
+        crate::focus::Claims {
+            text: true,
+            ..Default::default()
+        }
+    }
+
+    /// Take `key` if it edits the query. `pick` is the module's message for
+    /// Enter with nothing focused; see [`Filter::picked`].
+    pub fn key(
+        &mut self,
+        key: &Key,
+        modifiers: Modifiers,
+        text: Option<&str>,
+        pick: Message,
+    ) -> Keyed {
+        let filtering = !self.query.is_empty();
+        match key {
+            Key::Named(Named::Escape) if filtering => self.query.clear(),
+            Key::Named(Named::Enter) if filtering => return Keyed::Otherwise(pick),
+            Key::Named(Named::Backspace) if filtering => match modifiers.control() {
+                true => {
+                    let kept = self
+                        .query
+                        .trim_end()
+                        .rfind(' ')
+                        .map_or(0, |space| space + 1);
+                    self.query.truncate(kept);
+                }
+                false => {
+                    self.query.pop();
+                }
+            },
+            // Nothing to filter, and no field to show the text in.
+            Key::Character(_) if self.listed.get() => {
+                let text = text.unwrap_or_default();
+                // Space on an empty filter presses the focused row instead.
+                let text = match filtering {
+                    true => text,
+                    false => text.trim_start(),
+                };
+                let before = self.query.len();
+                self.query.extend(text.chars().filter(|c| !c.is_control()));
+                if self.query.len() == before {
+                    return Keyed::Pass;
+                }
+            }
+            _ => return Keyed::Pass,
+        }
+        // Folded char by char, as `contains_folded` folds the titles: a
+        // string-wide `to_lowercase` treats a word-final sigma differently.
+        // Trimmed, so the space before the next word does not empty the list
+        // while that word is still to come.
+        self.folded = self
+            .query
+            .trim()
+            .chars()
+            .flat_map(char::to_lowercase)
+            .collect();
+        Keyed::Taken
+    }
+
+    /// The window Enter takes when no row is focused: the first one shown,
+    /// while there is a filter. Read when the message arrives, by which time
+    /// the list has been rebuilt for every key before it.
+    pub fn picked(&self) -> Option<u64> {
+        self.first.get().filter(|_| !self.query.is_empty())
+    }
+
+    fn matches(&self, win: &Win) -> bool {
+        self.folded.is_empty()
+            || contains_folded(win.title(), &self.folded)
+            || win
+                .app_id
+                .as_deref()
+                .is_some_and(|app_id| contains_folded(app_id, &self.folded))
+    }
+}
+
+/// Whether `haystack`, lowercased, contains `needle`, which already is. Walks
+/// the string in place: the list is filtered on every frame it is drawn.
+fn contains_folded(haystack: &str, needle: &str) -> bool {
+    haystack.char_indices().any(|(at, _)| {
+        let mut folded = haystack[at..].chars().flat_map(char::to_lowercase);
+        needle.chars().all(|c| folded.next() == Some(c))
+    })
 }
 
 /// What a row of the window list asks for.
@@ -1035,6 +1179,81 @@ fn event_message(event: Event) -> Message {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn the_filter_takes_text_and_only_takes_keys_it_needs_while_it_has_some() {
+        let pick = || Message::CursorLeft;
+        let none = Modifiers::empty();
+        let named = Key::Named;
+        let mut filter = Filter::default();
+        let typed = |filter: &mut Filter, text: &str| {
+            let key = Key::Character(text.into());
+            filter.key(&key, none, Some(text), pick())
+        };
+        // No windows listed: nothing to filter.
+        assert!(matches!(typed(&mut filter, "a"), Keyed::Pass));
+        filter.listed.set(true);
+        // Space on an empty filter presses the focused row.
+        assert!(matches!(typed(&mut filter, " "), Keyed::Pass));
+        // So do Esc, Enter and Backspace: nothing to clear, pick or erase.
+        for key in [Named::Escape, Named::Enter, Named::Backspace] {
+            assert!(matches!(
+                filter.key(&named(key), none, None, pick()),
+                Keyed::Pass
+            ));
+        }
+        assert!(matches!(typed(&mut filter, "Fire"), Keyed::Taken));
+        assert!(matches!(typed(&mut filter, " "), Keyed::Taken));
+        typed(&mut filter, "fox");
+        assert_eq!(filter.query(), "Fire fox");
+
+        let win = |title: &str, app_id: &str| Win {
+            id: 1,
+            title: Some(title.into()),
+            app_id: Some(app_id.into()),
+            workspace: None,
+            focused: false,
+            urgent: false,
+            slot: FLOATING,
+        };
+        assert!(filter.matches(&win("Mozilla FIRE FOX", "x")));
+        assert!(!filter.matches(&win("firefox", "x")));
+        filter.key(&named(Named::Backspace), Modifiers::CTRL, None, pick());
+        assert_eq!(filter.query(), "Fire ");
+        // The trailing space waits for the next word rather than emptying it.
+        assert!(filter.matches(&win("kitty", "org.firefox")));
+        filter.key(&named(Named::Backspace), none, None, pick());
+        filter.key(&named(Named::Backspace), none, None, pick());
+        assert_eq!(filter.query(), "Fir");
+
+        // Enter is the focused row's first, and the first window's otherwise.
+        assert!(matches!(
+            filter.key(&named(Named::Enter), none, None, pick()),
+            Keyed::Otherwise(Message::CursorLeft)
+        ));
+        filter.first.set(Some(7));
+        assert_eq!(filter.picked(), Some(7));
+        assert!(matches!(
+            filter.key(&named(Named::Escape), none, None, pick()),
+            Keyed::Taken
+        ));
+        assert_eq!((filter.query(), filter.picked()), ("", None));
+        assert!(filter.matches(&win("anything", "x")));
+    }
+
+    #[test]
+    fn folded_search_matches_across_case_and_unicode() {
+        assert!(contains_folded("Straße – ÉTÉ", "été"));
+        assert!(contains_folded("abc", ""));
+        assert!(!contains_folded("ab", "abc"));
+        assert!(contains_folded("xxABab", "abab"));
+        // Folded a char at a time on both sides, so a final sigma matches.
+        let mut filter = Filter::default();
+        filter.listed.set(true);
+        let key = Key::Character("ΟΔΟΣ".into());
+        filter.key(&key, Modifiers::empty(), Some("ΟΔΟΣ"), Message::CursorLeft);
+        assert!(contains_folded("ΟΔΟΣ", &filter.folded));
+    }
 
     pub fn window(id: u64, workspace: u64, column: usize) -> Window {
         Window {

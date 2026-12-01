@@ -10,6 +10,7 @@ mod confirm;
 mod control;
 mod extension;
 mod fill;
+mod focus;
 mod glyph;
 mod hairline;
 mod history;

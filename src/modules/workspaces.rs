@@ -16,11 +16,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cosmic::app::Task;
+use cosmic::iced::keyboard::{Key, Modifiers};
 use cosmic::iced::{Alignment, Background, Border, Color, Shadow, Subscription, mouse};
 use cosmic::widget;
 use cosmic::{Apply, Element};
 
 use crate::bar::Message;
+use crate::focus::Keyed;
 use crate::modules::niri::{self, Model, Needs, Space, Verb, Win};
 use crate::modules::taskbar::{self, STRIP_SHARE, Source};
 use crate::modules::{Ctx, ModuleEvent};
@@ -91,6 +93,8 @@ pub enum Event {
     /// Result of an action. With dots there is no popup to show a refusal, so
     /// it goes to the taskbar's; with capsules, the window list shows it.
     Acted(Source, Result<(), String>),
+    /// Enter on a filtered list with no row focused: the first window shown.
+    Pick,
     /// The window list closed.
     Dismissed,
 }
@@ -112,6 +116,8 @@ pub struct State {
     failure: Option<(Source, String)>,
     /// Rate limit for pointer scrolling, see [`SCROLL_INTERVAL`].
     last_cycle: Option<Instant>,
+    /// What has been typed into the window list.
+    filter: niri::Filter,
 }
 
 impl State {
@@ -120,6 +126,17 @@ impl State {
     /// because the stream already carries everything the window list shows.
     pub fn subscription(&self, _open: bool) -> Subscription<Message> {
         niri::subscription(self.needs)
+    }
+
+    /// The window list reads typing, for its filter.
+    pub fn claims(&self) -> crate::focus::Claims {
+        self.filter.claims()
+    }
+
+    /// A key for the window list's filter; see [`niri::Filter`].
+    pub fn key(&mut self, key: &Key, modifiers: Modifiers, text: Option<&str>) -> Keyed {
+        self.filter
+            .key(key, modifiers, text, event_message(Event::Pick))
     }
 
     /// The config's say, from `Modules::configure`. Icons are only resolved
@@ -187,7 +204,18 @@ impl State {
                     )));
                 }
             }
-            Event::Dismissed => self.failure = None,
+            Event::Pick => {
+                if let Some(id) = self.filter.picked() {
+                    return self.update(Event::Act {
+                        verb: Verb::FocusWindow(id),
+                        from_popup: true,
+                    });
+                }
+            }
+            Event::Dismissed => {
+                self.failure = None;
+                self.filter.clear();
+            }
         }
         Task::none()
     }
@@ -462,6 +490,7 @@ impl State {
                         from_popup: true,
                     })
                 },
+                &self.filter,
                 self.failure
                     .as_ref()
                     .map(|(source, error)| (source.what(), error.as_str())),

@@ -494,6 +494,41 @@ impl Modules {
         }
     }
 
+    /// Keys `id`'s popup takes for itself while it is open, ahead of the
+    /// popup's own keyboard navigation; see [`crate::focus`]. Only modules
+    /// that read keys of their own are listed.
+    pub fn claims(&self, id: ModuleId) -> crate::focus::Claims {
+        match id {
+            ModuleId::Power => self.power.claims(),
+            ModuleId::Notifications => self.notifications.claims(),
+            ModuleId::Brightness => self.brightness.claims(),
+            ModuleId::Taskbar => self.taskbar.claims(),
+            ModuleId::Workspaces => self.workspaces.claims(),
+            ModuleId::Extension(index) => self
+                .extensions
+                .get(&index)
+                .map(extension::State::claims)
+                .unwrap_or_default(),
+            _ => crate::focus::Claims::default(),
+        }
+    }
+
+    /// A key for `id`'s open popup, offered to its module first when the
+    /// module claims [`crate::focus::Claims::text`].
+    pub fn key(
+        &mut self,
+        id: ModuleId,
+        key: &cosmic::iced::keyboard::Key,
+        modifiers: cosmic::iced::keyboard::Modifiers,
+        text: Option<&str>,
+    ) -> crate::focus::Keyed {
+        match id {
+            ModuleId::Taskbar => self.taskbar.key(key, modifiers, text),
+            ModuleId::Workspaces => self.workspaces.key(key, modifiers, text),
+            _ => crate::focus::Keyed::Pass,
+        }
+    }
+
     /// Right-click actions. Cross-module policy, so it lives with the registry
     /// rather than in nineteen module files: a right-click does the module's one
     /// obvious verb without opening anything, mirroring the `on-click-right`

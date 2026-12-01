@@ -553,6 +553,17 @@ impl State {
         !self.displays.is_empty()
     }
 
+    /// The mode editor reads Esc, Enter and Space itself (see [`keys`]), so
+    /// none of them may also close the popup or press a control.
+    pub fn claims(&self) -> crate::focus::Claims {
+        let editing = self.editor.is_some();
+        crate::focus::Claims {
+            escape: editing,
+            typing: editing,
+            ..Default::default()
+        }
+    }
+
     pub fn popup(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         if self.displays.is_empty() {
             return None;

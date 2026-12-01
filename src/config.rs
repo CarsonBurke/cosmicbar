@@ -581,6 +581,41 @@ mod tests {
         assert_eq!(config.group(system).unwrap().layout, GroupLayout::Tabs);
     }
 
+    /// The layout of a field report where a grouped gpu read "off" and the mlq
+    /// cell was missing. Both came from the machine, not the groups: the dGPU
+    /// had runtime-suspended and mlq's queue had drained, and the ungrouped
+    /// layout drew the same. This pins down that groups gate neither the
+    /// samplers of their members nor an extension placed beside them.
+    #[test]
+    fn groups_gate_neither_their_members_samplers_nor_a_neighbouring_extension() {
+        let config = Config::from_toml(
+            r#"
+            center = ["group:system", "workspaces", "date", "time"]
+            right = ["extension:mlq", "mpris", "group:status", "battery", "power"]
+            [groups.status]
+            members = ["network", "bluetooth", "volume", "brightness", "idle_inhibitor", "updates"]
+            [groups.system]
+            members = ["cpu", "memory", "gpu"]
+            [[extensions]]
+            name = "mlq"
+            command = ["mlq-cell"]
+            "#,
+        )
+        .unwrap();
+        let mlq = ModuleId::extension("mlq");
+        for member in [ModuleId::Cpu, ModuleId::Memory, ModuleId::Gpu] {
+            assert!(config.wants(member), "{member:?} is not sampled");
+        }
+        assert!(config.wants(mlq));
+        assert_eq!(config.group_of(mlq), None);
+        let mut modules = crate::modules::Modules::default();
+        modules.sync_extensions(&config);
+        let ModuleId::Extension(index) = mlq else {
+            unreachable!()
+        };
+        assert!(modules.extensions.contains_key(&index));
+    }
+
     #[test]
     fn groups_do_not_nest_or_hold_the_overflow_cell() {
         for member in ["group:other", "overflow"] {

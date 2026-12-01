@@ -52,7 +52,7 @@ freedesktop-icons = { git = "https://github.com/pop-os/freedesktop-icons", packa
 # windows an update left unchanged, and honouring `Application::Executor`).
 [dependencies.libcosmic]
 git = "https://github.com/CarsonBurke/libcosmic"
-rev = "e7c2d630237c35842f26a8d069e65328cddc6dec"
+rev = "e05de2344471adc51a07124bf1322c92ac722494"
 default-features = false
 features = ["autosize", "multi-window", "tokio", "wayland", "winit"]
 

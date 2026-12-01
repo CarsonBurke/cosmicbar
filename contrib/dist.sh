@@ -17,15 +17,16 @@ set -eu
 export CARGO_TARGET_DIR=target/dist
 cargo build --release --locked --bins
 
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
-name=cosmicbar-$version-x86_64-linux-gnu
-stage=$CARGO_TARGET_DIR/$name
+# No version in the name, so releases/latest/download/<name> always works; the
+# release's tag and `cosmicbar --version` say which one it is.
+name=cosmicbar-x86_64-linux-gnu
+stage=$CARGO_TARGET_DIR/package/cosmicbar
 rm -rf "$stage"
 mkdir -p "$stage"
 cp "$CARGO_TARGET_DIR"/release/cosmicbar \
     "$CARGO_TARGET_DIR"/release/cosmicbar-calendar \
     "$CARGO_TARGET_DIR"/release/cosmicbar-mlq \
     contrib/cosmicbar.service contrib/niri.kdl LICENSE README.md "$stage"/
-tar -C "$CARGO_TARGET_DIR" -czf "$CARGO_TARGET_DIR/$name.tar.gz" "$name"
+tar -C "$CARGO_TARGET_DIR/package" -czf "$CARGO_TARGET_DIR/$name.tar.gz" cosmicbar
 (cd "$CARGO_TARGET_DIR" && sha256sum "$name.tar.gz" >"$name.tar.gz.sha256")
 echo "$CARGO_TARGET_DIR/$name.tar.gz"

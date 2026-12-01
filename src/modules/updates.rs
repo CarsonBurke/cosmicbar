@@ -575,16 +575,30 @@ mod tests {
         aur_status: i32,
         helper: Option<&str>,
     ) -> std::process::Output {
-        // Shell functions intercept every real command: this exercises the exact
-        // generated shell without privileges, package changes, or notifications.
-        let mocks = format!(
-            "sudo() {{ printf 'repo\\n'; return {repo_status}; }}; \
-             paru() {{ printf 'aur\\n'; return {aur_status}; }}; \
-             notify-send() {{ printf 'notification:%s\\n' \"$*\"; }}; "
-        );
+        // Stubs first on PATH intercept every real command: this exercises the
+        // exact generated shell without privileges, package changes or
+        // notifications. Executables rather than shell functions, because
+        // `notify-send` is no function name a POSIX sh (dash) accepts.
+        use std::os::unix::fs::PermissionsExt;
+        let stubs = tempfile::tempdir().unwrap();
+        for (name, body) in [
+            ("sudo", format!("printf 'repo\\n'; exit {repo_status}")),
+            ("paru", format!("printf 'aur\\n'; exit {aur_status}")),
+            ("notify-send", "printf 'notification:%s\\n' \"$*\"".to_owned()),
+        ] {
+            let path = stubs.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths(
+            std::iter::once(stubs.path().to_owned())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+        )
+        .unwrap();
         std::process::Command::new("sh")
             .arg("-c")
-            .arg(mocks + &upgrade_script(helper))
+            .arg(upgrade_script(helper))
+            .env("PATH", path)
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap()

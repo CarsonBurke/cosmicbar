@@ -1,0 +1,31 @@
+name: release
+
+# A pushed version tag builds the tarball and attaches it to a draft release,
+# which is published by hand once the notes are written and the binary tried.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    # The image sets the floor the binaries need (glibc 2.39, libecal-2.0.so.3);
+    # see contrib/dist.sh.
+    container: debian:trixie
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          test "v$version" = "$GITHUB_REF_NAME"
+      - run: contrib/dist.sh
+      - uses: softprops/action-gh-release@v3
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            target/dist/*.tar.gz
+            target/dist/*.tar.gz.sha256

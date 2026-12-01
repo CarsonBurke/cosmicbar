@@ -5,14 +5,14 @@
 // launched only to provide `org.kde.StatusNotifierWatcher` for waybar can go.
 
 // niri spawns through the session's PATH; use the absolute path
-// ("/home/you/.cargo/bin/cosmicbar") if ~/.cargo/bin is not in it.
+// ("/home/you/.local/bin/cosmicbar") if the binary's directory is not in it.
 spawn-at-startup "cosmicbar"
 
 // Popups can be opened from a keybind, which waybar could not do at all
 // (`pkill -SIGRTMIN+N` only refreshed a module). One socket per Wayland
 // display, so this works unchanged in a nested session.
 binds {
-    Mod+Shift+C { spawn "cosmicbar" "toggle" "extension:mlq"; }
+    Mod+Shift+S { spawn "cosmicbar" "toggle" "group:status"; }
     Mod+Shift+D { spawn "cosmicbar" "toggle" "date"; }
     Mod+Shift+P { spawn "cosmicbar" "toggle" "power"; }
     Mod+Shift+N { spawn "cosmicbar" "toggle" "notifications"; }

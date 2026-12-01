@@ -909,12 +909,22 @@ impl Bar {
             true => ModuleId::Overflow,
             false => module,
         };
-        self.tracker.get(&(parent, cell)).unwrap_or(Rectangle {
-            x: 0.0,
-            y: 0.0,
-            width: 1.0,
-            height: self.config.height as f32,
-        })
+        // A group has no cell of its own, only its members': asked for by
+        // name (`cosmicbar toggle group:status`), it opens under the first.
+        self.tracker
+            .get(&(parent, cell))
+            .or_else(|| {
+                self.config
+                    .members(cell)
+                    .iter()
+                    .find_map(|&member| self.tracker.get(&(parent, member)))
+            })
+            .unwrap_or(Rectangle {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: self.config.height as f32,
+            })
     }
 
     /// Open `cell`'s popup on `parent`, or close it if it is open. A group's
@@ -922,6 +932,13 @@ impl Bar {
     /// again it closes it, and another member of the same group only moves
     /// what is expanded.
     fn toggle_popup(&mut self, parent: SurfaceId, cell: ModuleId, grab: bool) -> Task<Message> {
+        // Every config declares the shipped groups, placed or not; a popup for
+        // one that is not on the bar would anchor to nothing and show modules
+        // the bar does not run.
+        if matches!(cell, ModuleId::Group(_)) && !self.config.wants(cell) {
+            log::debug!("{} is not placed; no popup", cell.name());
+            return Task::none();
+        }
         let (module, asked) = match self.config.group_of(cell) {
             Some(group) => (group, Some(cell)),
             None => (cell, None),
@@ -1824,6 +1841,13 @@ mod tests {
         let id = h.id();
         assert_eq!((h.module(), h.expanded()), (Some(pair), Some(A)));
         assert_eq!(h.toggle(pair), (vec![Sent::Destroy(id)], true));
+    }
+
+    #[tokio::test]
+    async fn a_shipped_group_that_is_not_placed_opens_nothing() {
+        let (mut h, _) = grouped();
+        assert_eq!(h.toggle(ModuleId::group("status")), (vec![], false));
+        assert_eq!(h.module(), None);
     }
 
     #[tokio::test]

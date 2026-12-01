@@ -553,6 +553,17 @@ impl State {
         !self.displays.is_empty()
     }
 
+    /// The mode editor reads Esc, Enter and Space itself (see [`keys`]), so
+    /// none of them may also close the popup or press a control.
+    pub fn claims(&self) -> crate::focus::Claims {
+        let editing = self.editor.is_some();
+        crate::focus::Claims {
+            escape: editing,
+            typing: editing,
+            ..Default::default()
+        }
+    }
+
     pub fn popup(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         if self.displays.is_empty() {
             return None;
@@ -1260,9 +1271,10 @@ async fn ddc_set(bus: u32, value: u32) -> anyhow::Result<()> {
 /// DDC/CI implementation available here; it is never run from a view, and a
 /// hung i2c transaction is bounded by [`DDC_TIMEOUT`].
 async fn ddcutil(args: &[&str]) -> anyhow::Result<String> {
+    let mut command = tokio::process::Command::new("ddcutil");
     let output = tokio::time::timeout(
         DDC_TIMEOUT,
-        tokio::process::Command::new("ddcutil")
+        crate::session::die_with_bar(&mut command)
             .args(args)
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)

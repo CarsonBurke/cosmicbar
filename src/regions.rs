@@ -573,6 +573,7 @@ mod tests {
                         id,
                         island: Island::Start,
                         priority,
+                        trailing: false,
                     })
                     .unwrap();
                 let probe = fold.probe(slot, button(cell, Message::ClosePopup));
@@ -587,6 +588,7 @@ mod tests {
                     id: ModuleId::Overflow,
                     island: Island::Start,
                     priority: u8::MAX,
+                    trailing: false,
                 })
                 .unwrap();
             let overflow = fold.probe(slot, button(20.0, Message::ClosePopup));

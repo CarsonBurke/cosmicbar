@@ -3,6 +3,12 @@
 //! A subscription reads daemon snapshots, a separate worker serializes mutations,
 //! and stdin never waits for either. Only the main thread owns drawing state and
 //! stdout, so an older frame cannot race a newer one onto the bar.
+//!
+//! It speaks protocol 2: cancel is a button the bar confirms inline, so a press
+//! that reaches this program is already a decision. Per-job cpu and VRAM come
+//! from [`usage`], which runs only while the popup is open with a job running.
+
+mod usage;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
@@ -37,11 +43,9 @@ const ROW_NAME_LIMIT: usize = 44;
 const REF_NAME_LIMIT: usize = 28;
 const REASON_LIMIT: usize = 48;
 const MIN_TICK_MS: i64 = 50;
-/// How long a cancel stays armed for the press that confirms it.
-const ARM_WINDOW: Duration = Duration::from_secs(4);
-/// A confirm sooner than this after arming is the same double-click that
-/// armed it, not a second decision, and leaves the cancel armed.
-const CONFIRM_DELAY: Duration = Duration::from_millis(400);
+/// A second press of the same button sooner than this is the other half of a
+/// double click, not a second request.
+const REPEAT_WINDOW: Duration = Duration::from_millis(400);
 /// Finished jobs the popup keeps, newest first, and how far back it looks.
 const RECENT: usize = 3;
 const RECENT_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
@@ -193,6 +197,16 @@ fn duration(ms: i64) -> String {
         // A time limit is set in whole hours more often than not.
         (hours, 0) => format!("{hours}h"),
         (hours, minutes) => format!("{hours}h{minutes:02}m"),
+    }
+}
+
+/// Bytes in the bar's own units: `12.7G`, and `640M` under a gibibyte.
+fn size(bytes: u64) -> String {
+    const GIB: f64 = (1u64 << 30) as f64;
+    let gib = bytes as f64 / GIB;
+    match gib < 1.0 {
+        true => format!("{}M", bytes >> 20),
+        false => format!("{gib:.1}G"),
     }
 }
 
@@ -370,12 +384,11 @@ struct Extension {
     error: Option<String>,
     popup_open: bool,
     started: HashMap<i64, i64>,
-    /// The job whose cancel was pressed once, and when. The second press within
-    /// [`ARM_WINDOW`] cancels it: a training run is one misclick from gone.
-    armed: Option<(i64, Instant)>,
     /// The last button sent to the daemon, and when: a double-click on a
     /// release or retry must not send it twice and report the second's error.
     pressed: Option<(String, Instant)>,
+    /// What each running job is using, while the popup is open.
+    usage: HashMap<i64, usage::Usage>,
     last: String,
 }
 
@@ -400,61 +413,49 @@ impl Extension {
         self.started.retain(|id, _| ids.contains(id));
     }
 
-    fn is_armed(&self, job: i64) -> bool {
-        self.armed
-            .is_some_and(|(armed, at)| armed == job && at.elapsed() < ARM_WINDOW)
-    }
-
-    /// A popup button. A cancel only arms on its first press; everything else,
-    /// and a cancel's second press, is for the daemon.
+    /// A popup button. Cancel arrives here already confirmed by the bar; what
+    /// is left to catch is the second click of a double click on a verb with
+    /// no confirmation, such as release or retry.
     fn press(&mut self, action: String) -> Option<String> {
-        let cancel = action
-            .strip_prefix("cancel:")
-            .and_then(|job| job.trim().parse::<i64>().ok());
-        match cancel {
-            Some(job) if !self.is_armed(job) => {
-                self.armed = Some((job, Instant::now()));
-                None
-            }
-            Some(_)
-                if self
-                    .armed
-                    .is_some_and(|(_, at)| at.elapsed() < CONFIRM_DELAY) =>
-            {
-                None
-            }
-            _ if self
-                .pressed
-                .as_ref()
-                .is_some_and(|(last, at)| *last == action && at.elapsed() < CONFIRM_DELAY) =>
-            {
-                None
-            }
-            _ => {
-                self.armed = None;
-                self.pressed = Some((action.clone(), Instant::now()));
-                Some(action)
-            }
+        if self
+            .pressed
+            .as_ref()
+            .is_some_and(|(last, at)| *last == action && at.elapsed() < REPEAT_WINDOW)
+        {
+            return None;
         }
+        self.pressed = Some((action.clone(), Instant::now()));
+        Some(action)
     }
 
-    /// Forget an arm that has run out, so the button settles back and the
-    /// cadence stops waking for it.
-    fn expire(&mut self) {
-        if self.armed.is_some_and(|(_, at)| at.elapsed() >= ARM_WINDOW) {
-            self.armed = None;
-        }
-    }
-
-    fn cancel(&self, job: &Value) -> Value {
+    /// A job's cancel: a quiet glyph down the list, which the bar turns into
+    /// the shared inline confirmation on its first press. A training run is one
+    /// misclick from gone, so the question says what the press would cost.
+    fn cancel(&self, job: &Value, now: i64) -> Value {
         let id = format!("cancel:{}", job_id(job));
         if job["cancelRequested"].as_bool().unwrap_or(false) {
-            json!({"id": id, "glyph": ICON_CANCEL, "enabled": false})
-        } else if self.is_armed(job_id(job)) {
-            json!({"id": id, "label": "cancel?", "danger": true})
-        } else {
-            json!({"id": id, "glyph": ICON_CANCEL})
+            return json!({"id": id, "glyph": ICON_CANCEL, "enabled": false});
         }
+        let (detail, verb) = match job["state"].as_str() {
+            Some("running" | "starting") => (
+                format!("Stops the run {} in.", duration(self.elapsed_ms(job, now))),
+                "cancel run",
+            ),
+            Some("needs_attention") => (
+                "mlqd lost contact with it; the command may still be running.".to_owned(),
+                "cancel job",
+            ),
+            _ => ("Takes it out of the queue.".to_owned(), "cancel job"),
+        };
+        json!({
+            "id": id,
+            "glyph": ICON_CANCEL,
+            "confirm": {
+                "title": format!("Cancel {}?", elide(name(job), REF_NAME_LIMIT)),
+                "detail": detail,
+                "verb": verb,
+            },
+        })
     }
 
     fn cell(&self, status: &Value, now: i64) -> Value {
@@ -539,6 +540,12 @@ impl Extension {
                 None if leases == 0 => "all slots free".to_owned(),
                 None => format!("{leases} slots busy"),
             };
+            // What the queue holds of the GPUs, once the sampler has looked.
+            let vram: u64 = self.usage.values().filter_map(|usage| usage.vram).sum();
+            let slots = match vram {
+                0 => slots,
+                vram => format!("{slots} · jobs hold {} vram", size(vram)),
+            };
             (slots, "muted")
         };
         let (action, label) = match paused {
@@ -569,6 +576,14 @@ impl Extension {
             detail.push_str(" · cancelling");
         }
         detail.push_str(&format!(" · #{}", job_id(job)));
+        if let Some(usage) = self.usage.get(&job_id(job)) {
+            if let Some(vram) = usage.vram {
+                detail.push_str(&format!(" · {} vram", size(vram)));
+            }
+            if let Some(cpu) = usage.cpu {
+                detail.push_str(&format!(" · {cpu:.0}% cpu"));
+            }
+        }
         let progress = limit.map(|limit| {
             let share = elapsed as f64 / limit as f64;
             json!({
@@ -580,11 +595,11 @@ impl Extension {
             elide(name(job), ROW_NAME_LIMIT),
             detail,
             progress,
-            Some(self.cancel(job)),
+            Some(self.cancel(job, now)),
         )
     }
 
-    fn waiting_row(&self, job: &Value, wait: &Wait) -> Value {
+    fn waiting_row(&self, job: &Value, wait: &Wait, now: i64) -> Value {
         let mut detail = Vec::new();
         if job["cancelRequested"].as_bool().unwrap_or(false) {
             // What it was waiting for stopped mattering when it was cancelled.
@@ -603,7 +618,7 @@ impl Extension {
             Standing::Held => {
                 json!({"id": format!("release:{}", job_id(job)), "glyph": ICON_RELEASE})
             }
-            _ => self.cancel(job),
+            _ => self.cancel(job, now),
         };
         row(
             elide(name(job), ROW_NAME_LIMIT),
@@ -691,7 +706,7 @@ impl Extension {
                     elide(name(job), ROW_NAME_LIMIT),
                     format!("may still be running · mlq recover · #{}", job_id(job)),
                     None,
-                    Some(self.cancel(job)),
+                    Some(self.cancel(job, now)),
                 );
                 // The one detail line that is a problem rather than a status.
                 item["row"]["lines"][1]["color"] = json!("peach");
@@ -705,7 +720,11 @@ impl Extension {
         for (label, group) in [("up next", upcoming), ("held", held)] {
             if !group.is_empty() {
                 popup.push(json!({"section": label}));
-                popup.extend(group.iter().map(|(wait, job)| self.waiting_row(job, wait)));
+                popup.extend(
+                    group
+                        .iter()
+                        .map(|(wait, job)| self.waiting_row(job, wait, now)),
+                );
             }
         }
         if !finished.is_empty() {
@@ -729,6 +748,13 @@ impl Extension {
     }
 
     fn emit(&mut self, stdout: &mut impl Write) -> io::Result<()> {
+        // `last` is empty only before the first frame.
+        if self.last.is_empty() {
+            // Protocol 2 before any frame: the bar reads this program's cancel
+            // confirmations only once it has said so. The bar's answer needs
+            // no reading; this program ships with the bar it speaks to.
+            stdout.write_all(b"{\"hello\":{\"protocol\":2}}\n")?;
+        }
         let frame = self.frame().to_string();
         if frame != self.last {
             stdout.write_all(frame.as_bytes())?;
@@ -740,9 +766,9 @@ impl Extension {
     }
 
     /// When the next frame is due on its own: an elapsed time about to change
-    /// its last digit, or an armed cancel about to settle back.
+    /// its last digit.
     fn cadence(&self) -> Option<Duration> {
-        let clock = self.status.as_ref().and_then(|status| {
+        self.status.as_ref().and_then(|status| {
             let now = now_ms();
             let until_change = |elapsed: i64| {
                 let step = if elapsed < 60_000 { 1000 } else { 60_000 };
@@ -755,11 +781,17 @@ impl Extension {
                 until_change(elapsed.max()?)
             };
             Some(Duration::from_millis(wait.max(MIN_TICK_MS) as u64))
-        });
-        let disarm = self
-            .armed
-            .map(|(_, at)| ARM_WINDOW.saturating_sub(at.elapsed()));
-        clock.into_iter().chain(disarm).min()
+        })
+    }
+
+    /// Whether per-job usage is worth sampling: someone is looking at the
+    /// running rows it would be drawn on.
+    fn wants_usage(&self) -> bool {
+        self.popup_open
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|status| running(status).next().is_some())
     }
 }
 
@@ -769,6 +801,7 @@ enum Event {
     Popup(bool),
     Press(String),
     ActionResult(Option<String>),
+    Usage(HashMap<i64, usage::Usage>),
 }
 
 async fn subscription(events: Sender<Event>) {
@@ -859,12 +892,25 @@ async fn main() -> Result<()> {
     });
     let input_events = events.clone();
     thread::spawn(move || commands(input_events));
+    let (sampling, want) = std::sync::mpsc::channel();
+    let usage_events = events.clone();
+    thread::spawn(move || usage::run(want, |usage| usage_events.send(Event::Usage(usage)).is_ok()));
     tokio::spawn(subscription(events));
 
-    let mut extension = Extension::default();
     let mut stdout = io::stdout().lock();
+    let mut extension = Extension::default();
+    let mut sampled = false;
     loop {
-        extension.expire();
+        let wanted = extension.wants_usage();
+        if wanted != sampled {
+            sampled = wanted;
+            // The sampler outlives the loop; a send can only fail at exit.
+            let _ = sampling.send(wanted);
+            if !wanted {
+                // Last time's reading is not what a job uses now.
+                extension.usage.clear();
+            }
+        }
         if let Err(error) = extension.emit(&mut stdout) {
             return if error.kind() == io::ErrorKind::BrokenPipe {
                 Ok(())
@@ -891,11 +937,11 @@ async fn main() -> Result<()> {
                 extension.error = None;
             }
             Event::Disconnected => extension.connected = false,
-            Event::Popup(open) => {
-                extension.popup_open = open;
-                // An arm is a question asked in the popup; closing it is a no.
-                if !open {
-                    extension.armed = None;
+            Event::Popup(open) => extension.popup_open = open,
+            Event::Usage(usage) => {
+                // A sample already in flight when the popup closed is stale.
+                if extension.wants_usage() {
+                    extension.usage = usage;
                 }
             }
             Event::Press(action) => {
@@ -1003,36 +1049,31 @@ mod tests {
     }
 
     #[test]
-    fn a_cancel_needs_a_second_press() {
+    fn a_cancel_asks_the_bar_to_confirm_and_says_what_it_costs() {
+        let now = now_ms();
         let mut extension = Extension::default();
-        assert_eq!(extension.press("cancel:5".into()), None);
-        assert!(extension.is_armed(5));
-        assert_eq!(extension.cancel(&json!({"id": 5}))["label"], "cancel?");
-        // Pressing another job's cancel moves the arm rather than firing.
-        assert_eq!(extension.press("cancel:6".into()), None);
-        assert!(!extension.is_armed(5));
-        extension.armed = Instant::now().checked_sub(CONFIRM_DELAY).map(|at| (6, at));
+        extension.started.insert(5, now - 6 * 60_000);
+        let running = json!({"id": 5, "name": "sweep", "state": "running"});
+        let cancel = extension.cancel(&running, now);
+        assert_eq!(cancel["id"], "cancel:5");
+        assert_eq!(cancel["confirm"]["title"], "Cancel sweep?");
+        assert_eq!(cancel["confirm"]["detail"], "Stops the run 6m in.");
+        assert_eq!(cancel["confirm"]["verb"], "cancel run");
+        let queued = json!({"id": 6, "name": "next", "state": "queued"});
         assert_eq!(
-            extension.press("cancel:6".into()).as_deref(),
-            Some("cancel:6")
+            extension.cancel(&queued, now)["confirm"]["verb"],
+            "cancel job"
         );
-        assert!(extension.armed.is_none());
-    }
-
-    #[test]
-    fn a_double_click_only_arms() {
-        let mut extension = Extension::default();
-        assert_eq!(extension.press("cancel:5".into()), None);
-        assert_eq!(extension.press("cancel:5".into()), None);
-        assert!(extension.is_armed(5));
-    }
-
-    #[test]
-    fn any_other_press_disarms_and_goes_through() {
-        let mut extension = Extension::default();
-        extension.press("cancel:5".into());
-        assert_eq!(extension.press("pause".into()).as_deref(), Some("pause"));
-        assert_eq!(extension.press("cancel:5".into()), None);
+        // A cancel already requested is spoken for, and asks nothing.
+        let cancelling = json!({"id": 5, "state": "running", "cancelRequested": true});
+        let spoken = extension.cancel(&cancelling, now);
+        assert_eq!(spoken["enabled"], false);
+        assert!(spoken.get("confirm").is_none());
+        // What the bar sends back is already confirmed: it goes straight out.
+        assert_eq!(
+            extension.press("cancel:5".into()).as_deref(),
+            Some("cancel:5")
+        );
     }
 
     #[test]
@@ -1049,7 +1090,7 @@ mod tests {
             Some("release:6")
         );
         extension.pressed = Instant::now()
-            .checked_sub(CONFIRM_DELAY)
+            .checked_sub(REPEAT_WINDOW)
             .map(|at| ("release:6".into(), at));
         assert_eq!(
             extension.press("release:6".into()).as_deref(),
@@ -1091,25 +1132,6 @@ mod tests {
             cell(json!([running(1), running(2), queued, held, lost])).as_deref(),
             Some("ppo +2")
         );
-    }
-
-    #[test]
-    fn an_arm_runs_out() {
-        let mut extension = Extension {
-            armed: Instant::now().checked_sub(ARM_WINDOW).map(|at| (5, at)),
-            ..Extension::default()
-        };
-        assert!(!extension.is_armed(5));
-        assert_eq!(
-            extension.press("cancel:5".into()),
-            None,
-            "a stale arm re-arms"
-        );
-        extension.armed = extension
-            .armed
-            .map(|(job, _)| (job, Instant::now().checked_sub(ARM_WINDOW).unwrap()));
-        extension.expire();
-        assert!(extension.armed.is_none());
     }
 
     #[test]
@@ -1214,7 +1236,7 @@ mod tests {
     fn a_cancelled_wait_says_only_that() {
         let job = json!({"id": 4, "name": "low", "state": "queued", "priority": 3, "cancelRequested": true});
         let wait = waiting_for("backfill_window_open: job 9190");
-        let row = Extension::default().waiting_row(&job, &wait);
+        let row = Extension::default().waiting_row(&job, &wait, now_ms());
         assert_eq!(row["row"]["lines"][1]["text"], "cancelling · #4");
         assert_eq!(row["row"]["action"]["enabled"], false);
     }
@@ -1229,5 +1251,78 @@ mod tests {
         assert_eq!(row["row"]["lines"][1]["text"], "1m of 1m · #1");
         assert_eq!(row["row"]["progress"]["color"], "peach");
         assert!((row["row"]["progress"]["value"].as_f64().unwrap() - 0.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn running_rows_and_the_header_show_what_jobs_use() {
+        let now = now_ms();
+        let status = json!({
+            "activeLeases": 1,
+            "effectiveLimit": 2,
+            "jobs": [{"id": 1, "name": "train", "state": "running", "updatedAt": now - 60_000}],
+        });
+        let mut extension = Extension {
+            connected: true,
+            ..Extension::default()
+        };
+        extension.note_starts(&status);
+        extension.status = Some(status);
+        extension.usage.insert(
+            1,
+            usage::Usage {
+                cpu: Some(96.4),
+                vram: Some(12_700 << 20),
+            },
+        );
+        let frame = extension.frame();
+        assert_eq!(
+            frame["popup"][1]["row"]["lines"][1]["text"],
+            "1m · #1 · 12.4G vram · 96% cpu"
+        );
+        assert_eq!(
+            frame["header"]["lines"][1]["text"],
+            "1 of 2 slots busy · jobs hold 12.4G vram"
+        );
+        // Before the second sample there is no cpu share to show.
+        extension.usage.insert(
+            1,
+            usage::Usage {
+                cpu: None,
+                vram: Some(640 << 20),
+            },
+        );
+        assert_eq!(
+            extension.frame()["popup"][1]["row"]["lines"][1]["text"],
+            "1m · #1 · 640M vram"
+        );
+    }
+
+    #[test]
+    fn usage_is_sampled_only_with_the_popup_open_on_a_running_job() {
+        let mut extension = Extension {
+            status: Some(json!({"jobs": [{"id": 1, "state": "queued"}]})),
+            ..Extension::default()
+        };
+        assert!(!extension.wants_usage());
+        extension.popup_open = true;
+        assert!(!extension.wants_usage(), "nothing running");
+        extension.status = Some(json!({"jobs": [{"id": 1, "state": "running"}]}));
+        assert!(extension.wants_usage());
+        extension.popup_open = false;
+        assert!(!extension.wants_usage());
+    }
+
+    #[test]
+    fn the_first_line_is_the_hello() {
+        let mut extension = Extension::default();
+        let mut out = Vec::new();
+        extension.emit(&mut out).unwrap();
+        extension.status = Some(json!({"jobs": []}));
+        extension.emit(&mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], r#"{"hello":{"protocol":2}}"#);
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[1..].iter().all(|line| !line.contains("hello")));
     }
 }

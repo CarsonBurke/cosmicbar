@@ -88,6 +88,10 @@ pub struct Slot {
     pub id: ModuleId,
     pub island: Island,
     pub priority: u8,
+    /// A module's accessory cell (see [`crate::modules::Modules::accessory`]):
+    /// always inside the island of the module it belongs to, and folded with
+    /// it.
+    pub trailing: bool,
 }
 
 /// What separates two cells, as [`crate::bar`] lays a region out.
@@ -147,7 +151,7 @@ fn width(slots: &[Slot], widths: &[f32], spacing: Spacing, shown: impl Fn(usize)
             if slot.region != region || !shown(index) {
                 continue;
             }
-            let joins = slot.island.joins(open);
+            let joins = slot.trailing || slot.island.joins(open);
             if any {
                 width += if joins {
                     spacing.hairline
@@ -544,6 +548,7 @@ mod tests {
             id,
             island,
             priority,
+            trailing: false,
         }
     }
 
@@ -621,6 +626,25 @@ mod tests {
         // Bluetooth now opens the island and updates still joins it; the `⋯`
         // cell has no region of its own here, so only the network cell goes.
         assert_eq!(required(&slots, &widths, &rank, 1, SPACING), 61.0);
+    }
+
+    #[test]
+    fn an_accessory_stays_in_its_modules_island_and_folds_with_it() {
+        let slots = vec![
+            slot(1, ModuleId::Time, Island::Start, 9),
+            slot(1, ModuleId::Date, Island::Flat, 8),
+            Slot {
+                trailing: true,
+                ..slot(1, ModuleId::Date, Island::Flat, 8)
+            },
+        ];
+        let widths = [40.0, 50.0, 30.0];
+        let rank = rank(&slots);
+        // A flat module opens no island to weld onto, but its accessory is
+        // still welded to it: 40 + 6 + 50 + 1 + 30.
+        assert_eq!(required(&slots, &widths, &rank, 0, SPACING), 127.0);
+        // One fold takes both cells.
+        assert_eq!(required(&slots, &widths, &rank, 1, SPACING), 40.0);
     }
 
     #[test]

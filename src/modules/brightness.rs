@@ -699,8 +699,8 @@ impl State {
     }
 
     /// Modes, the presets that move every display at once and the last error:
-    /// the popup's footer, and the quick settings' expanded section.
-    pub fn section(&self, ctx: &Ctx) -> Element<'_, Message> {
+    /// the popup's footer.
+    fn section(&self, ctx: &Ctx) -> Element<'_, Message> {
         // The presets move every display at once, which is what makes them the
         // card's footer rather than a control inside one display's block.
         Card::new()

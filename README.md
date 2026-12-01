@@ -283,11 +283,11 @@ other, unless set.
   a footer. The menus are the members' own: networks, Bluetooth devices, the
   sound devices to switch to, the displays and their modes. A tile's chevron,
   a section's heading, the device chip beside a sound slider and a member's
-  cell each open that member's menu, and pressing the same one again puts it
-  away. The popup is placed for both columns from the start, its right edge at
+  cell each open that member's menu. Pressing the same chevron, heading or
+  chip again puts the menu away; the same cell again closes the popup. The popup is placed for both columns from the start, its right edge at
   the island's, so opening a menu never moves the control center. Quick
-  settings are the system's controls, not its media: what is playing stays in
-  the volume and mpris popups, and a quick group drops an `mpris` or
+  settings are the system's controls, not its media: what is playing is the
+  mpris popup's, and a quick group drops an `mpris` or
   `extension:` member with a warning in the log.
 - `tabs`: one tab per member with its bar cell as the label. The cpu, memory
   and gpu tabs chart their history with mlq jobs' starts and ends marked on it,

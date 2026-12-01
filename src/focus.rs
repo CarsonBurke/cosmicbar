@@ -287,11 +287,22 @@ pub fn tabs<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message
     })
 }
 
+/// One column of a popup laid out in columns: ↑/↓ stay inside it, and ←/→
+/// are how focus crosses to the next one. Without it the arrows would go to
+/// whichever control is nearest on the next line, in whichever column.
+pub fn pane<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    Element::new(Focus {
+        content: content.into(),
+        role: Role::Pane,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Scope(ModuleId),
     Inert,
     Tabs,
+    Pane,
 }
 
 struct Focus<'a> {
@@ -340,6 +351,8 @@ struct Stop {
     focused: bool,
     /// The [`tabs`] strip it sits in.
     group: Option<usize>,
+    /// The [`pane`] it sits in.
+    pane: Option<usize>,
     /// The innermost scrollable it sits in, as an index into
     /// [`Collect::viewports`].
     scroll: Option<usize>,
@@ -376,7 +389,8 @@ fn gap(x: f32, start: f32, length: f32) -> f32 {
 /// chip and moving down from a whole row lands on the next whole row. ←/→ stay
 /// on the focused control's line. A control that contains the focused one (a
 /// row around its chip) is beside it in no direction, except as a last resort
-/// for ←/→, so ← from a row's first chip goes back to the row.
+/// for ←/→, so ← from a row's first chip goes back to the row. ↑/↓ never
+/// leave the focused control's [`pane`].
 fn target(stops: &[Stop], movement: Move) -> Option<usize> {
     let last = stops.len().checked_sub(1)?;
     let Some(current) = stops.iter().position(|stop| stop.focused) else {
@@ -403,6 +417,8 @@ fn target(stops: &[Stop], movement: Move) -> Option<usize> {
     };
     match movement {
         Move::Down | Move::Up => {
+            let pane = stops[current].pane;
+            let others = || others().filter(move |(index, _)| stops[*index].pane == pane);
             let down = movement == Move::Down;
             // Past the focused control's far edge, give or take a quarter of
             // the shorter one: whatever shares its line - a chip inside a row,
@@ -494,6 +510,12 @@ enum Group {
     Leave,
 }
 
+/// [`pane`] tells an operation where its column begins and ends.
+enum Pane {
+    Enter,
+    Leave,
+}
+
 /// Gathers every focus stop in the scope, with where it is drawn.
 #[derive(Default)]
 struct Collect {
@@ -509,6 +531,8 @@ struct Collect {
     within: Vec<usize>,
     groups: Vec<usize>,
     next_group: usize,
+    panes: Vec<usize>,
+    next_pane: usize,
 }
 
 impl Operation for Collect {
@@ -547,6 +571,7 @@ impl Operation for Collect {
             bounds: bounds - self.offset,
             focused: state.is_focused(),
             group: self.groups.last().copied(),
+            pane: self.panes.last().copied(),
             scroll: self.within.last().copied(),
         });
     }
@@ -560,7 +585,16 @@ impl Operation for Collect {
             Some(Group::Leave) => {
                 self.groups.pop();
             }
-            None => {}
+            None => match state.downcast_ref::<Pane>() {
+                Some(Pane::Enter) => {
+                    self.panes.push(self.next_pane);
+                    self.next_pane += 1;
+                }
+                Some(Pane::Leave) => {
+                    self.panes.pop();
+                }
+                None => {}
+            },
         }
     }
 }
@@ -883,6 +917,16 @@ impl Widget<Message, Theme, Renderer> for Focus<'_> {
                 );
                 operation.custom(None, bounds, &mut Group::Leave);
             }
+            Role::Pane => {
+                operation.custom(None, bounds, &mut Pane::Enter);
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    operation,
+                );
+                operation.custom(None, bounds, &mut Pane::Leave);
+            }
         }
     }
 
@@ -1001,6 +1045,7 @@ mod tests {
                 bounds: *bounds,
                 focused: Some(index) == focused,
                 group: None,
+                pane: None,
                 scroll: None,
             })
             .collect()
@@ -1018,6 +1063,32 @@ mod tests {
             rect(0.0, 120.0, 300.0, 40.0),  // 5: row
             rect(240.0, 170.0, 50.0, 20.0), // 6: footer chip
         ]
+    }
+
+    #[test]
+    fn up_and_down_stay_in_their_pane_and_left_and_right_cross_it() {
+        // Quick settings with a menu open: the control center's chip beside a
+        // slider, its next line further down, and the menu's dense rows,
+        // whose first starts closer below the chip than the next line does.
+        let mut stops = stops(
+            &[
+                rect(260.0, 40.0, 90.0, 20.0),  // 0: device chip, left pane
+                rect(0.0, 100.0, 360.0, 20.0),  // 1: next heading, left pane
+                rect(370.0, 30.0, 360.0, 20.0), // 2: menu row, right pane
+                rect(370.0, 62.0, 360.0, 20.0), // 3: menu row, right pane
+            ],
+            Some(0),
+        );
+        for (index, stop) in stops.iter_mut().enumerate() {
+            stop.pane = Some(usize::from(index >= 2));
+        }
+        assert_eq!(target(&stops, Move::Down), Some(1));
+        assert_eq!(target(&stops, Move::Right), Some(2));
+        stops[0].focused = false;
+        stops[2].focused = true;
+        assert_eq!(target(&stops, Move::Down), Some(3));
+        assert_eq!(target(&stops, Move::Up), None);
+        assert_eq!(target(&stops, Move::Left), Some(0));
     }
 
     #[test]

@@ -312,9 +312,7 @@ fn quick<'a>(
                         heading("display", member, expanded, ctx)
                             .extend(sliders)
                             .push_maybe(
-                                modules
-                                    .brightness
-                                    .mode_chips(ctx, expand(expanded, member)),
+                                modules.brightness.mode_chips(ctx, expand(expanded, member)),
                             ),
                     );
                 }
@@ -357,28 +355,35 @@ fn quick<'a>(
                 .footer(ctx, expand(expanded, ModuleId::Updates)),
         );
     }
-    let center = center
-        .build()
-        .apply(widget::container)
-        .width(Length::Fixed(QUICK_COLUMN));
-
-    let Some(menu) = expanded.and_then(|member| menu(modules, member, ctx)) else {
-        return Some(center.into());
-    };
+    // The control center is the row's first child whether or not a menu is
+    // beside it, so opening or closing one leaves its widget tree, and the
+    // keyboard focus in it, where they were.
+    let center = crate::focus::pane(
+        center
+            .build()
+            .apply(widget::container)
+            .width(Length::Fixed(QUICK_COLUMN)),
+    );
+    let menu = expanded.and_then(|member| menu(modules, member, ctx));
+    // The rule the card draws between its blocks, upright.
+    let divider = menu.is_some().then(widget::divider::vertical::default);
     Some(
         widget::Row::new()
             .push(center)
-            .push(widget::divider::vertical::default())
-            .push(
-                menu.apply(widget::container)
-                    .width(Length::Fixed(QUICK_COLUMN)),
-            )
-            .height(Length::Shrink)
+            .push_maybe(divider)
+            .push_maybe(menu.map(|menu| {
+                crate::focus::pane(
+                    menu.apply(widget::container)
+                        .width(Length::Fixed(QUICK_COLUMN)),
+                )
+            }))
             .into(),
     )
 }
 
-/// The menu a quick-settings member opens beside the control center.
+/// The menu a quick-settings member opens beside the control center: `Some`
+/// exactly when the member has a popup, which is what the bar sizes the popup
+/// by (see `Bar::popup_widths`).
 fn menu<'a>(modules: &'a Modules, member: ModuleId, ctx: &Ctx) -> Option<Element<'a, Message>> {
     match member {
         ModuleId::Volume => modules.volume.devices(ctx),
@@ -406,7 +411,11 @@ fn heading<'a>(
             .class(cosmic::theme::Text::Color(ink))
             .into()],
     );
-    popup::column().push(popup::row(line, ctx.palette, Some(expand(expanded, member))))
+    popup::column().push(popup::row(
+        line,
+        ctx.palette,
+        Some(expand(expanded, member)),
+    ))
 }
 
 /// Tiles two to a row.

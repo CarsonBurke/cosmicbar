@@ -945,16 +945,21 @@ impl Bar {
         {
             return Placement::Under(anchor);
         }
-        // The island: its members' cells, or the `⋯` cell it is folded into.
+        // The island: the cells its members draw, or the `⋯` cell it is
+        // folded into. A member with nothing to show is not on the bar, though
+        // the tracker still has where it last was.
         let island = match self.folded(parent).contains(&module) {
             true => anchor,
-            false => self
-                .config
-                .members(module)
-                .iter()
-                .filter_map(|&member| self.tracker.get(&(parent, member)))
-                .reduce(|island, cell| island.union(&cell))
-                .unwrap_or(anchor),
+            false => {
+                let ctx = self.ctx_for(Some(parent));
+                self.config
+                    .members(module)
+                    .iter()
+                    .filter(|&&member| self.modules.view(member, &ctx).is_some())
+                    .filter_map(|&member| self.tracker.get(&(parent, member)))
+                    .reduce(|island, cell| island.union(&cell))
+                    .unwrap_or(anchor)
+            }
         };
         let output = self
             .bars
@@ -1064,8 +1069,8 @@ impl Bar {
 
         // A card taller than the compositor will map scrolls rather than
         // losing its bottom: a group's tab stacks a member's whole popup under
-        // the tab strip and the process table, and quick settings stack an
-        // expanded member under the tiles and sliders.
+        // the tab strip and the process table, and a quick-settings menu can
+        // run longer than the control center beside it.
         let content = crate::popup::scroll_card(
             crate::hover::guard(crate::focus::scope(content, popup.module)),
             POPUP_MAX_HEIGHT,
@@ -1121,9 +1126,12 @@ impl Bar {
         match (module, self.config.group(module).map(|group| group.layout)) {
             (ModuleId::Date, _) => (1.0, CALENDAR_MAX_WIDTH),
             (_, Some(crate::config::GroupLayout::Quick)) => {
-                let width = match expanded {
-                    Some(_) => QUICK_WIDTH,
-                    None => crate::modules::group::QUICK_COLUMN,
+                // A menu is beside the control center exactly when the
+                // expanded member has a popup; one that lost it since (an
+                // adapter gone, the sound server down) leaves one column.
+                let width = match expanded.is_some_and(|member| self.modules.has_popup(member)) {
+                    true => QUICK_WIDTH,
+                    false => crate::modules::group::QUICK_COLUMN,
                 };
                 (width, width)
             }
@@ -1574,7 +1582,11 @@ fn quick_left(right: f32, output: f32) -> f32 {
         .max(POPUP_EDGE)
 }
 
-fn popup_positioner(placement: Placement, size: (u32, u32), (min, max): (f32, f32)) -> SctkPositioner {
+fn popup_positioner(
+    placement: Placement,
+    size: (u32, u32),
+    (min, max): (f32, f32),
+) -> SctkPositioner {
     use cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::{
         Anchor, Gravity,
     };
@@ -1774,7 +1786,10 @@ mod tests {
         // Room on the output: both columns end where the island does.
         assert_eq!(quick_left(2000.0, 2540.0), 2000.0 - QUICK_WIDTH);
         // An island at the output's right edge keeps the popup off that edge.
-        assert_eq!(quick_left(2540.0, 2540.0), 2540.0 - QUICK_WIDTH - POPUP_EDGE);
+        assert_eq!(
+            quick_left(2540.0, 2540.0),
+            2540.0 - QUICK_WIDTH - POPUP_EDGE
+        );
         // An island at the left starts the popup inside the output, and an
         // output narrower than both columns starts it at the left edge.
         assert_eq!(quick_left(300.0, 2540.0), POPUP_EDGE);

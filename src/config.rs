@@ -140,8 +140,8 @@ pub struct Group {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GroupLayout {
-    /// Quick settings: tiles for what is on or off, sliders for levels, and the
-    /// clicked member's own section below them.
+    /// Quick settings: tiles for what is on or off and sliders for levels in
+    /// one column, and the clicked member's own menu in a second beside it.
     Quick,
     /// One tab per member, the clicked one selected. cpu, memory and gpu tabs
     /// share a history chart and one process table.

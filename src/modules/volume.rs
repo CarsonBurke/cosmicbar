@@ -58,6 +58,8 @@ const MIC: &str = "\u{f036c}";
 const MIC_MUTED: &str = "\u{f036d}";
 /// A device's name on its chip in the quick settings, in characters.
 const DEVICE_CHIP: usize = 14;
+/// A device's name on its row in the sound menu, in characters.
+const DEVICE_ROW: usize = 34;
 
 /// Step per wheel notch. `volume.sh` defaulted to 1, but its keybinds pass 5.
 const STEP: u32 = 5;
@@ -442,7 +444,6 @@ impl State {
             if self.sinks.len() > 1 {
                 card = card.block(switch_block(
                     ctx,
-                    Some("switch to"),
                     Kind::Sink,
                     sink,
                     &self.sinks,
@@ -478,7 +479,6 @@ impl State {
             if self.sources.len() > 1 {
                 card = card.block(switch_block(
                     ctx,
-                    Some("switch to"),
                     Kind::Source,
                     source,
                     &self.sources,
@@ -584,7 +584,7 @@ impl State {
                     .class(cosmic::theme::Text::Color(ink)),
                 )
                 .push(
-                    popup::item(popup::elide(&device.description, 34), ctx)
+                    popup::item(popup::elide(&device.description, DEVICE_ROW), ctx)
                         .class(cosmic::theme::Text::Color(ink)),
                 )
                 .spacing(popup::ROW_GAP)
@@ -597,8 +597,10 @@ impl State {
             block = block.push(popup::row(
                 popup::split(name, [popup::detail(level, ctx).into()]),
                 palette,
-                // Already the default: nothing for the row to do.
-                (!used).then(|| event_message(Event::SetDefault(kind, device.name.clone()))),
+                // The default too, though choosing it again changes nothing:
+                // a row that turned inert as the pick landed would take the
+                // keyboard focus that picked it down with it.
+                Some(event_message(Event::SetDefault(kind, device.name.clone()))),
             ));
         }
         Some(block.into())
@@ -782,20 +784,16 @@ fn stream_at(streams: &[AppStream], index: u32) -> Option<&AppStream> {
     streams.iter().find(|stream| stream.index == index)
 }
 
-/// The devices of one kind the bar could point at instead. They are a menu, so
-/// they are rows: a line that answers a click has to say so before the click.
-///
-/// `heading` names the list where nothing above it does; a list disclosed
-/// under its own device's chip needs none.
+/// The devices of one kind the bar could point at instead, in the volume's
+/// own popup. They are a menu, so they are rows: a line that answers a click
+/// has to say so before the click.
 fn switch_block<'a>(
     ctx: &Ctx,
-    heading: Option<&'static str>,
     kind: Kind,
     current: &'a Device,
     all: &'a [Device],
 ) -> Element<'a, Message> {
-    let mut block =
-        popup::column().push_maybe(heading.map(|heading| popup::section(heading, ctx)));
+    let mut block = popup::column().push(popup::section("switch to", ctx));
     for device in all.iter().filter(|device| device.index != current.index) {
         block = block.push(popup::row(
             popup::split(

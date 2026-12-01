@@ -778,42 +778,6 @@ pub fn lead<'a>(
         .into()
 }
 
-/// A count on a pill beside a glyph: pending updates, unread notifications.
-/// The pill is as tall as the bold digits plus a hair and at least as wide as
-/// it is tall, so a single digit sits in a circle.
-pub fn badge<'a>(
-    count: impl Into<std::borrow::Cow<'a, str>> + 'a,
-    size: f32,
-    background: Color,
-    foreground: Color,
-) -> cosmic::Element<'a, crate::bar::Message> {
-    let size = (size * 0.78).round();
-    let height = size + 3.0;
-    let label = text(count)
-        .size(size)
-        .font(font(true))
-        .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
-            cosmic::iced::Pixels(height),
-        ))
-        .class(cosmic::theme::Text::Color(foreground));
-    cosmic::widget::container(label)
-        .padding([0.0, 4.0])
-        .height(cosmic::iced::Length::Fixed(height))
-        .align_y(cosmic::iced::alignment::Vertical::Center)
-        .center_x(cosmic::iced::Length::Shrink)
-        .class(cosmic::theme::Container::custom(move |_| {
-            container::Style {
-                background: Some(Background::Color(background)),
-                border: Border {
-                    radius: (height / 2.0).into(),
-                    ..Border::default()
-                },
-                ..container::Style::default()
-            }
-        }))
-        .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

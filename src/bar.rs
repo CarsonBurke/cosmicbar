@@ -1446,7 +1446,12 @@ impl Bar {
             .unwrap_or_else(|| ctx.palette.bar_bg());
         // A state test, not a build: laying out one bar frame must not
         // construct the popup contents of every module on the bar.
-        let clickable = self.has_popup(surface, id);
+        let has_popup = self.has_popup(surface, id);
+        // A strip of its own targets (workspaces, windows) lights each target
+        // under the pointer; lighting the whole island as well would say one
+        // click does one thing when every item does its own. Its popup stays
+        // reachable through the right-click below.
+        let clickable = has_popup && !matches!(id, ModuleId::Workspaces | ModuleId::Taskbar);
         // A clickable cell lights up under the pointer, the way the waybar
         // `:hover` rules did; a passive one is a plain container and stays
         // inert. The button carries the click, `fill` carries the paint: it
@@ -1492,7 +1497,7 @@ impl Bar {
         let on_right = self
             .modules
             .right_click(id)
-            .or_else(|| clickable.then(|| Message::Toggle(surface, id)));
+            .or_else(|| has_popup.then(|| Message::Toggle(surface, id)));
         match on_right {
             Some(message) => modules::pointer::Pointer::new(cell)
                 .on_right(message)

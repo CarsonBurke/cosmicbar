@@ -45,6 +45,25 @@ mod ffi {
 }
 use ffi::*;
 
+/// The library loaded rather than linked. Linking would pin the worker to the
+/// sonames of every library behind it - `libedataserver` and `libical-glib`
+/// change theirs between distributions that all ship `libecal-2.0.so.3` - so
+/// a binary built on one would not start on another. Every symbol is looked
+/// up through this one handle, which reaches the GLib and libical libraries
+/// it depends on, and all of them must resolve before anything is called.
+const LIBRARY: &str = "libecal-2.0.so.3";
+
+/// Evolution Data Server, loaded by `main` before anything else runs.
+fn eds() -> &'static Eds {
+    static EDS: std::sync::OnceLock<Eds> = std::sync::OnceLock::new();
+    EDS.get_or_init(|| match unsafe { Eds::new(LIBRARY) } {
+        Ok(eds) => eds,
+        Err(error) => fail_with(&format!(
+            "Calendar unavailable: install Evolution Data Server ({error})"
+        )),
+    })
+}
+
 /// What the bar is showing: the popup's month grid, the next-event chip's
 /// window, or both. Dates are local to `zone`.
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
@@ -104,7 +123,7 @@ impl<T> Drop for Object<T> {
     fn drop(&mut self) {
         unsafe {
             if !self.0.is_null() {
-                g_object_unref(self.0.cast());
+                eds().g_object_unref(self.0.cast());
             }
         }
     }
@@ -149,7 +168,7 @@ unsafe fn signal<T>(
     callback: unsafe extern "C" fn(),
     changes: &Changes,
 ) {
-    g_signal_connect_data(
+    eds().g_signal_connect_data(
         object.cast(),
         name.as_ptr(),
         Some(callback),
@@ -160,7 +179,7 @@ unsafe fn signal<T>(
 }
 unsafe fn check(error: *mut GError) {
     if !error.is_null() {
-        g_error_free(error);
+        eds().g_error_free(error);
         fail();
     }
 }
@@ -185,10 +204,10 @@ struct Look {
 }
 impl Look {
     unsafe fn of(source: *mut ESource) -> Self {
-        let selectable = e_source_get_extension(source, c"Calendar".as_ptr());
+        let selectable = eds().e_source_get_extension(source, c"Calendar".as_ptr());
         Self {
-            name: string(e_source_get_display_name(source)).unwrap_or_default(),
-            color: string(e_source_selectable_get_color(selectable.cast())),
+            name: string(eds().e_source_get_display_name(source)).unwrap_or_default(),
+            color: string(eds().e_source_selectable_get_color(selectable.cast())),
         }
     }
 }
@@ -204,18 +223,20 @@ unsafe fn reconcile(
     changes: &Changes,
     deadline: &Deadline,
 ) -> bool {
-    let list = e_source_registry_list_sources(registry, c"Calendar".as_ptr());
+    let list = eds().e_source_registry_list_sources(registry, c"Calendar".as_ptr());
     let mut cursor = list;
     let mut selected = BTreeMap::new();
     while !cursor.is_null() {
         let source = Object((*cursor).data.cast::<ESource>());
-        if e_source_registry_check_enabled(registry, source.0) != 0
-            && e_source_selectable_get_selected(
-                e_source_get_extension(source.0, c"Calendar".as_ptr()).cast(),
+        if eds().e_source_registry_check_enabled(registry, source.0) != 0
+            && eds().e_source_selectable_get_selected(
+                eds()
+                    .e_source_get_extension(source.0, c"Calendar".as_ptr())
+                    .cast(),
             ) != 0
         {
             selected.insert(
-                CStr::from_ptr(e_source_get_uid(source.0))
+                CStr::from_ptr(eds().e_source_get_uid(source.0))
                     .to_string_lossy()
                     .into_owned(),
                 source,
@@ -223,7 +244,7 @@ unsafe fn reconcile(
         }
         cursor = (*cursor).next;
     }
-    g_list_free(list);
+    eds().g_list_free(list);
     let mut changed = calendars.keys().ne(selected.keys());
     // A renamed or recoloured calendar keeps its connection; only its label
     // changes, and that alone is worth a new answer.
@@ -240,7 +261,7 @@ unsafe fn reconcile(
         } else {
             deadline.call(|| {
                 let mut error = ptr::null_mut();
-                e_cal_client_view_stop(calendar.view.0, &mut error);
+                eds().e_cal_client_view_stop(calendar.view.0, &mut error);
                 check(error);
             });
             false
@@ -254,21 +275,22 @@ unsafe fn reconcile(
             let mut error = ptr::null_mut();
             // EDS documents UINT_MAX (-1) as skipping remote-connect waits.
             let client = Object(
-                e_cal_client_connect_sync(
-                    source.0,
-                    ECalClientSourceType_E_CAL_CLIENT_SOURCE_TYPE_EVENTS,
-                    u32::MAX,
-                    ptr::null_mut(),
-                    &mut error,
-                )
-                .cast::<ECalClient>(),
+                eds()
+                    .e_cal_client_connect_sync(
+                        source.0,
+                        ECalClientSourceType_E_CAL_CLIENT_SOURCE_TYPE_EVENTS,
+                        u32::MAX,
+                        ptr::null_mut(),
+                        &mut error,
+                    )
+                    .cast::<ECalClient>(),
             );
             check(error);
             if client.0.is_null() {
                 fail();
             }
             let mut view = ptr::null_mut();
-            if e_cal_client_get_view_sync(
+            if eds().e_cal_client_get_view_sync(
                 client.0,
                 c"#t".as_ptr(),
                 &mut view,
@@ -280,13 +302,13 @@ unsafe fn reconcile(
                 fail();
             }
             let view = Object(view);
-            e_cal_client_view_set_flags(view.0, 0, &mut error);
+            eds().e_cal_client_view_set_flags(view.0, 0, &mut error);
             check(error);
             let fields = GSList {
                 data: c"UID".as_ptr().cast_mut().cast(),
                 next: ptr::null_mut(),
             };
-            e_cal_client_view_set_fields_of_interest(view.0, &fields, &mut error);
+            eds().e_cal_client_view_set_fields_of_interest(view.0, &fields, &mut error);
             check(error);
             for name in [c"objects-added", c"objects-modified", c"objects-removed"] {
                 signal(
@@ -323,7 +345,7 @@ unsafe fn reconcile(
             // the chip on, treating it as fatal would restart the worker
             // every time a remote calendar is unreachable. `backend-died` is
             // the one that means the connection is gone.
-            e_cal_client_view_start(view.0, &mut error);
+            eds().e_cal_client_view_start(view.0, &mut error);
             check(error);
             Calendar {
                 view,
@@ -354,9 +376,9 @@ impl Collection {
     unsafe fn timestamp(&self, value: *mut ICalTime, all_day: bool) -> Option<i64> {
         if all_day {
             let date = Date::new(
-                i16::try_from(i_cal_time_get_year(value)).ok()?,
-                i8::try_from(i_cal_time_get_month(value)).ok()?,
-                i8::try_from(i_cal_time_get_day(value)).ok()?,
+                i16::try_from(eds().i_cal_time_get_year(value)).ok()?,
+                i8::try_from(eds().i_cal_time_get_month(value)).ok()?,
+                i8::try_from(eds().i_cal_time_get_day(value)).ok()?,
             )
             .ok()?;
             Some(
@@ -367,8 +389,8 @@ impl Collection {
             )
         } else {
             // Borrowed cached timezone; releasing it invalidates other times.
-            let zone = i_cal_time_get_timezone(value);
-            Some(i_cal_time_as_timet_with_zone(
+            let zone = eds().i_cal_time_get_timezone(value);
+            Some(eds().i_cal_time_as_timet_with_zone(
                 value,
                 if zone.is_null() {
                     self.native_zone
@@ -388,14 +410,14 @@ unsafe extern "C" fn collect(
     _: *mut *mut GError,
 ) -> i32 {
     let output = &mut *data.cast::<Collection>();
-    if i_cal_component_get_status(component) == ICalPropertyStatus_I_CAL_STATUS_CANCELLED {
+    if eds().i_cal_component_get_status(component) == ICalPropertyStatus_I_CAL_STATUS_CANCELLED {
         return 1;
     }
-    let dtstart = Object(i_cal_component_get_dtstart(component));
+    let dtstart = Object(eds().i_cal_component_get_dtstart(component));
     if dtstart.0.is_null() {
         return 1;
     }
-    let all_day = i_cal_time_is_date(dtstart.0) != 0;
+    let all_day = eds().i_cal_time_is_date(dtstart.0) != 0;
     let (Some(first), Some(last)) = (
         output.timestamp(first, all_day),
         output.timestamp(last, all_day),
@@ -406,17 +428,17 @@ unsafe extern "C" fn collect(
     if first >= output.end || (last <= output.start && !(first == last && first >= output.start)) {
         return 1;
     }
-    let uid = string(i_cal_component_get_uid(component)).unwrap_or_default();
+    let uid = string(eds().i_cal_component_get_uid(component)).unwrap_or_default();
     if !output.seen.insert((output.calendar, uid, first)) {
         return 1;
     }
     output.events.push(Event {
-        title: string(i_cal_component_get_summary(component))
+        title: string(eds().i_cal_component_get_summary(component))
             .unwrap_or_else(|| "Untitled event".to_owned()),
         start: first,
         end: last,
         all_day,
-        location: string(i_cal_component_get_location(component)),
+        location: string(eds().i_cal_component_get_location(component)),
         calendar: output.calendar,
     });
     1
@@ -452,7 +474,7 @@ unsafe fn refresh(
         fail_with("Unknown time zone");
     };
     let tzid = CString::new(want.zone.as_str()).unwrap_or_else(|_| fail());
-    let native_zone = i_cal_timezone_get_builtin_timezone(tzid.as_ptr());
+    let native_zone = eds().i_cal_timezone_get_builtin_timezone(tzid.as_ptr());
     if native_zone.is_null() {
         fail_with("Unknown time zone");
     }
@@ -493,10 +515,10 @@ unsafe fn refresh(
             ))
             .unwrap();
             deadline.call(|| {
-                e_cal_client_set_default_timezone(calendar.client.0, native_zone);
+                eds().e_cal_client_set_default_timezone(calendar.client.0, native_zone);
                 let mut components = ptr::null_mut();
                 let mut error = ptr::null_mut();
-                if e_cal_client_get_object_list_sync(
+                if eds().e_cal_client_get_object_list_sync(
                     calendar.client.0,
                     expression.as_ptr(),
                     &mut components,
@@ -508,9 +530,9 @@ unsafe fn refresh(
                     fail();
                 }
                 let any = !components.is_null();
-                g_slist_free_full(components, Some(g_object_unref));
+                eds().g_slist_free_full(components, Some(eds().g_object_unref));
                 if any {
-                    e_cal_client_generate_instances_sync(
+                    eds().e_cal_client_generate_instances_sync(
                         calendar.client.0,
                         start - 86400,
                         end + 86400,
@@ -565,7 +587,7 @@ fn read_wants() -> Arc<Mutex<Option<Want>>> {
             };
             *shared.lock().unwrap() = Some(want);
             // SAFETY: waking the default context is thread-safe by contract.
-            unsafe { g_main_context_wakeup(ptr::null_mut()) };
+            unsafe { eds().g_main_context_wakeup(ptr::null_mut()) };
         }
         std::process::exit(0);
     });
@@ -577,6 +599,7 @@ fn main() {
         eprintln!("Usage: cosmicbar-calendar < requests (see the source for the protocol)");
         std::process::exit(2);
     }
+    eds();
     let wants = read_wants();
     // All FFI objects and callbacks stay on this process's GLib main thread.
     unsafe {
@@ -584,7 +607,7 @@ fn main() {
         let changes = Changes::default();
         let registry = deadline.call(|| {
             let mut error = ptr::null_mut();
-            let registry = Object(e_source_registry_new_sync(ptr::null_mut(), &mut error));
+            let registry = Object(eds().e_source_registry_new_sync(ptr::null_mut(), &mut error));
             check(error);
             if registry.0.is_null() {
                 fail();
@@ -593,7 +616,7 @@ fn main() {
         });
         let bus = deadline.call(|| {
             let mut error = ptr::null_mut();
-            let bus = Object(g_bus_get_sync(
+            let bus = Object(eds().g_bus_get_sync(
                 GBusType_G_BUS_TYPE_SESSION,
                 ptr::null_mut(),
                 &mut error,
@@ -604,7 +627,7 @@ fn main() {
             }
             bus
         });
-        g_bus_watch_name_on_connection(
+        eds().g_bus_watch_name_on_connection(
             bus.0,
             c"org.gnome.evolution.dataserver.Sources5".as_ptr(),
             0,
@@ -639,8 +662,8 @@ fn main() {
         let mut previous = String::new();
         loop {
             // Blocks until a view or the registry signals, or a request wakes it.
-            g_main_context_iteration(ptr::null_mut(), 1);
-            while g_main_context_iteration(ptr::null_mut(), 0) != 0 {}
+            eds().g_main_context_iteration(ptr::null_mut(), 1);
+            while eds().g_main_context_iteration(ptr::null_mut(), 0) != 0 {}
             if changes.failed.replace(false) {
                 fail();
             }

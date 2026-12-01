@@ -1117,6 +1117,7 @@ dependencies = [
  "jiff",
  "libc",
  "libcosmic",
+ "libloading",
  "libpulse-binding",
  "log",
  "niri-ipc",

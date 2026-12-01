@@ -4,7 +4,7 @@ version = "2.0.0"
 edition = "2024"
 rust-version = "1.93"
 default-run = "cosmicbar"
-description = "A Wayland status bar built on libcosmic: push-driven modules, clickable popups, a fraction of waybar's CPU"
+description = "A Wayland status bar on libcosmic: push-driven modules and popups you can click"
 license = "MIT"
 
 [dependencies]

@@ -1,10 +1,10 @@
 [package]
 name = "cosmicbar"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.93"
 default-run = "cosmicbar"
-description = "A libcosmic layer-shell status bar for niri: push-driven modules, real widgets, clickable popups"
+description = "A Wayland status bar built on libcosmic: push-driven modules, clickable popups, a fraction of waybar's CPU"
 license = "MIT"
 
 [dependencies]

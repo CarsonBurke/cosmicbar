@@ -440,7 +440,13 @@ impl State {
                         .push(self.slider_row(ctx, Kind::Sink, sink.index, pct, sink.mute, true)),
                 );
             if self.sinks.len() > 1 {
-                card = card.block(switch_block(ctx, Kind::Sink, sink, &self.sinks));
+                card = card.block(switch_block(
+                    ctx,
+                    "switch to",
+                    Kind::Sink,
+                    sink,
+                    &self.sinks,
+                ));
             }
         }
 
@@ -470,7 +476,13 @@ impl State {
                     ),
             );
             if self.sources.len() > 1 {
-                card = card.block(switch_block(ctx, Kind::Source, source, &self.sources));
+                card = card.block(switch_block(
+                    ctx,
+                    "switch to",
+                    Kind::Source,
+                    source,
+                    &self.sources,
+                ));
             }
         }
 
@@ -519,12 +531,14 @@ impl State {
             return None;
         }
         let mut card = Card::new();
-        for (kind, current, all) in [
-            (Kind::Sink, self.sink(), &self.sinks),
-            (Kind::Source, self.source(), &self.sources),
+        // No output and input sections above these here, so each list says
+        // which kind of device it holds.
+        for (heading, kind, current, all) in [
+            ("switch output to", Kind::Sink, self.sink(), &self.sinks),
+            ("switch input to", Kind::Source, self.source(), &self.sources),
         ] {
             if let Some(current) = current.filter(|_| all.len() > 1) {
-                card = card.block(switch_block(ctx, kind, current, all));
+                card = card.block(switch_block(ctx, heading, kind, current, all));
             }
         }
         if self.streams.iter().all(|stream| stream.corked) {
@@ -709,11 +723,12 @@ fn stream_at(streams: &[AppStream], index: u32) -> Option<&AppStream> {
 /// they are rows: a line that answers a click has to say so before the click.
 fn switch_block<'a>(
     ctx: &Ctx,
+    heading: &'static str,
     kind: Kind,
     current: &'a Device,
     all: &'a [Device],
 ) -> Element<'a, Message> {
-    let mut block = popup::column().push(popup::section("switch to", ctx));
+    let mut block = popup::column().push(popup::section(heading, ctx));
     for device in all.iter().filter(|device| device.index != current.index) {
         block = block.push(popup::row(
             popup::split(

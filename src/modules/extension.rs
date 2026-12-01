@@ -415,6 +415,14 @@ impl State {
         }
     }
 
+    /// Esc belongs to an armed confirmation, which it cancels.
+    pub fn claims(&self) -> crate::focus::Claims {
+        crate::focus::Claims {
+            escape: self.confirm.armed().is_some(),
+            ..Default::default()
+        }
+    }
+
     /// The cell's right-click, when the frame names one. The registry asks
     /// this of every placed module on every frame, so it allocates nothing.
     pub fn right_click(&self) -> Option<Message> {

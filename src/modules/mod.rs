@@ -502,6 +502,11 @@ impl Modules {
             ModuleId::Power => self.power.claims(),
             ModuleId::Notifications => self.notifications.claims(),
             ModuleId::Brightness => self.brightness.claims(),
+            ModuleId::Extension(index) => self
+                .extensions
+                .get(&index)
+                .map(extension::State::claims)
+                .unwrap_or_default(),
             _ => crate::focus::Claims::default(),
         }
     }

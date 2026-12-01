@@ -3,8 +3,8 @@
 //! A native Rust worker, `cosmicbar-calendar`, keeps calendar views alive and
 //! answers with every event in the day ranges it is asked for; libecal expands
 //! recurrences, including detached exceptions and calendar timezones. The bar
-//! asks for the popup's month grid while it is open and, with `next_event`
-//! set, for today and tomorrow. Selecting a day inside the grid is answered from
+//! asks for the popup's month grid while it is open, and for nothing once it
+//! closes. Selecting a day inside the grid is answered from
 //! the snapshot already held, so a click costs no query. Dropping the stream
 //! kills the worker, including any blocked native call.
 
@@ -26,7 +26,7 @@ use tokio::{
 /// Backoff between worker restarts.
 const RETRY_SECS: [u64; 8] = [1, 2, 5, 10, 30, 60, 120, 300];
 
-/// Longest running event the chip still shows as "now".
+/// Longest running event the agenda still tags as "now".
 pub(super) const LONG_SECS: i64 = 12 * 60 * 60;
 
 /// How close an event has to be before it counts as next.
@@ -94,7 +94,7 @@ pub(super) struct Snapshot {
     pub events: Vec<Entry>,
 }
 
-/// The next event, as the chip and the agenda badge say it.
+/// The next event, as the agenda badge says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Next {
     /// Starts in this many minutes, rounded up; zero at its start.
@@ -182,7 +182,7 @@ impl Snapshot {
     /// within the hour, or failing that the one most recently started that
     /// is still running. All-day events, and running events longer than
     /// [`LONG_SECS`] (a conference, a "working hours" block), are the day's
-    /// backdrop, not its next thing: they would hold the chip all day.
+    /// backdrop, not its next thing: they would hold the badge all day.
     pub fn next(&self, now: i64) -> Option<(&Entry, Next)> {
         let timed = || self.events.iter().filter(|event| !event.all_day);
         if let Some(event) = timed()
@@ -245,9 +245,9 @@ pub(super) fn watch() -> impl Stream<Item = Update> {
             }
             let delay = RETRY_SECS[attempt.min(RETRY_SECS.len() - 1)];
             attempt = attempt.saturating_add(1);
-            // A broken backend is retried ever more rarely while only the
-            // chip wants it, but at once when the popup opens or the month
-            // changes: someone is looking.
+            // A broken backend is retried ever more rarely while the popup
+            // stays on one month, but at once when the month changes: the
+            // new grid is worth another try.
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_secs(delay)) => {}
                 changed = wants.changed() => if changed.is_err() { return },
@@ -462,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn a_running_multi_day_event_does_not_hold_the_chip() {
+    fn a_running_multi_day_event_does_not_hold_the_badge() {
         let snapshot = snapshot(vec![
             entry(
                 "conference",

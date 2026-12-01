@@ -577,7 +577,7 @@ impl Modules {
             ModuleId::Network => self.network.update(network::Event::Closed),
             ModuleId::Taskbar => self.taskbar.update(taskbar::Event::Dismissed),
             ModuleId::Workspaces => self.workspaces.update(workspaces::Event::Dismissed),
-            // The calendar narrows its watch back to what the chip needs.
+            // Nothing calendar-related runs while the popup is shut.
             ModuleId::Date => {
                 self.date.set_open(false);
                 Task::none()
@@ -610,7 +610,6 @@ impl Modules {
             config.workspace_title,
         );
         self.taskbar.configure(needs, taskbar);
-        self.date.set_next_event(config.next_event);
         self.group.configure(config);
     }
 
@@ -635,16 +634,6 @@ impl Modules {
             ModuleId::Tray => tray::popup_shown(true),
             ModuleId::Launcher => self.launcher.opened(),
             _ => {}
-        }
-    }
-
-    /// A cell a module adds at the end of its island, after its neighbours:
-    /// the date's next-event chip follows the time it is joined to. Clicking
-    /// it opens the module's own popup.
-    pub fn accessory(&self, id: ModuleId, ctx: &Ctx) -> Option<Element<'_, Message>> {
-        match id {
-            ModuleId::Date => self.date.accessory(ctx),
-            _ => None,
         }
     }
 

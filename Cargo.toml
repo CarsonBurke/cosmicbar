@@ -49,10 +49,11 @@ freedesktop-icons = { git = "https://github.com/pop-os/freedesktop-icons", packa
 # pop-os master as of 2026-08-10 (1f8d878, the generation of the installed
 # COSMIC 1.5 packages) plus fixes for the idle cost of a bar, in libcosmic and
 # in its iced (damage-only presents, banded rounded rectangles, skipping
-# windows an update left unchanged, and honouring `Application::Executor`).
+# windows an update left unchanged, honouring `Application::Executor`, and
+# damage regions that repaint only what changed beside a scrolled card).
 [dependencies.libcosmic]
 git = "https://github.com/CarsonBurke/libcosmic"
-rev = "d10f66f5b1a341305c3af83eda3895e9028e2a4f"
+rev = "b705e02b2125cdb25578b3ca98c336b7c018d9b0"
 default-features = false
 features = ["autosize", "multi-window", "tokio", "wayland", "winit"]
 

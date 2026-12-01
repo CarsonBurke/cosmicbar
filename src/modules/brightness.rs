@@ -560,6 +560,7 @@ impl State {
         crate::focus::Claims {
             escape: editing,
             typing: editing,
+            ..Default::default()
         }
     }
 

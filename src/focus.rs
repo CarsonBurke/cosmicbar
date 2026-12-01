@@ -41,6 +41,13 @@
 //! by then the module may already have disarmed. The bar [`publish`]es what the
 //! open popup claims after every update instead, and the listener reads that
 //! snapshot - the same one every module listener's existence reflects.
+//!
+//! A popup that reads text (the window list's filter) claims [`Claims::text`]
+//! instead. Its keys - characters and Backspace as well as Esc, Enter and
+//! Space - come through the bar's own listener like any other, and the bar
+//! asks the module first, in `update`, against its state as it is then: there
+//! is no second listener and no snapshot to race. The module answers with a
+//! [`Keyed`].
 
 use std::any::Any;
 use std::cell::Cell;
@@ -66,11 +73,29 @@ pub struct Claims {
     pub escape: bool,
     /// Enter and Space are text: a field is taking typing.
     pub typing: bool,
+    /// The module reads typing itself, through the bar: every character,
+    /// Backspace, Esc, Enter and Space go to it first; see [`Keyed`].
+    pub text: bool,
+}
+
+/// What a module that claims [`Claims::text`] made of a key.
+#[derive(Debug, Clone)]
+pub enum Keyed {
+    /// Not the module's: the popup has it, as if nothing had claimed it.
+    Pass,
+    /// The module's, and it changed what the popup lists, so whatever the
+    /// focus was on may now be something else.
+    Taken,
+    /// The popup's if one of its controls takes it, and otherwise this
+    /// message: Enter presses the focused row, and with nothing focused does
+    /// the module's default.
+    Otherwise(Message),
 }
 
 const OPEN: u8 = 1;
 const ESCAPE: u8 = 2;
 const TYPING: u8 = 4;
+const TEXT: u8 = 8;
 
 /// The bar's state as the key listener needs it. The listener is a plain
 /// function run off the UI thread, so it cannot read the bar; the bar mirrors
@@ -81,7 +106,11 @@ static STATE: AtomicU8 = AtomicU8::new(0);
 pub fn publish(open: bool, claims: Claims) {
     let bits = match open {
         false => 0,
-        true => OPEN | (ESCAPE * u8::from(claims.escape)) | (TYPING * u8::from(claims.typing)),
+        true => {
+            OPEN | (ESCAPE * u8::from(claims.escape))
+                | (TYPING * u8::from(claims.typing))
+                | (TEXT * u8::from(claims.text))
+        }
     };
     STATE.store(bits, Ordering::Relaxed);
 }
@@ -91,6 +120,7 @@ fn claims() -> Claims {
     Claims {
         escape: bits & ESCAPE != 0,
         typing: bits & TYPING != 0,
+        text: bits & TEXT != 0,
     }
 }
 
@@ -108,13 +138,19 @@ pub fn wanted(key: &Key, modifiers: Modifiers) -> bool {
 }
 
 fn wanted_with(bits: u8, key: &Key, modifiers: Modifiers) -> bool {
-    if bits & OPEN == 0 || modifiers.control() || modifiers.alt() || modifiers.logo() {
+    let text = bits & TEXT != 0;
+    if bits & OPEN == 0 || modifiers.alt() || modifiers.logo() {
         return false;
     }
+    // Ctrl+Backspace erases a word; Ctrl with anything else is a shortcut.
+    if modifiers.control() {
+        return text && *key == Key::Named(Named::Backspace);
+    }
     match key {
-        Key::Named(Named::Escape) => bits & ESCAPE == 0,
-        Key::Named(Named::Enter) => bits & TYPING == 0,
-        key if is_space(key) => bits & TYPING == 0,
+        Key::Named(Named::Escape) => text || bits & ESCAPE == 0,
+        Key::Named(Named::Enter) => text || bits & TYPING == 0,
+        key if is_space(key) => text || bits & TYPING == 0,
+        Key::Character(_) | Key::Named(Named::Backspace) => text,
         Key::Named(
             Named::Tab
             | Named::ArrowUp
@@ -131,11 +167,18 @@ fn wanted_with(bits: u8, key: &Key, modifiers: Modifiers) -> bool {
 }
 
 /// Hand a key that landed on a bar surface to `module`'s popup, which takes it
-/// as if it had landed there. The task yields what the key did.
-pub fn deliver(module: ModuleId, key: Key, modifiers: Modifiers) -> cosmic::app::Task<Message> {
+/// as if it had landed there. The task yields what the key did, or
+/// `otherwise` when nothing in the popup took it.
+pub fn deliver(
+    module: ModuleId,
+    key: Key,
+    modifiers: Modifiers,
+    otherwise: Option<Message>,
+) -> cosmic::app::Task<Message> {
     cosmic::iced::advanced::widget::operate(Deliver {
         module,
         key: Some((key, modifiers)),
+        otherwise,
         messages: Cell::new(Vec::new()),
     })
     .then(|messages: Vec<Message>| {
@@ -147,12 +190,21 @@ pub fn deliver(module: ModuleId, key: Key, modifiers: Modifiers) -> cosmic::app:
     })
 }
 
+/// Take keyboard focus off every control, after a module changed what its
+/// popup lists under it: the ring would mark a row that now holds something
+/// else, and Enter would press it.
+pub fn unfocus() -> cosmic::app::Task<Message> {
+    cosmic::iced::advanced::widget::operate(
+        cosmic::iced::advanced::widget::operation::focusable::unfocus(),
+    )
+}
+
 /// What a [`scope`] shows a passing operation: the module it belongs to, and
 /// once it has been handed a key, what the key did.
 enum Mailbox {
     Open(ModuleId),
     Key(Key, Modifiers),
-    Handled(Vec<Message>),
+    Handled(Handled),
 }
 
 /// The operation behind [`deliver`].
@@ -160,6 +212,8 @@ struct Deliver {
     module: ModuleId,
     /// `None` once a scope has taken it.
     key: Option<(Key, Modifiers)>,
+    /// Sent if the scope reports nothing took the key.
+    otherwise: Option<Message>,
     /// A `Cell` because `finish` only borrows.
     messages: Cell<Vec<Message>>,
 }
@@ -182,7 +236,13 @@ impl Operation<Vec<Message>> for Deliver {
                     *mailbox = Mailbox::Key(key, modifiers);
                 }
             }
-            Mailbox::Handled(messages) => self.messages.set(std::mem::take(messages)),
+            Mailbox::Handled(handled) => {
+                let mut messages = std::mem::take(&mut handled.messages);
+                if !handled.taken {
+                    messages.extend(self.otherwise.take());
+                }
+                self.messages.set(messages);
+            }
             Mailbox::Open(_) | Mailbox::Key(..) => {}
         }
     }
@@ -805,7 +865,7 @@ impl Widget<Message, Theme, Renderer> for Focus<'_> {
                 operation.custom(None, bounds, &mut mailbox);
                 if let Mailbox::Key(key, modifiers) = mailbox {
                     let handled = self.handle(tree, layout, renderer, &key, modifiers);
-                    operation.custom(None, bounds, &mut Mailbox::Handled(handled.messages));
+                    operation.custom(None, bounds, &mut Mailbox::Handled(handled));
                 }
                 self.content.as_widget_mut().operate(
                     &mut tree.children[0],
@@ -1075,6 +1135,25 @@ mod tests {
         ));
         assert!(!wanted_with(OPEN | ESCAPE | TYPING, &space, none));
         assert!(wanted_with(OPEN | ESCAPE | TYPING, &key(Named::Tab), none));
+        // A module reading text gets characters and Backspace, Ctrl+Backspace
+        // included, and decides Esc, Enter and Space itself.
+        let a = Key::Character("a".into());
+        assert!(wanted_with(OPEN | TEXT, &a, Modifiers::SHIFT));
+        assert!(!wanted_with(OPEN | TEXT, &a, Modifiers::CTRL));
+        assert!(wanted_with(
+            OPEN | TEXT,
+            &key(Named::Backspace),
+            Modifiers::CTRL
+        ));
+        assert!(!wanted_with(
+            OPEN | TEXT,
+            &key(Named::Backspace),
+            Modifiers::ALT
+        ));
+        assert!(!wanted_with(OPEN, &key(Named::Backspace), none));
+        assert!(wanted_with(OPEN | TEXT, &key(Named::Escape), none));
+        assert!(wanted_with(OPEN | TEXT, &space, none));
+        assert!(!wanted_with(OPEN | TEXT, &key(Named::F1), none));
     }
 
     /// A popup built of real widgets, driven the way the bar drives it.
@@ -1186,6 +1265,16 @@ mod tests {
                 key: Key,
                 modifiers: Modifiers,
             ) -> Vec<Message> {
+                self.deliver_or(module, key, modifiers, None)
+            }
+
+            fn deliver_or(
+                &mut self,
+                module: ModuleId,
+                key: Key,
+                modifiers: Modifiers,
+                otherwise: Option<Message>,
+            ) -> Vec<Message> {
                 self.popup = scope((self.content)(), ModuleId::Volume);
                 self.tree.diff(&mut self.popup);
                 self.node = self.popup.as_widget_mut().layout(
@@ -1198,6 +1287,7 @@ mod tests {
                     Deliver {
                         module,
                         key: Some((key, modifiers)),
+                        otherwise,
                         messages: Cell::new(Vec::new()),
                     },
                     move |messages| {
@@ -1349,6 +1439,28 @@ mod tests {
         }
 
         #[test]
+        fn a_key_no_control_takes_falls_back_to_the_module() {
+            let _turn = open();
+            let mut popup = Harness::new(false);
+            let enter = || Key::Named(Named::Enter);
+            let none = Modifiers::empty();
+            let fallback = || Some(Message::CursorLeft);
+            let sent = popup.deliver_or(ModuleId::Volume, enter(), none, fallback());
+            assert!(matches!(sent.as_slice(), [Message::CursorLeft]), "{sent:?}");
+            // A focused control takes it, and the fallback never fires.
+            popup.named(Named::Tab);
+            popup.named(Named::Tab);
+            let sent = popup.deliver_or(ModuleId::Volume, enter(), none, fallback());
+            assert!(
+                matches!(sent.as_slice(), [Message::Sized(_, n)] if *n == 2.0),
+                "{sent:?}"
+            );
+            // Nor for another module's popup.
+            let sent = popup.deliver_or(ModuleId::Power, enter(), none, fallback());
+            assert!(sent.is_empty(), "{sent:?}");
+        }
+
+        #[test]
         fn escape_closes_unless_the_module_has_it() {
             let _turn = open();
             let mut popup = Harness::new(false);
@@ -1360,7 +1472,7 @@ mod tests {
                 true,
                 Claims {
                     escape: true,
-                    typing: false,
+                    ..Claims::default()
                 },
             );
             assert!(popup.named(Named::Escape).is_empty());

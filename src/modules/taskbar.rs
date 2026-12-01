@@ -10,6 +10,7 @@
 //! way to draw.
 
 use cosmic::app::Task;
+use cosmic::iced::keyboard::{Key, Modifiers};
 use cosmic::iced::{Alignment, Color, Subscription};
 use cosmic::widget;
 use cosmic::{Apply, Element};
@@ -17,6 +18,7 @@ use niri_ipc::Action;
 
 use crate::bar::Message;
 use crate::config::TaskbarScope;
+use crate::focus::Keyed;
 use crate::modules::niri::{self, Model, Needs, Verb};
 use crate::modules::{Ctx, ModuleEvent};
 use crate::theme::{Island, Palette};
@@ -44,6 +46,8 @@ pub enum Event {
     /// instead of silent: this popup is the one place the niri modules can
     /// say anything while the workspaces draw dots, so those report here too.
     Ipc(Source, Result<(), String>),
+    /// Enter on a filtered list with no row focused: the first window shown.
+    Pick,
     /// The popup closed.
     Dismissed,
 }
@@ -74,6 +78,8 @@ pub struct State {
     /// that module's next action works, the stream reconnects or the popup
     /// closes.
     failure: Option<(Source, String)>,
+    /// What has been typed into the window list.
+    filter: niri::Filter,
 }
 
 impl State {
@@ -82,6 +88,17 @@ impl State {
     /// source to gate on `open`. Shared with `workspaces`; see [`niri`].
     pub fn subscription(&self, _open: bool) -> Subscription<Message> {
         niri::subscription(self.needs)
+    }
+
+    /// The window list reads typing, for its filter.
+    pub fn claims(&self) -> crate::focus::Claims {
+        self.filter.claims()
+    }
+
+    /// A key for the window list's filter; see [`niri::Filter`].
+    pub fn key(&mut self, key: &Key, modifiers: Modifiers, text: Option<&str>) -> Keyed {
+        self.filter
+            .key(key, modifiers, text, event_message(Event::Pick))
     }
 
     /// The config's say, from `Modules::configure`. Icons are only resolved
@@ -134,7 +151,18 @@ impl State {
                     self.failure = None;
                 }
             }
-            Event::Dismissed => self.failure = None,
+            Event::Pick => {
+                if let Some(id) = self.filter.picked() {
+                    return self.update(Event::Focus {
+                        id,
+                        from_popup: true,
+                    });
+                }
+            }
+            Event::Dismissed => {
+                self.failure = None;
+                self.filter.clear();
+            }
         }
         Task::none()
     }
@@ -232,6 +260,7 @@ impl State {
                     Verb::FocusWorkspace(id) => Event::FocusWorkspace(id),
                 })
             },
+            &self.filter,
             self.failure
                 .as_ref()
                 .map(|(source, error)| (source.what(), error.as_str())),

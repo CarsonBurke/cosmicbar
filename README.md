@@ -243,6 +243,12 @@ the window you were in when it closes. In any popup, however it was opened:
 
 The focus ring only appears once you use the keyboard.
 
+In the window list (the taskbar's popup, or the workspaces' with
+`workspace_windows`), typing filters the windows by title or app id. While
+there is a filter, Backspace erases (a word with Ctrl), Esc clears the filter
+before it closes anything, and Enter presses the focused row or, with none
+focused, focuses the first window shown.
+
 ## Extensions
 
 Anything the bar does not ship can be another program: it prints one JSON frame

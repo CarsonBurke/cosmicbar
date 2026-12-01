@@ -502,12 +502,30 @@ impl Modules {
             ModuleId::Power => self.power.claims(),
             ModuleId::Notifications => self.notifications.claims(),
             ModuleId::Brightness => self.brightness.claims(),
+            ModuleId::Taskbar => self.taskbar.claims(),
+            ModuleId::Workspaces => self.workspaces.claims(),
             ModuleId::Extension(index) => self
                 .extensions
                 .get(&index)
                 .map(extension::State::claims)
                 .unwrap_or_default(),
             _ => crate::focus::Claims::default(),
+        }
+    }
+
+    /// A key for `id`'s open popup, offered to its module first when the
+    /// module claims [`crate::focus::Claims::text`].
+    pub fn key(
+        &mut self,
+        id: ModuleId,
+        key: &cosmic::iced::keyboard::Key,
+        modifiers: cosmic::iced::keyboard::Modifiers,
+        text: Option<&str>,
+    ) -> crate::focus::Keyed {
+        match id {
+            ModuleId::Taskbar => self.taskbar.key(key, modifiers, text),
+            ModuleId::Workspaces => self.workspaces.key(key, modifiers, text),
+            _ => crate::focus::Keyed::Pass,
         }
     }
 

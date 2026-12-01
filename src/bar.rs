@@ -75,12 +75,14 @@ pub enum Message {
     Module(modules::ModuleEvent),
     /// Wall-clock tick: minute aligned, or per-second while a module asks.
     Tick,
-    /// A key nothing on the surface it reached took, while a popup is open.
-    /// It goes on to the popup; see [`crate::focus`].
+    /// A key nothing on the surface it reached took, while a popup is open,
+    /// with the text it types. It goes to the popup's module if that reads
+    /// text, and then on to the popup; see [`crate::focus`].
     PopupKey(
         SurfaceId,
         cosmic::iced::keyboard::Key,
         cosmic::iced::keyboard::Modifiers,
+        Option<cosmic::iced::core::SmolStr>,
     ),
     /// The pointer left a bar surface. iced clears the hovered widget's own
     /// state when it sees this, but a `request_redraw` from that path does not
@@ -124,7 +126,7 @@ impl Message {
             Self::Module(event) => format!("Module({})", event.label()),
             Self::Tick => "Tick".into(),
             Self::CursorLeft => "CursorLeft".into(),
-            Self::PopupKey(_, key, _) => format!("PopupKey({key:?})"),
+            Self::PopupKey(_, key, ..) => format!("PopupKey({key:?})"),
         }
     }
 }
@@ -334,9 +336,18 @@ impl cosmic::Application for Bar {
             Message::CursorLeft => Task::none(),
             // A key the popup saw itself already reached its widgets; only one
             // that landed on a bar surface needs carrying over.
-            Message::PopupKey(surface, key, modifiers) => match &self.popup {
+            Message::PopupKey(surface, key, modifiers, text) => match &self.popup {
                 Some(popup) if popup.id != surface => {
-                    crate::focus::deliver(popup.module, key, modifiers)
+                    let module = popup.module;
+                    match self.modules.key(module, &key, modifiers, text.as_deref()) {
+                        crate::focus::Keyed::Taken => crate::focus::unfocus(),
+                        crate::focus::Keyed::Pass => {
+                            crate::focus::deliver(module, key, modifiers, None)
+                        }
+                        crate::focus::Keyed::Otherwise(message) => {
+                            crate::focus::deliver(module, key, modifiers, Some(message))
+                        }
+                    }
                 }
                 _ => Task::none(),
             },
@@ -450,9 +461,10 @@ impl cosmic::Application for Bar {
                 event::Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
                     key,
                     modifiers,
+                    text,
                     ..
                 }) if status == event::Status::Ignored && crate::focus::wanted(&key, modifiers) => {
-                    Some(Message::PopupKey(id, key, modifiers))
+                    Some(Message::PopupKey(id, key, modifiers, text))
                 }
                 // A layer surface learns its width from the compositor's configure,
                 // as `Opened` first and `Resized` on every change after.

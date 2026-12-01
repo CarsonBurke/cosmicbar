@@ -12,7 +12,7 @@ permissions:
 jobs:
   linux-x86_64:
     runs-on: ubuntu-24.04
-    # The image sets the floor the binaries need (glibc 2.41, libecal-2.0.so.3);
+    # The image sets the floor the binaries need (glibc 2.39, libecal-2.0.so.3);
     # see contrib/dist.sh.
     container: debian:trixie
     steps:

@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>cosmicbar · control center mockup</title>
+<style>
+:root{
+  --crust:#11111b; --mantle:#181825; --base:#1e1e2e; --s0:#313244; --s1:#45475a;
+  --text:#cdd6f4; --sub:#a6adc8; --faint:#7f849c;
+  --acc:#b4befe; --green:#a6e3a1; --yellow:#f9e2af; --peach:#fab387; --red:#f38ba8;
+  --shadow:0 10px 30px rgba(0,0,0,.45), 0 2px 6px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box}
+html{background:#0c0c13;color:var(--text)}
+body{margin:0;font:14px/1.5 "Noto Sans",system-ui,sans-serif}
+.page{max-width:1500px;margin:0 auto;padding:32px 28px 80px}
+h1{font-size:26px;margin:0 0 4px} .lede{color:var(--sub);max-width:90ch}
+.toolbar{display:flex;flex-wrap:wrap;gap:6px;margin:18px 0 12px;align-items:center}
+.toolbar .lbl{color:var(--faint);font-size:12px;text-transform:uppercase;letter-spacing:.06em;margin-right:4px}
+.toolbar button{all:unset;cursor:pointer;padding:5px 11px;border-radius:8px;background:#181825;border:1px solid #2a2a3c;color:var(--sub);font-size:13px}
+.toolbar button[aria-pressed=true]{background:var(--s0);color:var(--text)}
+.notes{color:#bac2de;max-width:95ch} .notes li{margin:4px 0}
+
+/* desktop + bar */
+.stage{position:relative;height:760px;border-radius:14px;border:1px solid #262637;overflow:hidden;
+  background:radial-gradient(1200px 600px at 20% 10%,#1b2340,transparent),radial-gradient(900px 500px at 90% 90%,#2b1d3a,transparent),#101018}
+.bar{position:absolute;left:0;right:0;top:0;height:36px;display:flex;align-items:center;gap:6px;padding:4px 8px;background:rgba(17,17,27,.92)}
+.isl{display:flex;align-items:center;height:28px;border-radius:14px;background:var(--mantle);padding:0 4px;gap:0}
+.cell{display:flex;align-items:center;gap:5px;height:28px;padding:0 9px;border-radius:14px;font-weight:700;font-size:13.5px;color:var(--text);cursor:pointer;white-space:nowrap}
+.cell:hover{background:var(--s0)} .cell.on{background:var(--s1)}
+.cell .m{color:var(--faint)}
+.hair{width:1px;height:12px;background:var(--s0)}
+.grow{flex:1}
+.mid{position:absolute;left:50%;transform:translateX(-50%);display:flex;gap:6px}
+
+/* popover */
+.pop{position:absolute;top:42px;display:flex;align-items:stretch;background:var(--base);border:1px solid var(--s1);
+  border-radius:12px;box-shadow:var(--shadow);overflow:hidden;transition:left .18s ease, width .18s ease}
+.col{width:372px;padding:12px 14px 12px}
+.col.detail{border-left:1px solid var(--s0);background:color-mix(in srgb,var(--mantle) 35%,var(--base));display:flex;flex-direction:column}
+.ghostcol{position:absolute;top:42px;height:560px;border:1px dashed #3b3b55;border-radius:12px;color:#55557a;font-size:12px;
+  display:flex;align-items:center;justify-content:center;pointer-events:none}
+.tiles{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.tile{display:flex;border-radius:10px;background:var(--s0);overflow:hidden;min-height:46px;cursor:pointer}
+.tile .a{flex:1;display:flex;align-items:center;gap:9px;padding:6px 10px;min-width:0}
+.tile .ic{font-size:16px;width:18px;text-align:center}
+.tile .lab{font-weight:600;font-size:12.5px} .tile .sub{font-size:11px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:120px}
+.tile .b{width:28px;display:flex;align-items:center;justify-content:center;border-left:1px solid color-mix(in srgb,var(--crust) 40%,transparent);color:var(--sub);font-size:15px}
+.tile.on{background:var(--acc);color:var(--crust)} .tile.on .sub,.tile.on .b{color:color-mix(in srgb,var(--crust) 72%,transparent)}
+.tile.sel{box-shadow:0 0 0 2px var(--text)} .tile.sel .b{background:color-mix(in srgb,var(--crust) 18%,transparent)}
+.hd{display:flex;align-items:center;gap:6px;margin:14px 0 4px;font:600 11px/1 "Noto Sans";letter-spacing:.07em;text-transform:uppercase;color:var(--faint)}
+.hd .x{margin-left:auto}
+.hd.link{cursor:pointer} .hd.link:hover{color:var(--sub)} .hd.sel{color:var(--text)}
+.sl{display:flex;align-items:center;gap:8px;margin:6px 0}
+.sl .ic{width:18px;text-align:center;color:var(--sub)}
+.sl .val{width:28px;text-align:right;color:var(--sub);font-size:12px}
+.sl .dev{flex:none;width:132px}
+.track{flex:1;height:6px;border-radius:3px;background:var(--s0);position:relative}
+.track i{position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:var(--acc)}
+.track b{position:absolute;top:50%;width:14px;height:14px;margin:-7px 0 0 -7px;border-radius:50%;background:var(--text);box-shadow:0 0 0 3px var(--base)}
+.track.muted i{background:var(--s1)}
+.chip{all:unset;cursor:pointer;display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border-radius:7px;background:var(--s0);
+  color:var(--text);font:500 12px/1 "Noto Sans";white-space:nowrap;max-width:132px;overflow:hidden;text-overflow:ellipsis}
+.chip:hover{background:var(--s1)} .chip.sel{box-shadow:0 0 0 2px var(--text)}
+.chip.acc{background:var(--acc);color:var(--crust)} .chip.ghost{background:transparent;color:var(--sub)}
+.chip .t{overflow:hidden;text-overflow:ellipsis}
+.modes{display:flex;gap:5px;align-items:center;padding-left:26px;margin-top:4px}
+.row{display:flex;align-items:center;gap:9px;padding:6px 8px;margin:0 -8px;border-radius:8px}
+.row.press{cursor:pointer} .row.press:hover{background:var(--s0)}
+.row .main{flex:1;min-width:0} .row .l1{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .l2{font-size:11.5px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .ic{width:18px;text-align:center;color:var(--sub)}
+.row.cur .l1{color:var(--green)}
+.radio{width:14px;height:14px;border-radius:50%;border:2px solid var(--s1);flex:none}
+.radio.on{border-color:var(--acc);background:radial-gradient(circle,var(--acc) 40%,transparent 45%)}
+.dhead{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.dhead .t{font-weight:700;font-size:15px;flex:1}
+.switch{width:34px;height:20px;border-radius:10px;background:var(--acc);position:relative;flex:none}
+.switch::after{content:"";position:absolute;right:3px;top:3px;width:14px;height:14px;border-radius:50%;background:var(--crust)}
+.switch.off{background:var(--s1)} .switch.off::after{right:auto;left:3px;background:var(--sub)}
+.kv{display:grid;grid-template-columns:80px 1fr;gap:2px 10px;font-size:12px;color:var(--sub);margin:4px 0 2px}
+.kv span:nth-child(odd){color:var(--faint)}
+.foot{margin-top:auto;padding-top:10px;display:flex;gap:6px;justify-content:flex-end}
+.green{color:var(--green)} .yel{color:var(--yellow)} .faint{color:var(--faint)}
+.spacer{height:1px;background:var(--s0);margin:10px -14px}
+</style>
+</head>
+<body>
+<div class="page">
+<h1>Control center: tiles on the left, the dedicated menu on the right</h1>
+<p class="lede">Clicking a status cell opens the control center with that cell's own menu beside it. The control center is always the left column and stays in the same place on screen. The right column is the dedicated menu: Wi-Fi, Bluetooth, Sound or Display. A chevron in the control center switches the right column in place. The popover is placed from its <em>two-column</em> width from the start, so opening a menu never moves the control center or pushes the popover off screen. Notifications and updates are back in the centre of the bar.</p>
+
+<div class="toolbar"><span class="lbl">click</span>
+  <button data-s="wifi" aria-pressed="true">Wi-Fi cell</button>
+  <button data-s="bt">Bluetooth cell</button>
+  <button data-s="sound">volume / mic cell</button>
+  <button data-s="display">brightness cell</button>
+  <button data-s="none">group:status (keybind)</button>
+  <span class="lbl" style="margin-left:14px">ghost frame</span>
+  <button id="ghost" aria-pressed="false">show reserved width</button>
+</div>
+
+<div class="stage" id="stage"></div>
+
+<h3>What changes from the shipped build</h3>
+<ul class="notes">
+<li><b>Members.</b> <code>status</code> becomes network, bluetooth, volume, brightness and idle_inhibitor. <code>notifications</code> and <code>updates</code> go back to the centre, after the clock. The do-not-disturb tile goes with them; the notifications popup keeps its own DND control.</li>
+<li><b>Every member has a dedicated menu</b> except Stay awake, which is a plain switch. Clicking a cell opens control center plus that menu, and the matching tile, header or chip is outlined. The tile chevrons, the device chips on the Sound sliders and the display chevrons all switch the right column. Pressing the outlined one again closes the right column and leaves the control center open.</li>
+<li><b>Headers.</b> The control center gets <b>Sound</b> and <b>Display</b> section headers, each one a link to its menu (Sound → devices; Display → per-display detail and modes).</li>
+<li><b>Placement.</b> The popover is anchored by its right column. The right column sits under the clicked cell, the control center extends to the left, and the whole popover is clamped to the output edges. With no menu open (a keybind toggle), the control center still takes the left column's position and the right column's space stays reserved but empty, so a chevron press only grows the popover into space it already owns. Use the ghost-frame toggle to see that space.</li>
+<li><b>Out of the status group:</b> the media player, app streams and mlq. They keep their own cells and popups.</li>
+</ul>
+</div>
+
+<script>
+const S={wifi:true, bt:true};
+const pct=v=>`<div class="track"><i style="width:${v}%"></i><b style="left:${v}%"></b></div>`;
+let state='wifi', ghost=false;
+
+function bar(sel){
+  const c=(k,html,extra='')=>`<span class="cell ${sel&&sel===k?'on':''}" data-cell="${k}" ${extra}>${html}</span>`;
+  return `<div class="bar">
+   <div class="isl">${c('','󰀻 ')}</div>
+   <div class="isl"><span class="cell"><span class="m">1</span> ▣ ▣ ▣</span><span class="cell"><span class="m">2</span> ▣</span><span class="cell m">○</span></div>
+   <div class="mid">
+     <div class="isl"><span class="cell">⚙ 19%</span><span class="hair"></span><span class="cell">▤ 24G</span><span class="hair"></span><span class="cell">▭ 4.0G</span></div>
+     <div class="isl"><span class="cell">📅 12-01</span><span class="hair"></span><span class="cell">09:41</span></div>
+     <div class="isl"><span class="cell">⇩</span><span class="hair"></span><span class="cell">🔔</span><span class="hair"></span><span class="cell">▦</span></div>
+   </div>
+   <div class="grow"></div>
+   <div class="isl"><span class="cell green">⩓ swing-v8 · 27s</span></div>
+   <div class="isl"><span class="cell m">❚❚ Helium</span></div>
+   <div class="isl" id="status">
+     ${c('wifi','📶')}<span class="hair"></span>${c('bt','ᛒ')}<span class="hair"></span>${c('sound','<span class="m">🎙 98%</span>')}<span class="hair"></span>${c('sound2','🔊 40%')}<span class="hair"></span>${c('display','☾ 13%')}<span class="hair"></span>${c('idle','◎')}
+   </div>
+   <div class="isl"><span class="cell">⏻</span></div>
+  </div>`;
+}
+
+function cc(sel){
+  const tile=(k,ic,lab,sub,on,chev=true)=>`<div class="tile ${on?'on':''} ${sel===k?'sel':''}" data-s="${chev?k:''}"><div class="a"><span class="ic">${ic}</span><div style="min-width:0"><div class="lab">${lab}</div><div class="sub">${sub}</div></div></div>${chev?`<div class="b">${sel===k?'‹':'›'}</div>`:''}</div>`;
+  return `<div class="col">
+    <div class="tiles">
+      ${tile('wifi','📶','Wi-Fi','Top Floor · 62%',true)}
+      ${tile('bt','ᛒ','Bluetooth','no device',true)}
+      ${tile('idle','◎','Stay awake','off',false,false)}
+    </div>
+    <div class="hd link ${sel==='sound'?'sel':''}" data-s="sound">Sound <span class="x">${sel==='sound'?'‹':'›'}</span></div>
+    <div class="sl"><span class="ic">🔊</span>${pct(40)}<span class="val">40</span><span class="dev"><button class="chip ${sel==='sound'?'sel':''}" data-s="sound"><span class="t">USB Audio S/PDIF</span> ›</button></span></div>
+    <div class="sl"><span class="ic faint">🎙</span><div class="track muted"><i style="width:98%"></i><b style="left:98%"></b></div><span class="val faint">98</span><span class="dev"><button class="chip ${sel==='sound'?'sel':''}" data-s="sound"><span class="t">Razer Seiren Mini</span> ›</button></span></div>
+    <div class="hd link ${sel==='display'?'sel':''}" data-s="display">Display <span class="x">${sel==='display'?'‹':'›'}</span></div>
+    <div class="sl"><span class="ic">☾</span>${pct(13)}<span class="val">13</span><span class="dev faint" style="font-size:12px">HDMI-A-2</span></div>
+    <div class="sl"><span class="ic">☾</span>${pct(10)}<span class="val">10</span><span class="dev faint" style="font-size:12px">DP-4</span></div>
+    <div class="modes"><span class="faint" style="font-size:11px">modes</span><button class="chip">day</button><button class="chip acc">night</button><button class="chip ghost">+</button></div>
+  </div>`;
+}
+
+const detail={
+ wifi:()=>`<div class="dhead"><span class="t">Wi-Fi</span><span class="switch"></span></div>
+   <div class="row cur"><span class="ic">📶</span><div class="main"><div class="l1">Top Floor</div><div class="l2">connected · 5.7 GHz · 400 Mb/s · wpa2</div></div><button class="chip ghost">disconnect</button></div>
+   <div class="kv"><span>ipv4</span><span>10.0.0.197/24</span><span>gateway</span><span>10.0.0.1</span><span>traffic</span><span>↓ 17 kB/s ↑ 1 kB/s</span><span>also up</span><span>tailscale0</span></div>
+   <div class="hd">Saved</div>
+   ${[['Main Floor','wifi'],['tailscale0','vpn · up'],['Wired connection 1','ethernet']].map(([n,d])=>`<div class="row press"><span class="ic">${d.startsWith('wifi')?'📶':d.startsWith('vpn')?'⛨':'⇆'}</span><div class="main"><div class="l1">${n}</div><div class="l2">${d}</div></div><button class="chip">${d.includes('up')?'down':'up'}</button></div>`).join('')}
+   <div class="hd">Nearby <span class="x"><button class="chip ghost">⟳</button></span></div>
+   ${[['Burke-2.4G','79% · 2.4 GHz · wpa2'],['Burke-5G','57% · 5 GHz · wpa3'],['Rec Room','30% · 5 GHz · wpa2']].map(([n,d])=>`<div class="row press"><span class="ic">📶</span><div class="main"><div class="l1">${n}</div><div class="l2">${d}</div></div><button class="chip">join</button></div>`).join('')}
+   <div class="foot"><button class="chip ghost">airplane mode</button></div>`,
+ bt:()=>`<div class="dhead"><span class="t">Bluetooth</span><span class="switch"></span></div>
+   <div class="hd">Paired</div>
+   ${[['WH-1000XM5','headphones · 82%','connect'],['MX Keys','keyboard · 80%','connect'],['Pixel 9','phone','connect']].map(([n,d,a])=>`<div class="row press"><span class="ic">ᛒ</span><div class="main"><div class="l1">${n}</div><div class="l2">${d}</div></div><button class="chip">${a}</button></div>`).join('')}
+   <div class="hd">Nearby <span class="x"><button class="chip acc">scanning…</button></span></div>
+   ${[['JBL Flip 6','speaker'],['Unknown device','−78 dBm']].map(([n,d])=>`<div class="row press"><span class="ic faint">ᛒ</span><div class="main"><div class="l1">${n}</div><div class="l2">${d}</div></div><button class="chip">pair</button></div>`).join('')}
+   <div class="foot"><span class="faint" style="font-size:11.5px;margin-right:auto">scan stops when this closes</span></div>`,
+ sound:()=>`<div class="dhead"><span class="t">Sound</span></div>
+   <div class="hd">Output</div>
+   ${[['USB Audio S/PDIF',1],['USB Audio Front Headphones',0],['Radeon HDMI · DP-4',0]].map(([n,on])=>`<div class="row press"><span class="radio ${on?'on':''}"></span><div class="main"><div class="l1">${n}</div></div><span class="faint" style="font-size:12px">${on?'40%':'100%'}</span></div>`).join('')}
+   <div class="hd">Input</div>
+   ${[['Razer Seiren Mini',1],['USB Audio Rear Input',0],['USB Audio Front Microphone',0]].map(([n,on])=>`<div class="row press"><span class="radio ${on?'on':''}"></span><div class="main"><div class="l1">${n}</div></div><span class="faint" style="font-size:12px">${on?'98% · muted':'100%'}</span></div>`).join('')}
+   <div class="foot"><button class="chip ghost">sound settings</button></div>`,
+ display:()=>`<div class="dhead"><span class="t">Display</span></div>
+   ${[['HDMI-A-2','DDC/CI · Dell U2723QE',13,'contrast 75'],['DP-4','DDC/CI · LG 27GP950',10,'contrast 70']].map(([n,d,v,c])=>`<div class="row" style="margin-top:2px"><span class="ic">▭</span><div class="main"><div class="l1">${n}</div><div class="l2">${d}</div></div></div>
+     <div class="sl" style="padding-left:26px"><span class="ic faint">☾</span>${pct(v)}<span class="val">${v}</span></div>
+     <div class="sl" style="padding-left:26px"><span class="ic faint">◐</span>${pct(parseInt(c.split(' ')[1]))}<span class="val">${c.split(' ')[1]}</span></div>`).join('')}
+   <div class="hd">Modes</div>
+   ${[['day','HDMI 60 · DP 55',0],['night','HDMI 13 · DP 10',1]].map(([n,d,on])=>`<div class="row press"><span class="radio ${on?'on':''}"></span><div class="main"><div class="l1">${n}</div><div class="l2">${d}</div></div><button class="chip ghost">edit</button></div>`).join('')}
+   <div class="foot"><button class="chip">save current as mode…</button></div>`,
+};
+
+function render(){
+  const stage=document.getElementById('stage');
+  const sel=state==='none'?null:state;
+  const cellKey=state==='sound'?'sound2':state;
+  stage.innerHTML=bar(state==='none'?'':cellKey);
+  const W=stage.clientWidth, COL=372, TWO=COL*2+1, M=8;
+  const st=document.getElementById('status').getBoundingClientRect(), sr=stage.getBoundingClientRect();
+  const cell=stage.querySelector(`[data-cell="${state==='none'?'wifi':cellKey}"]`).getBoundingClientRect();
+  // Anchor: the right column's centre under the clicked cell (or the island for a keybind), clamped to the output.
+  const cx=(state==='none'?(st.left+st.right)/2:(cell.left+cell.right)/2)-sr.left;
+  let left=cx-COL-COL/2; left=Math.max(M,Math.min(left,W-TWO-M));
+  const pop=document.createElement('div'); pop.className='pop'; pop.style.left=left+'px';
+  pop.innerHTML=cc(sel)+(sel&&detail[sel]?`<div class="col detail">${detail[sel]()}</div>`:'');
+  if(ghost||!sel){ const g=document.createElement('div'); g.className='ghostcol'; g.style.left=(left+COL+1)+'px'; g.style.width=COL+'px'; g.style.display=ghost?'flex':'none'; g.textContent='reserved for the menu'; stage.appendChild(g); }
+  stage.appendChild(pop);
+  stage.querySelectorAll('[data-s]').forEach(el=>el.addEventListener('click',e=>{e.stopPropagation(); const k=el.dataset.s; if(!k) return; state=(state===k)?'none':k; sync();}));
+  stage.querySelectorAll('[data-cell]').forEach(el=>el.addEventListener('click',()=>{let k=el.dataset.cell; if(k==='sound2') k='sound'; if(k==='idle') return; state=k; sync();}));
+}
+function sync(){ document.querySelectorAll('.toolbar button[data-s]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.s===state)); render(); }
+document.querySelectorAll('.toolbar button[data-s]').forEach(b=>b.addEventListener('click',()=>{state=b.dataset.s; sync();}));
+document.getElementById('ghost').addEventListener('click',e=>{ghost=!ghost; e.target.setAttribute('aria-pressed',ghost); render();});
+window.addEventListener('resize',render);
+sync();
+</script>
+</body>
+</html>

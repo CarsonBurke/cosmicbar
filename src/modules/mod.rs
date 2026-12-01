@@ -402,12 +402,6 @@ macro_rules! modules {
                         .collect();
                     dismissed = gone.into_iter().map(|id| self.dismissed(id)).collect();
                     new.into_iter().for_each(|id| self.opened(id));
-                    // Lists disclosed in a popup belong to it: the next one
-                    // opens folded, whichever member it opens on. Moving
-                    // between members of one group keeps them.
-                    if before.map(|open| open.id) != open.map(|open| open.id) {
-                        self.volume.collapse();
-                    }
                     let table = self.group.table(open);
                     self.cpu.set_table(table);
                     self.memory.set_table(table);

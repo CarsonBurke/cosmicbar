@@ -60,9 +60,6 @@ const ICON_EDIT: &str = "\u{f03eb}";
 const ICON_DELETE: &str = "\u{f01b4}";
 /// nf-md-close: leave the editor without saving.
 const ICON_CANCEL: &str = "\u{f0156}";
-/// nf-md-radiobox_marked / nf-md-radiobox_blank: the mode in effect.
-const ICON_ACTIVE: &str = "\u{f043e}";
-const ICON_INACTIVE: &str = "\u{f043d}";
 /// A wedged i2c bus must not pin a task forever.
 const DDC_TIMEOUT: Duration = Duration::from_secs(5);
 /// Re-read interval while the popup is open, so a change made elsewhere shows up.
@@ -608,6 +605,18 @@ impl State {
         )
     }
 
+    /// The display menu beside the quick settings: the popup under a title,
+    /// since nothing above it in that column names what it is about.
+    pub fn menu(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
+        let popup = self.popup(ctx)?;
+        Some(
+            Card::new()
+                .block(popup::title("Display", ctx))
+                .card(Some(popup))
+                .build(),
+        )
+    }
+
     /// One slider per display, as the quick settings show them: the display's
     /// level, and its name, or that a write to it is still going out — a DDC
     /// write takes a third of a second, and a slider that only looks applied
@@ -764,8 +773,8 @@ impl State {
                 continue;
             }
             let (radio, color) = match active == Some(index) {
-                true => (ICON_ACTIVE, palette.accent()),
-                false => (ICON_INACTIVE, palette.muted()),
+                true => (popup::RADIO_ON, palette.accent()),
+                false => (popup::RADIO_OFF, palette.muted()),
             };
             let label = widget::Row::new()
                 .push(

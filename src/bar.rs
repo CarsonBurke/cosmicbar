@@ -249,9 +249,9 @@ pub struct Bar {
     closing: Option<SurfaceId>,
     /// Where each clickable cell is, for anchoring its popup.
     tracker: Tracker,
-    /// The bar surface switched to Exclusive keyboard interactivity for a
-    /// popup without a grab, if any.
-    exclusive: Option<SurfaceId>,
+    /// The bar surface whose keyboard interactivity is not None, for the
+    /// popup that hangs from it, and what it is; see `keyboard`.
+    keyboard: Option<(SurfaceId, KeyboardInteractivity)>,
     /// Where the bars' layouts send fold plans, once its subscription is up.
     fold_reporter: Option<crate::overflow::Reporter>,
     /// What each surface shows, as far as updates go: see `view_key`.
@@ -327,7 +327,7 @@ impl cosmic::Application for Bar {
                 popup: None,
                 closing: None,
                 tracker: Tracker::default(),
-                exclusive: None,
+                keyboard: None,
                 fold_reporter: None,
                 revisions: Revisions::default(),
             },
@@ -520,7 +520,9 @@ impl cosmic::Application for Bar {
         // After every message for the same reason as `set_popup` below: a
         // popup leaves by Esc, a toggle, the compositor or its output going
         // away, and the keyboard has to come back on every one of those paths.
-        let task = Task::batch([task, self.keyboard()]);
+        // Chained ahead of the rest, as a grab is only given the keyboard if
+        // the compositor already has the interactivity when it arrives.
+        let task = self.keyboard().chain(task);
         // Extensions are told which popup is open here rather than at each site
         // that opens or closes one: the compositor dismisses popups on its own,
         // so the only reliable moment is after whatever just happened.
@@ -703,10 +705,8 @@ impl Bar {
             } else {
                 Layer::Top
             },
-            // OnDemand (not None): a wlr-layer-shell popup grab is only
-            // granted to a surface that can take keyboard focus, and the
-            // grab is what dismisses a popup when you click elsewhere.
-            keyboard_interactivity: KeyboardInteractivity::OnDemand,
+            // None until a popup hangs from it; see `keyboard`.
+            keyboard_interactivity: KeyboardInteractivity::None,
             anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
             output: IcedOutput::Output(output),
             namespace: "cosmicbar".into(),
@@ -779,40 +779,49 @@ impl Bar {
         Task::batch(tasks)
     }
 
-    /// Give the bar the keyboard while a popup without a grab is up, and hand
-    /// it back once that popup is gone.
+    /// Let the bar a popup hangs from take the keyboard while it is up, and
+    /// no bar at any other time.
     ///
-    /// A popup opened from a keybind has no input serial, so it gets no grab
-    /// and the compositor gives no surface of ours the keyboard: its keys
-    /// would go to the window that had focus. Exclusive interactivity on the
-    /// bar it hangs from takes the keyboard for as long as it is up (keys then
-    /// reach the popup through `focus`), and OnDemand gives it back: the
-    /// compositor returns focus to whatever had it, since nothing of ours was
-    /// clicked. A pointer-opened popup needs none of this - the click already
-    /// gave the bar on-demand focus.
+    /// A bar takes no keyboard of its own: a click on a cell would otherwise
+    /// leave the keyboard on the bar, so that after picking a window from the
+    /// taskbar, or glancing at the calendar, typing goes nowhere until the
+    /// user clicks the window. niri keeps an on-demand layer's focus until
+    /// something else is clicked, and activating a window over IPC does not
+    /// end it.
+    ///
+    /// A pointer-opened popup grabs, and a compositor only hands a grab the
+    /// keyboard if the layer it hangs from can take it, so its bar is
+    /// OnDemand while it is up. This is sent ahead of the popup (see
+    /// `update`), and libcosmic commits it at once, so the compositor has it
+    /// before the grab. A keybind-opened popup has no input serial to grab
+    /// with, so nothing would give it the keyboard: its bar is Exclusive
+    /// instead, and keys reach the popup through `focus`. Either way, None
+    /// once the popup is gone hands the keyboard straight back.
     fn keyboard(&mut self) -> Task<Message> {
-        let wanted = self
-            .popup
-            .as_ref()
-            .filter(|popup| !popup.grab)
-            .map(|popup| popup.parent);
-        if wanted == self.exclusive {
+        let wanted = self.popup.as_ref().map(|popup| {
+            let interactivity = match popup.grab {
+                true => KeyboardInteractivity::OnDemand,
+                false => KeyboardInteractivity::Exclusive,
+            };
+            (popup.parent, interactivity)
+        });
+        if wanted == self.keyboard {
             return Task::none();
         }
-        let previous = std::mem::replace(&mut self.exclusive, wanted);
+        let previous = std::mem::replace(&mut self.keyboard, wanted);
         let mut tasks = Vec::new();
-        // A bar that went with its output has no interactivity to restore.
-        if let Some(previous) = previous.filter(|surface| self.has_bar(*surface)) {
+        // A bar that went with its output has nothing to hand back, and one
+        // the popup still hangs from is set below.
+        if let Some((previous, _)) = previous.filter(|&(surface, _)| {
+            self.has_bar(surface) && wanted.is_none_or(|(wanted, _)| wanted != surface)
+        }) {
             tasks.push(set_keyboard_interactivity(
                 previous,
-                KeyboardInteractivity::OnDemand,
+                KeyboardInteractivity::None,
             ));
         }
-        if let Some(wanted) = wanted {
-            tasks.push(set_keyboard_interactivity(
-                wanted,
-                KeyboardInteractivity::Exclusive,
-            ));
+        if let Some((surface, interactivity)) = wanted {
+            tasks.push(set_keyboard_interactivity(surface, interactivity));
         }
         Task::batch(tasks)
     }
@@ -1898,11 +1907,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_held_back_keybind_popup_has_the_keyboard_while_it_waits() {
+        use KeyboardInteractivity::{Exclusive, OnDemand};
         let mut h = Harness::new();
         h.toggle(A);
         let old = h.id();
+        let pointer = h.parent;
         h.opened();
-        assert_eq!(h.bar.exclusive, None, "a grabbing popup needs no help");
+        assert_eq!(
+            h.bar.keyboard,
+            Some((pointer, OnDemand)),
+            "lets the grab have it"
+        );
 
         // A keybind opens B on another bar while A is torn down. The keyboard
         // moves at once, or typing would reach the window under the popup
@@ -1911,17 +1926,43 @@ mod tests {
         let _ = h.bar.toggle_popup(keybind, B, false);
         h.step(Message::CursorLeft);
         assert!(!h.bar.popup.as_ref().unwrap().requested, "held back");
-        assert_eq!(h.bar.exclusive, Some(keybind));
+        assert_eq!(h.bar.keyboard, Some((keybind, Exclusive)));
         let (sent, _) = h.done(old);
         assert_eq!(sent, [Sent::Open(h.id())]);
-        assert_eq!(h.bar.exclusive, Some(keybind));
+        assert_eq!(h.bar.keyboard, Some((keybind, Exclusive)));
 
         // Dropped before it was ever sent, it gives the keyboard straight back.
         h.toggle(A);
         let _ = h.bar.toggle_popup(keybind, B, false);
         h.step(Message::CursorLeft);
         h.step(Message::ClosePopup);
-        assert_eq!((h.bar.popup.is_none(), h.bar.exclusive), (true, None));
+        assert_eq!((h.bar.popup.is_none(), h.bar.keyboard), (true, None));
+    }
+
+    #[tokio::test]
+    async fn interactivity_reaches_the_compositor_before_the_popup() {
+        use cosmic::iced::runtime::{Action, platform_specific, task};
+        use futures::{FutureExt, StreamExt};
+        use platform_specific::wayland::{self, layer_surface, popup};
+
+        let mut h = Harness::new();
+        let mut stream = task::into_stream(h.bar.update(Message::Toggle(h.parent, A))).unwrap();
+        let mut order = Vec::new();
+        while let Some(Some(action)) = stream.next().now_or_never() {
+            match action {
+                Action::PlatformSpecific(platform_specific::Action::Wayland(
+                    wayland::Action::LayerSurface(layer_surface::Action::KeyboardInteractivity {
+                        keyboard_interactivity,
+                        ..
+                    }),
+                )) => order.push(format!("{keyboard_interactivity:?}")),
+                Action::PlatformSpecific(platform_specific::Action::Wayland(
+                    wayland::Action::Popup(popup::Action::Popup { .. }),
+                )) => order.push("popup".into()),
+                _ => {}
+            }
+        }
+        assert_eq!(order, ["OnDemand", "popup"]);
     }
 
     #[tokio::test]

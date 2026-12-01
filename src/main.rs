@@ -30,6 +30,26 @@ mod theme;
 mod toggle;
 mod tracked;
 
+const USAGE: &str = "\
+Usage: cosmicbar [COMMAND]
+
+With no command, start the bar. A command is sent to the bar already running
+on this Wayland display.
+
+Commands:
+  toggle <module>          open or close a module's popup
+                           (a module, group:<name> or extension:<name>)
+  close                    close the open popup
+  reload                   re-read the config and brightness modes
+  brightness-mode [name]   apply a brightness mode, or step to the next one
+
+Options:
+  -h, --help               print this help
+  -V, --version            print the version
+
+Config: $XDG_CONFIG_HOME/cosmicbar/config.toml
+";
+
 fn main() -> cosmic::iced::Result {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("warn,cosmicbar=info"),
@@ -38,6 +58,19 @@ fn main() -> cosmic::iced::Result {
 
     // `cosmicbar toggle network` talks to the running bar instead of starting one.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Answered before the config is read: neither depends on it, and a
+    // packaging script asking for the version should not log a config error.
+    match args.first().map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("cosmicbar {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("--help" | "-h") => {
+            print!("{USAGE}");
+            return Ok(());
+        }
+        _ => {}
+    }
     // Loading placements also registers extension names for command validation.
     let config = config::Config::load();
     if !args.is_empty() {

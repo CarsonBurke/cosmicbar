@@ -1285,6 +1285,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_held_back_keybind_popup_has_the_keyboard_while_it_waits() {
+        let mut h = Harness::new();
+        h.toggle(A);
+        let old = h.id();
+        h.opened();
+        assert_eq!(h.bar.exclusive, None, "a grabbing popup needs no help");
+
+        // A keybind opens B on another bar while A is torn down. The keyboard
+        // moves at once, or typing would reach the window under the popup
+        // for as long as the teardown takes.
+        let keybind = SurfaceId::unique();
+        let _ = h.bar.toggle_popup(keybind, B, false);
+        h.step(Message::CursorLeft);
+        assert!(!h.bar.popup.as_ref().unwrap().requested, "held back");
+        assert_eq!(h.bar.exclusive, Some(keybind));
+        let (sent, _) = h.done(old);
+        assert_eq!(sent, [Sent::Open(h.id())]);
+        assert_eq!(h.bar.exclusive, Some(keybind));
+
+        // Dropped before it was ever sent, it gives the keyboard straight back.
+        h.toggle(A);
+        let _ = h.bar.toggle_popup(keybind, B, false);
+        h.step(Message::CursorLeft);
+        h.step(Message::ClosePopup);
+        assert_eq!((h.bar.popup.is_none(), h.bar.exclusive), (true, None));
+    }
+
+    #[tokio::test]
     async fn popup_closed_before_it_opened_arms_the_backstop() {
         let mut h = Harness::new();
         h.toggle(A);

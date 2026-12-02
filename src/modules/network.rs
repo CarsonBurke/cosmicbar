@@ -32,8 +32,7 @@ use anyhow::Context as _;
 use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::futures::{SinkExt, Stream, StreamExt, channel::mpsc::Sender};
-use cosmic::iced::widget::keyed;
-use cosmic::iced::{Length, Subscription};
+use cosmic::iced::Subscription;
 use cosmic::widget;
 use zbus::message::{Message as BusMessage, Type as MessageType};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
@@ -963,11 +962,12 @@ impl State {
                 true => usize::MAX,
                 false => NETWORK_LIMIT,
             };
-            let networks = lists.networks.iter().take(shown).fold(
-                keyed::Column::new().spacing(popup::GAP).width(Length::Fill),
-                |networks, &ap| {
-                    networks.push(row_key(&ap.ssid), self.network(ap, wifi, snapshot, ctx))
-                },
+            let networks = crate::keyed::column(
+                lists
+                    .networks
+                    .iter()
+                    .take(shown)
+                    .map(|&ap| (ap.ssid.as_str(), self.network(ap, wifi, snapshot, ctx))),
             );
             rows = rows.push(networks);
             let over = lists.networks.len().saturating_sub(NETWORK_LIMIT);
@@ -1551,17 +1551,6 @@ fn wifi_icon(strength: u8) -> &'static str {
 /// `strength / 25`.
 fn level(strength: u8) -> usize {
     (strength as usize / 25).min(ICON_WIFI.len() - 1)
-}
-
-/// A key that follows one network's row through the list, whatever index it
-/// lands at: keyed by name, a network that appears above it in a scan
-/// inserts a row rather than handing its widget state (the keyboard focus
-/// among it) to the network that used to be below.
-fn row_key(ssid: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::hash::DefaultHasher::new();
-    ssid.hash(&mut hasher);
-    hasher.finish()
 }
 
 /// Wifi band from an access point's channel frequency.

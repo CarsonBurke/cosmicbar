@@ -33,9 +33,7 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::futures::stream::{AbortHandle, Abortable, SelectAll, abortable};
 use cosmic::iced::futures::{SinkExt, Stream, StreamExt, channel::mpsc::Sender};
-use cosmic::iced::advanced::widget::{Operation, Tree, tree};
-use cosmic::iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
-use cosmic::iced::{Alignment, Length, Rectangle, Size, Subscription, Vector};
+use cosmic::iced::{Alignment, Length, Subscription};
 use cosmic::widget;
 use zbus::message::{Message as BusMessage, Type as MessageType};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -622,9 +620,9 @@ impl State {
             if !known.is_empty() {
                 let rows = known
                     .into_iter()
-                    .map(|device| (row_key(&device.path), self.device_row(device, ctx)));
-                card = card.block(keyed(
-                    std::iter::once((row_key(""), popup::section("devices", ctx).into())).chain(rows),
+                    .map(|device| (device.path.as_str(), self.device_row(device, ctx)));
+                card = card.block(crate::keyed::column(
+                    std::iter::once(("", popup::section("devices", ctx).into())).chain(rows),
                 ));
             }
             // How much is in range is the neighbourhood's business, not the
@@ -666,12 +664,12 @@ impl State {
             .align_y(Alignment::Center)
             .into();
         let (named, unnamed) = snapshot.nearby();
-        let mut block: Vec<(u64, Element<'a, Message>)> = vec![(
-            row_key(""),
+        let mut block: Vec<(&str, Element<'a, Message>)> = vec![(
+            "",
             popup::split(popup::section("nearby", ctx), [status]).into(),
         )];
         for device in named {
-            block.push((row_key(&device.path), self.device_row(device, ctx)));
+            block.push((device.path.as_str(), self.device_row(device, ctx)));
         }
         // A device that advertises no name is a beacon, a tag or somebody
         // else's appliance far more often than it is something to pair, and
@@ -679,13 +677,13 @@ impl State {
         // says the scan is hearing things.
         if unnamed > 0 {
             block.push((
-                row_key("unnamed"),
+                "unnamed",
                 popup::detail(format!("+{unnamed} unnamed"), ctx)
                     .class(cosmic::theme::Text::Color(ctx.palette.faint()))
                     .into(),
             ));
         }
-        keyed(block)
+        crate::keyed::column(block)
     }
 
     /// One device: what kind of thing it is, its name, where its last call
@@ -1036,195 +1034,6 @@ fn explain(error: &str) -> String {
         .filter(|reason| !reason.is_empty())
         .unwrap_or(error)
         .to_owned()
-}
-
-// ------------------------------------------------------------------ keyed rows
-
-/// The key a block's child keeps its widget state under: a device's object
-/// path, or a fixed name for the label and the lines around the rows.
-fn row_key(id: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    id.hash(&mut hasher);
-    hasher.finish()
-}
-
-/// A block of rows whose widget state - above all the keyboard focus - is
-/// kept by key rather than by position.
-///
-/// Rows move: a device that connects jumps to the top of the known devices,
-/// one that pairs leaves the nearby list, a scan inserts strangers anywhere
-/// in it. iced matches widget state to children by index, so the focus a
-/// pressed row held would land on whichever device took its place, and the
-/// next Enter would disconnect the wrong headset or pair a stranger's
-/// speaker. iced's own `keyed::Column` does not help here: it only
-/// recognises one run of insertions or removals, and a row moving within an
-/// unchanged list is diffed by index all the same.
-///
-/// So the column's child states are reordered by key before a plain column
-/// diffs them: a row that moved takes its own state along, a new one starts
-/// fresh, and a row that left the block takes its focus with it rather than
-/// passing it on.
-fn keyed<'a>(children: impl IntoIterator<Item = (u64, Element<'a, Message>)>) -> Element<'a, Message> {
-    let (keys, children): (Vec<u64>, Vec<Element<'a, Message>>) = children.into_iter().unzip();
-    Element::new(Keyed {
-        keys,
-        column: popup::column().extend(children).into(),
-    })
-}
-
-struct Keyed<'a> {
-    keys: Vec<u64>,
-    column: Element<'a, Message>,
-}
-
-/// What a child state of the column was last drawn for.
-struct KeyedState(Vec<u64>);
-
-/// `states`, last drawn for `old`, rearranged to line up with `new`: a key
-/// in both keeps its state, a new key gets an empty one that its widget's
-/// own diff fills in.
-fn rekey(states: Vec<Tree>, old: &[u64], new: &[u64]) -> Vec<Tree> {
-    let mut states: Vec<Option<Tree>> = states.into_iter().map(Some).collect();
-    new.iter()
-        .map(|key| {
-            old.iter()
-                .position(|old| old == key)
-                .and_then(|index| states.get_mut(index)?.take())
-                .unwrap_or_else(Tree::empty)
-        })
-        .collect()
-}
-
-impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Keyed<'_> {
-    fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<KeyedState>()
-    }
-
-    fn state(&self) -> tree::State {
-        tree::State::new(KeyedState(self.keys.clone()))
-    }
-
-    fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.column)]
-    }
-
-    fn diff(&mut self, tree: &mut Tree) {
-        let state = tree.state.downcast_mut::<KeyedState>();
-        if state.0 != self.keys
-            && let Some(column) = tree.children.first_mut()
-        {
-            let states = std::mem::take(&mut column.children);
-            column.children = rekey(states, &state.0, &self.keys);
-        }
-        state.0.clone_from(&self.keys);
-        tree.diff_children(std::slice::from_mut(&mut self.column));
-    }
-
-    fn size(&self) -> Size<Length> {
-        self.column.as_widget().size()
-    }
-
-    fn size_hint(&self) -> Size<Length> {
-        self.column.as_widget().size_hint()
-    }
-
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &cosmic::Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        self.column
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
-    }
-
-    fn operate(
-        &mut self,
-        tree: &mut Tree,
-        layout: Layout<'_>,
-        renderer: &cosmic::Renderer,
-        operation: &mut dyn Operation,
-    ) {
-        self.column
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
-    }
-
-    fn update(
-        &mut self,
-        tree: &mut Tree,
-        event: &cosmic::iced::Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &cosmic::Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
-        viewport: &Rectangle,
-    ) {
-        self.column.as_widget_mut().update(
-            &mut tree.children[0],
-            event,
-            layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
-        );
-    }
-
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &cosmic::Renderer,
-    ) -> mouse::Interaction {
-        self.column
-            .as_widget()
-            .mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
-    }
-
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut cosmic::Renderer,
-        theme: &cosmic::Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        self.column.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            layout,
-            cursor,
-            viewport,
-        );
-    }
-
-    fn overlay<'b>(
-        &'b mut self,
-        tree: &'b mut Tree,
-        layout: Layout<'b>,
-        renderer: &cosmic::Renderer,
-        viewport: &Rectangle,
-        translation: Vector,
-    ) -> Option<overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>> {
-        self.column.as_widget_mut().overlay(
-            &mut tree.children[0],
-            layout,
-            renderer,
-            viewport,
-            translation,
-        )
-    }
 }
 
 // ---------------------------------------------------------------- subscription
@@ -2284,27 +2093,6 @@ mod regression_tests {
         assert!(settled(refused("AlreadyConnected"), "AlreadyConnected").is_ok());
         assert!(settled(refused("Failed"), "AlreadyConnected").is_err());
         assert!(settled(Ok(()), "AlreadyConnected").is_ok());
-    }
-
-    #[test]
-    fn row_state_follows_its_device_through_a_reorder() {
-        use cosmic::iced::advanced::widget::Tree as WidgetTree;
-        let state = |key: u64| WidgetTree {
-            state: tree::State::new(key),
-            ..WidgetTree::empty()
-        };
-        let held = |tree: &WidgetTree| match &tree.state {
-            tree::State::Some(_) => Some(*tree.state.downcast_ref::<u64>()),
-            tree::State::None => None,
-        };
-        // [label, a, b, c]: c connects and moves to the top, b leaves, d
-        // arrives. Each keeps its own state, d starts without one, and
-        // nothing inherits b's.
-        let old = [0, 1, 2, 3];
-        let new = [0, 3, 1, 4];
-        let states = rekey(old.iter().map(|&key| state(key)).collect(), &old, &new);
-        let held: Vec<Option<u64>> = states.iter().map(held).collect();
-        assert_eq!(held, [Some(0), Some(3), Some(1), None]);
     }
 
     #[test]

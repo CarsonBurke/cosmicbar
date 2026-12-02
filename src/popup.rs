@@ -349,9 +349,8 @@ pub fn switch_header<'a>(
         )
         .spacing(ROW_GAP + 2.0)
         .align_y(Alignment::Center);
-    let switch = switch.map(|(on, on_press)| {
-        Element::from(crate::toggle::toggle(on, on_press, ctx.palette))
-    });
+    let switch = switch
+        .map(|(on, on_press)| Element::from(crate::toggle::toggle(on, on_press, ctx.palette)));
     split(identity, actions.into_iter().chain(switch))
 }
 
@@ -384,22 +383,16 @@ pub const LABEL_WIDTH: f32 = 76.0;
 /// One labelled reading in a popup block: an optional glyph, its label in the
 /// column every other row of the card shares, and its value.
 ///
-/// Built with [`detail_row`] for a text value, or [`detail_row_with`] for a
-/// value that is a widget of its own (two rates side by side), then turned into
-/// an element wherever an element is expected.
+/// Built with [`detail_row`], then turned into an element wherever an element
+/// is expected.
 pub struct DetailRow<'a> {
     glyph: Option<&'a str>,
     label: Cow<'a, str>,
-    value: Value<'a>,
+    value: Cow<'a, str>,
     color: Option<Color>,
     size: f32,
     faint: Color,
     muted: Color,
-}
-
-enum Value<'a> {
-    Text(Cow<'a, str>),
-    Widget(Element<'a, Message>),
 }
 
 /// A row whose value is text: `ipv4  192.168.1.4/24`.
@@ -408,20 +401,11 @@ pub fn detail_row<'a>(
     value: impl Into<Cow<'a, str>>,
     ctx: &Ctx,
 ) -> DetailRow<'a> {
-    DetailRow::new(label.into(), Value::Text(value.into()), ctx)
-}
-
-/// A row whose value is already a widget, laid out in the value column.
-pub fn detail_row_with<'a>(
-    label: impl Into<Cow<'a, str>>,
-    value: impl Into<Element<'a, Message>>,
-    ctx: &Ctx,
-) -> DetailRow<'a> {
-    DetailRow::new(label.into(), Value::Widget(value.into()), ctx)
+    DetailRow::new(label.into(), value.into(), ctx)
 }
 
 impl<'a> DetailRow<'a> {
-    fn new(label: Cow<'a, str>, value: Value<'a>, ctx: &Ctx) -> Self {
+    fn new(label: Cow<'a, str>, value: Cow<'a, str>, ctx: &Ctx) -> Self {
         Self {
             glyph: None,
             label,
@@ -441,7 +425,7 @@ impl<'a> DetailRow<'a> {
     }
 
     /// The colour of the reading - a temperature's tier, a pool's share -
-    /// instead of the quiet default. Applies to the glyph and to a text value.
+    /// instead of the quiet default. Applies to the glyph and to the value.
     pub fn color(mut self, color: Color) -> Self {
         self.color = Some(color);
         self
@@ -451,14 +435,10 @@ impl<'a> DetailRow<'a> {
 impl<'a> From<DetailRow<'a>> for Element<'a, Message> {
     fn from(row: DetailRow<'a>) -> Self {
         let color = row.color.unwrap_or(row.muted);
-        let value: Element<'a, Message> = match row.value {
-            Value::Text(text) => crate::theme::text(text)
-                .size(row.size)
-                .class(cosmic::theme::Text::Color(color))
-                .width(Length::Fill)
-                .into(),
-            Value::Widget(widget) => widget,
-        };
+        let value = crate::theme::text(row.value)
+            .size(row.size)
+            .class(cosmic::theme::Text::Color(color))
+            .width(Length::Fill);
         widget::Row::new()
             .push_maybe(row.glyph.map(|glyph| {
                 crate::theme::icon_text(glyph)

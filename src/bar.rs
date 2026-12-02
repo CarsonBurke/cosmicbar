@@ -1232,37 +1232,39 @@ impl Bar {
             })
         });
         let implicit = implicit.filter(|_| host.is_none());
-        let regions = [
-            self.region(
-                surface,
-                0,
-                self.config.left.iter().copied(),
-                host,
-                &ctx,
-                &mut fold,
-            ),
-            self.region(
-                surface,
-                1,
-                self.config.center.iter().copied(),
-                host,
-                &ctx,
-                &mut fold,
-            ),
-            self.region(
-                surface,
-                2,
-                implicit
-                    .into_iter()
-                    .chain(self.config.right.iter().copied()),
-                host,
-                &ctx,
-                &mut fold,
-            ),
-        ];
+        let left = self.region(
+            surface,
+            0,
+            self.config.left.iter().copied(),
+            host,
+            &ctx,
+            &mut fold,
+        );
+        // The center splits at the island boundary nearest its middle, so the
+        // regions widget can put the gap there on the bar's midline.
+        let mut start = self.region(
+            surface,
+            1,
+            self.config.center.iter().copied(),
+            host,
+            &ctx,
+            &mut fold,
+        );
+        let end = start.split_off(crate::regions::split(start.len()));
+        let right = self.region(
+            surface,
+            2,
+            implicit
+                .into_iter()
+                .chain(self.config.right.iter().copied()),
+            host,
+            &ctx,
+            &mut fold,
+        );
+        let regions = [left, start, end, right].map(|islands| self.islands(islands));
 
         crate::hover::guard(
-            crate::regions::folding(regions, self.config.height as f32, fold)
+            crate::regions::folding(regions, self.config.height as f32, ctx.scale, fold)
                 .apply(widget::container)
                 .class(crate::theme::bar(ctx.palette))
                 .padding([0.0, 8.0])
@@ -1280,6 +1282,8 @@ impl Bar {
     /// Every cell is registered with `fold`, and a folded one is built all the
     /// same and handed to it to be measured instead of placed. A group's cells
     /// are registered under the group's id, so they fold as one.
+    ///
+    /// The region's islands, in order, for [`Self::islands`] to lay out.
     fn region<'a>(
         &'a self,
         surface: SurfaceId,
@@ -1288,12 +1292,8 @@ impl Bar {
         host: Option<ModuleId>,
         ctx: &Ctx,
         fold: &mut crate::overflow::Fold<'a>,
-    ) -> Element<'a, Message> {
-        let height = Length::Fixed(self.config.height as f32);
-        let mut row = widget::Row::new()
-            .spacing(crate::regions::ISLAND_GAP)
-            .align_y(Alignment::Center)
-            .height(height);
+    ) -> Vec<Element<'a, Message>> {
+        let mut islands = Vec::new();
 
         let mut group: Vec<(ModuleId, usize, Element<'a, Message>)> = Vec::new();
         let mut group_island = None;
@@ -1341,7 +1341,7 @@ impl Bar {
                 let joins =
                     after.is_some_and(|after| last == Some(after)) || island.joins(group_island);
                 if !joins && !group.is_empty() {
-                    row = row.push(self.island_group(
+                    islands.push(self.island_group(
                         surface,
                         group_island,
                         std::mem::take(&mut group),
@@ -1357,10 +1357,18 @@ impl Bar {
             }
         }
         if !group.is_empty() {
-            row = row.push(self.island_group(surface, group_island, group, ctx, fold));
+            islands.push(self.island_group(surface, group_island, group, ctx, fold));
         }
+        islands
+    }
 
-        row.into()
+    /// `islands` side by side, an island gap apart.
+    fn islands<'a>(&self, islands: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+        widget::Row::with_children(islands)
+            .spacing(crate::regions::ISLAND_GAP)
+            .align_y(Alignment::Center)
+            .height(Length::Fixed(self.config.height as f32))
+            .into()
     }
 
     /// The cells `placed` draws: its own, or a group's members' and then the

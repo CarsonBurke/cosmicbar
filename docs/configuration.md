@@ -130,8 +130,12 @@ open.
 
 ## Narrow bars
 
-The center region stays centered when it fits between the edges. On a narrow
-output it moves into the free space; if the regions still don't fit, the
+The center region splits between two of its islands, the boundary nearest
+its middle by count (with an odd count, the middle island goes right), and
+the gap there sits on the bar's center line: the islands before it grow
+leftward and the ones after it rightward, so one side changing width never
+moves the other. A center with a single island is centered whole. On a narrow
+output the center moves into the free space; if the regions still don't fit, the
 least important cells fold into a `⋯` cell one at a time until the rest do.
 The `⋯` cell shows how many it holds, and its popup lists them as they would
 read on the bar: click a row for that cell's popup, right-click it for the

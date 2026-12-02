@@ -1,8 +1,17 @@
 //! Measured bar regions: centered when possible, constrained to the free gap.
 //!
-//! Each region has its own horizontal scroll viewport. If content cannot fit,
-//! large regions share a width cap while small regions keep their natural size;
-//! scrolling reveals the rest without painting or clicking into a neighbour.
+//! The center region is laid out in two halves, split at an island boundary
+//! (see [`split`]): the gap between them sits on the bar's midline, the start
+//! half grows leftward from it and the end half rightward, so a width change in
+//! one half never moves the other. A center with one island has no gap to
+//! center and is centered whole. Only when the halves no longer fit beside the
+//! midline does the pair move into the free space, together.
+//!
+//! Each region, and each center half, has its own horizontal scroll viewport.
+//! If content cannot fit, large regions share a width cap while small regions
+//! keep their natural size, and a capped center shares it between its halves
+//! the same way; scrolling reveals the rest without painting or clicking into
+//! a neighbour.
 //!
 //! Scrolling is the last resort: given a [`Fold`], the widget first decides
 //! which cells a narrow bar should fold away (see [`crate::overflow`]).
@@ -23,31 +32,66 @@ pub const GAP: f32 = 6.0;
 /// Between two islands of one region.
 pub const ISLAND_GAP: f32 = 6.0;
 
+/// Laid out side by side: the left region, the center region's start and end
+/// halves, and the right region.
+const PARTS: usize = 4;
+
+/// Where to split a center of `islands` islands: the start half takes the
+/// first `split(islands)` of them, the end half the rest.
+///
+/// The boundary closest to the middle by count, so two islands split one
+/// each. With an odd count the middle island goes to the end half, the way a
+/// line of centered text puts its odd character after the midline; one island
+/// (or none) leaves the start half empty, and the center is centered whole.
+/// By count rather than width: a split chosen by width would jump from one
+/// boundary to another as a reading changes, which is the shift being avoided.
+pub fn split(islands: usize) -> usize {
+    islands / 2
+}
+
+/// Whether part `index` keeps its end edge in place, so it grows, overflows
+/// and scrolls leftward: the start half of the center, whose end edge is the
+/// gap on the midline, and the right region, whose rightmost controls stay
+/// reachable when it overflows. The other parts start at their leftmost item.
+fn anchored_end(index: usize) -> bool {
+    matches!(index, 1 | 3)
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn regions<'a>(content: [Element<'a, Message>; 3], height: f32) -> Element<'a, Message> {
-    build(content, height, None)
+pub fn regions<'a>(
+    content: [Element<'a, Message>; PARTS],
+    height: f32,
+    scale: f32,
+) -> Element<'a, Message> {
+    build(content, height, scale, None)
 }
 
 /// [`regions`], folding cells away before it scrolls. `fold` carries the
 /// cells to measure and where to send a new plan.
+///
+/// `content` is the left region, the center's two halves split at the island
+/// [`split`] picks, and the right region. `scale` is the output's physical
+/// pixels per logical one, to put the center's gap on the pixel grid.
 pub fn folding<'a>(
-    content: [Element<'a, Message>; 3],
+    content: [Element<'a, Message>; PARTS],
     height: f32,
+    scale: f32,
     fold: Fold<'a>,
 ) -> Element<'a, Message> {
-    build(content, height, Some(fold))
+    build(content, height, scale, Some(fold))
 }
 
 fn build<'a>(
-    content: [Element<'a, Message>; 3],
+    content: [Element<'a, Message>; PARTS],
     height: f32,
+    scale: f32,
     mut fold: Option<Fold<'a>>,
 ) -> Element<'a, Message> {
     let hidden = fold
         .as_mut()
         .map(|fold| std::mem::take(&mut fold.hidden))
         .unwrap_or_default();
-    let captures: [Rc<Cell<bool>>; 3] = std::array::from_fn(|_| Rc::new(Cell::new(false)));
+    let captures: [Rc<Cell<bool>>; PARTS] = std::array::from_fn(|_| Rc::new(Cell::new(false)));
     Element::new(Regions {
         children: content
             .into_iter()
@@ -63,9 +107,7 @@ fn build<'a>(
                 .class(cosmic::theme::iced::Scrollable::Minimal)
                 .width(Length::Shrink)
                 .height(Length::Fixed(height));
-                // Preserve access to the rightmost controls when that edge
-                // overflows; the other regions start at their leftmost item.
-                if index == 2 {
+                if anchored_end(index) {
                     region.anchor_right()
                 } else {
                     region
@@ -75,16 +117,18 @@ fn build<'a>(
             .chain(hidden)
             .collect(),
         height,
+        scale: crate::hairline::sane(scale),
         captures,
         fold,
     })
 }
 
 struct Regions<'a> {
-    /// The three regions, then the cells only measured: see [`Fold::hidden`].
+    /// The [`PARTS`], then the cells only measured: see [`Fold::hidden`].
     children: Vec<Element<'a, Message>>,
     height: f32,
-    captures: [Rc<Cell<bool>>; 3],
+    scale: f32,
+    captures: [Rc<Cell<bool>>; PARTS],
     fold: Option<Fold<'a>>,
 }
 
@@ -209,43 +253,96 @@ impl Widget<Message, Theme, Renderer> for WheelProbe<'_> {
 
 #[derive(Debug)]
 struct Placement {
-    x: [f32; 3],
-    widths: [f32; 3],
+    x: [f32; PARTS],
+    widths: [f32; PARTS],
 }
 
-/// Widths come from the widgets' real layout, including font shaping and padding.
-fn placement(width: f32, natural: [f32; 3]) -> Placement {
-    let count = natural.iter().filter(|&&width| width > 0.0).count();
-    let gap = if count > 1 {
-        GAP.min(width / (count - 1) as f32)
+/// The left, center and right regions' widths for parts of `natural` width:
+/// the center is its halves and, when both show, the island gap between them.
+fn regions_of(natural: [f32; PARTS]) -> [f32; 3] {
+    let [left, start, end, right] = natural;
+    let gap = if start > 0.0 && end > 0.0 {
+        ISLAND_GAP
     } else {
         0.0
     };
-    let available = (width - gap * count.saturating_sub(1) as f32).max(0.0);
+    [left, start + gap + end, right]
+}
+
+/// `gap` between each two of `count` non-empty parts, shrunk so the gaps alone
+/// never take more than `width`.
+fn spacing(gap: f32, width: f32, count: usize) -> f32 {
+    match count {
+        0 | 1 => 0.0,
+        count => gap.min(width / (count - 1) as f32),
+    }
+}
+
+/// `available` shared among parts of `natural` width: every part that fits
+/// under an equal share keeps its natural width, and the rest split what
+/// those leave equally.
+fn share<const N: usize>(available: f32, natural: [f32; N]) -> [f32; N] {
     let mut sorted = natural;
     sorted.sort_by(f32::total_cmp);
     let mut remaining = available;
     let mut cap = 0.0;
     for (index, natural) in sorted.into_iter().enumerate() {
-        cap = remaining / (3 - index) as f32;
+        cap = remaining / (N - index) as f32;
         if natural > cap {
             break;
         }
         remaining -= natural;
     }
-    let widths = natural.map(|natural| natural.min(cap));
-    let left = if widths[0] > 0.0 {
-        widths[0] + gap
+    natural.map(|natural| natural.min(cap))
+}
+
+/// Widths come from the widgets' real layout, including font shaping and
+/// padding; `scale` is physical pixels per logical one.
+fn placement(width: f32, natural: [f32; PARTS], scale: f32) -> Placement {
+    let wanted = regions_of(natural);
+    let count = wanted.iter().filter(|&&width| width > 0.0).count();
+    let gap = spacing(GAP, width, count);
+    let available = (width - gap * count.saturating_sub(1) as f32).max(0.0);
+    let [left, center, right] = share(available, wanted);
+    let halves = [natural[1], natural[2]];
+    let split = halves.iter().all(|&half| half > 0.0);
+    let inner = spacing(ISLAND_GAP, center, if split { 2 } else { 1 });
+    // Only a capped center shares: sharing a fitting one could round a half
+    // a hair under its natural width, which costs it a second layout pass.
+    let [start, end] = if center < wanted[1] {
+        share((center - inner).max(0.0), halves)
     } else {
-        0.0
+        halves
     };
-    let right = width - widths[2] - if widths[2] > 0.0 { gap } else { 0.0 };
+    let lo = if left > 0.0 { left + gap } else { 0.0 };
+    let hi = width - right - if right > 0.0 { gap } else { 0.0 };
+    // How far the center reaches either side of the point it centers: the
+    // middle of the gap between its halves, or the middle of the one it shows.
+    let (before, after) = match split {
+        true => (start + inner / 2.0, end + inner / 2.0),
+        false => (center / 2.0, center / 2.0),
+    };
+    // That point sits on the midline unless the center would then overlap an
+    // edge region; then the halves move into the free space together.
     // Floating point summation can leave the two edges a fraction apart when
     // all three regions exactly fill the bar; never give clamp reversed bounds.
-    let center = ((width - widths[1]) / 2.0).clamp(left, (right - widths[1]).max(left));
+    let fit = |pivot: f32| pivot.clamp(lo + before, (hi - after).max(lo + before));
+    // The edge the center grows from, the start half's end, lands on a
+    // physical pixel: on an odd-width output the midline is half a pixel, and
+    // the gap's edges would blur into the bar. The other edge is the island
+    // gap away, also whole wherever that gap is (at 1, 1.5, 2 and 3). The
+    // regions' origin is the bar's padding, a whole pixel at common scales.
+    let edge = fit(width / 2.0) - before + start;
+    let pivot = fit(crate::hairline::snap(edge, scale) + before - start);
+    let start_x = pivot - before;
     Placement {
-        x: [0.0, center, (width - widths[2]).max(0.0)],
-        widths,
+        x: [
+            0.0,
+            start_x,
+            start_x + start + inner,
+            (width - right).max(0.0),
+        ],
+        widths: [left, start, end, right],
     }
 }
 
@@ -292,7 +389,7 @@ impl Widget<Message, Theme, Renderer> for Regions<'_> {
         if let Some(fold) = &self.fold {
             debug_assert!(
                 {
-                    let shown: Vec<f32> = nodes[..3].iter().map(|node| node.size().width).collect();
+                    let shown = regions_of(std::array::from_fn(|index| nodes[index].size().width));
                     let count = shown.iter().filter(|width| **width > 0.0).count();
                     let measured = shown.iter().sum::<f32>() + GAP * count.saturating_sub(1) as f32;
                     (fold.required_now() - measured).abs() < 0.5
@@ -303,9 +400,9 @@ impl Widget<Message, Theme, Renderer> for Regions<'_> {
                 .downcast_ref::<Sent>()
                 .offer(fold, fold.decide(size.width));
         }
-        nodes.truncate(3);
+        nodes.truncate(PARTS);
         let natural = std::array::from_fn(|index| nodes[index].size().width);
-        let placement = placement(size.width, natural);
+        let placement = placement(size.width, natural, self.scale);
         for (index, ((child, state), node)) in self
             .children
             .iter_mut()
@@ -399,13 +496,13 @@ impl Widget<Message, Theme, Renderer> for Regions<'_> {
                     Event::Mouse(mouse::Event::WheelScrolled {
                         delta: mouse::ScrollDelta::Lines { x: 0.0, y },
                     }) => Some(mouse::ScrollDelta::Lines {
-                        x: if index == 2 { -*y } else { *y },
+                        x: if anchored_end(index) { -*y } else { *y },
                         y: 0.0,
                     }),
                     Event::Mouse(mouse::Event::WheelScrolled {
                         delta: mouse::ScrollDelta::Pixels { x: 0.0, y },
                     }) => Some(mouse::ScrollDelta::Pixels {
-                        x: if index == 2 { -*y } else { *y },
+                        x: if anchored_end(index) { -*y } else { *y },
                         y: 0.0,
                     }),
                     _ => None,
@@ -493,7 +590,7 @@ impl Widget<Message, Theme, Renderer> for Regions<'_> {
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         overlay::from_children(
-            &mut self.children[..3],
+            &mut self.children[..PARTS],
             tree,
             layout,
             renderer,
@@ -516,6 +613,11 @@ mod tests {
         .padding(0)
         .on_press(message)
         .into()
+    }
+
+    /// A center half with nothing in it: the whole center is the other one.
+    fn none() -> Element<'static, Message> {
+        widget::Row::new().into()
     }
 
     fn dispatch(
@@ -596,9 +698,9 @@ mod tests {
                 true => fold.hide(overflow),
                 false => rows[2].insert(0, overflow),
             }
-            let rows =
+            let [left, center, right] =
                 rows.map(|cells| widget::Row::with_children(cells).spacing(ISLAND_GAP).into());
-            let mut content = folding(rows, 24.0, fold);
+            let mut content = folding([left, center, none(), right], 24.0, 1.0, fold);
             let mut tree = Tree::new(&content);
             let node = content.as_widget_mut().layout(
                 &mut tree,
@@ -624,8 +726,8 @@ mod tests {
         // measured off-screen: not drawn, not in the layout.
         let node = build(&[ModuleId::Tray], 125.0);
         assert!(plans.try_recv().is_err());
-        assert_eq!(node.children().len(), 3);
-        assert_eq!(node.children()[2].size().width, 76.0);
+        assert_eq!(node.children().len(), PARTS);
+        assert_eq!(node.children()[3].size().width, 76.0);
         // Room for the tray but not the slack keeps it folded; with the
         // slack it comes back.
         let _ = build(&[ModuleId::Tray], 140.0);
@@ -635,43 +737,120 @@ mod tests {
     }
 
     #[test]
+    fn split_takes_the_boundary_nearest_the_middle_by_count() {
+        assert_eq!([0, 1, 2, 3, 4, 5].map(split), [0, 0, 1, 1, 2, 2]);
+    }
+
+    #[test]
     fn center_stays_at_output_midpoint_when_it_fits() {
-        let plan = placement(1000.0, [100.0, 200.0, 250.0]);
-        assert_eq!(plan.x, [0.0, 400.0, 750.0]);
-        assert_eq!(plan.widths, [100.0, 200.0, 250.0]);
+        let plan = placement(1000.0, [100.0, 200.0, 0.0, 250.0], 1.0);
+        assert_eq!(plan.x, [0.0, 400.0, 600.0, 750.0]);
+        assert_eq!(plan.widths, [100.0, 200.0, 0.0, 250.0]);
+        // A center that is all end half centers the same way.
+        let plan = placement(1000.0, [100.0, 0.0, 200.0, 250.0], 1.0);
+        assert_eq!(plan.x, [0.0, 400.0, 400.0, 750.0]);
+    }
+
+    #[test]
+    fn gap_between_center_halves_sits_on_the_midline() {
+        let plan = placement(1000.0, [100.0, 150.0, 80.0, 250.0], 1.0);
+        assert_eq!(plan.x, [0.0, 347.0, 503.0, 750.0]);
+        assert_eq!(plan.widths, [100.0, 150.0, 80.0, 250.0]);
+    }
+
+    #[test]
+    fn gap_edge_lands_on_the_pixel_grid_beside_a_half_pixel_midline() {
+        // 1001 / 2 - 3 = 497.5: the gap's edges move half a pixel right.
+        let plan = placement(1001.0, [100.0, 150.0, 80.0, 250.0], 1.0);
+        assert_eq!(plan.x, [0.0, 348.0, 504.0, 751.0]);
+        for scale in [1.25, 1.5, 5.0 / 3.0, 2.0] {
+            let plan = placement(1001.0, [100.0, 150.3, 80.0, 250.0], scale);
+            let edge = (plan.x[1] + plan.widths[1]) * scale;
+            assert!((edge - edge.round()).abs() < 1e-3, "{scale}");
+            assert!((plan.x[2] - plan.x[1] - plan.widths[1] - ISLAND_GAP).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn a_center_half_changing_width_never_moves_the_other() {
+        // Up to the edge regions, each half grows away from the midline.
+        for start in [1.0, 150.0, 391.0] {
+            let plan = placement(1000.0, [100.0, start, 80.0, 250.0], 1.0);
+            assert_eq!(plan.x[1] + plan.widths[1], 497.0);
+            assert_eq!(plan.x[2], 503.0);
+        }
+        for end in [1.0, 80.0, 241.0] {
+            let plan = placement(1000.0, [100.0, 150.0, end, 250.0], 1.0);
+            assert_eq!(plan.x[1], 347.0);
+            assert_eq!(plan.x[2], 503.0);
+        }
+    }
+
+    #[test]
+    fn a_half_too_wide_for_its_side_moves_the_pair_into_the_free_space() {
+        let plan = placement(1000.0, [300.0, 300.0, 80.0, 100.0], 1.0);
+        assert_eq!(plan.x, [0.0, 306.0, 612.0, 900.0]);
+        assert_eq!(plan.widths, [300.0, 300.0, 80.0, 100.0]);
+        let mirror = placement(1000.0, [100.0, 80.0, 300.0, 300.0], 1.0);
+        assert_eq!(mirror.x, [0.0, 308.0, 394.0, 700.0]);
     }
 
     #[test]
     fn asymmetric_edges_shift_center_without_shrinking_content_that_fits() {
-        let plan = placement(952.0, [60.0, 200.0, 600.0]);
-        assert_eq!(plan.x, [0.0, 146.0, 352.0]);
-        assert_eq!(plan.widths, [60.0, 200.0, 600.0]);
-        let mirror = placement(952.0, [600.0, 200.0, 60.0]);
-        assert_eq!(mirror.x, [0.0, 606.0, 892.0]);
+        let plan = placement(952.0, [60.0, 200.0, 0.0, 600.0], 1.0);
+        assert_eq!(plan.x, [0.0, 146.0, 346.0, 352.0]);
+        assert_eq!(plan.widths, [60.0, 200.0, 0.0, 600.0]);
+        let mirror = placement(952.0, [600.0, 200.0, 0.0, 60.0], 1.0);
+        assert_eq!(mirror.x, [0.0, 606.0, 806.0, 892.0]);
+    }
+
+    #[test]
+    fn capped_center_shares_its_width_between_halves() {
+        // 600 - 2 * 6 = 588 shared: the left keeps 50, the center and right
+        // split 538, and the center's halves split its 269 less the gap.
+        let plan = placement(600.0, [50.0, 300.0, 300.0, 800.0], 1.0);
+        assert_eq!(plan.widths, [50.0, 131.5, 131.5, 269.0]);
+        assert_eq!(plan.x, [0.0, 56.0, 193.5, 331.0]);
+        let plan = placement(600.0, [50.0, 20.0, 600.0, 800.0], 1.0);
+        assert_eq!(plan.widths, [50.0, 20.0, 243.0, 269.0]);
+        assert_eq!(plan.x, [0.0, 56.0, 82.0, 331.0]);
     }
 
     #[test]
     fn overflow_preserves_small_regions_and_caps_larger_regions_without_overlap() {
-        let plan = placement(600.0, [50.0, 400.0, 800.0]);
-        assert_eq!(plan.widths, [50.0, 269.0, 269.0]);
-        assert_eq!(plan.x, [0.0, 56.0, 331.0]);
-        for width in [0.0, 1.0, 4.0, 12.0, 50.0, 200.0, 1200.0] {
+        let plan = placement(600.0, [50.0, 400.0, 0.0, 800.0], 1.0);
+        assert_eq!(plan.widths, [50.0, 269.0, 0.0, 269.0]);
+        assert_eq!(plan.x, [0.0, 56.0, 325.0, 331.0]);
+        for (width, scale) in [0.0, 1.0, 4.0, 12.0, 50.0, 200.0, 1201.0]
+            .into_iter()
+            .flat_map(|width| [1.0, 1.25, 1.5, 2.0].map(|scale| (width, scale)))
+        {
             for natural in [
-                [0.0, 0.0, 0.0],
-                [200.0, 0.0, 400.0],
-                [0.0, 200.0, 400.0],
-                [200.0, 400.0, 0.0],
-                [200.0, 400.0, 800.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [200.0, 0.0, 0.0, 400.0],
+                [0.0, 200.0, 0.0, 400.0],
+                [200.0, 400.0, 0.0, 0.0],
+                [200.0, 400.0, 0.0, 800.0],
+                [0.0, 100.0, 300.0, 0.0],
+                [200.0, 30.0, 400.0, 800.0],
+                [800.0, 400.0, 30.0, 200.0],
             ] {
-                let plan = placement(width, natural);
-                for i in 0..3 {
+                let plan = placement(width, natural, scale);
+                for i in 0..PARTS {
                     assert!(plan.x[i] >= 0.0);
+                    assert!(plan.widths[i] <= natural[i]);
                     assert!(plan.x[i] + plan.widths[i] <= width + 0.001);
-                    for j in i + 1..3 {
+                    for j in i + 1..PARTS {
                         if plan.widths[i] > 0.0 && plan.widths[j] > 0.0 {
                             assert!(plan.x[i] + plan.widths[i] <= plan.x[j] + 0.001);
                         }
                     }
+                }
+                // The halves stay one island gap apart, or less on a bar
+                // too narrow for even that.
+                if plan.widths[1] > 0.0 && plan.widths[2] > 0.0 {
+                    let gap = plan.x[2] - plan.x[1] - plan.widths[1];
+                    assert!((0.0..=ISLAND_GAP + 0.001).contains(&gap));
                 }
             }
         }
@@ -683,9 +862,11 @@ mod tests {
             [
                 button(60.0, Message::ClosePopup),
                 button(200.0, Message::Control(crate::control::Command::Reload)),
+                none(),
                 button(600.0, Message::Control(crate::control::Command::Close)),
             ],
             24.0,
+            1.0,
         );
         let mut tree = Tree::new(&content);
         let renderer = Renderer::new(cosmic::iced::Font::DEFAULT, cosmic::iced::Pixels(16.0));
@@ -700,7 +881,7 @@ mod tests {
             .collect();
         assert_eq!(children[1].x, 146.0);
         assert_eq!(children[1].width, 200.0);
-        assert_eq!(children[2].x, 352.0);
+        assert_eq!(children[3].x, 352.0);
         let mut messages = Vec::new();
         // The old Stack painted the center over this part of the right region.
         for event in [
@@ -725,6 +906,83 @@ mod tests {
     }
 
     #[test]
+    fn measured_widget_puts_the_center_gap_on_the_midline() {
+        let mut content = regions(
+            [
+                button(100.0, Message::ClosePopup),
+                button(150.0, Message::ClosePopup),
+                button(80.0, Message::ClosePopup),
+                button(250.0, Message::ClosePopup),
+            ],
+            24.0,
+            1.0,
+        );
+        let mut tree = Tree::new(&content);
+        let renderer = Renderer::new(cosmic::iced::Font::DEFAULT, cosmic::iced::Pixels(16.0));
+        let node = content.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(1000.0, 24.0)),
+        );
+        let x: Vec<_> = node.children().iter().map(|node| node.bounds().x).collect();
+        assert_eq!(x, [0.0, 347.0, 503.0, 750.0]);
+    }
+
+    #[test]
+    fn capped_start_half_keeps_the_end_beside_the_gap_in_view() {
+        let start = widget::Row::new()
+            .push(button(100.0, Message::ClosePopup))
+            .push(button(
+                100.0,
+                Message::Control(crate::control::Command::Reload),
+            ))
+            .into();
+        let mut content = regions(
+            [
+                none(),
+                start,
+                button(50.0, Message::Control(crate::control::Command::Close)),
+                none(),
+            ],
+            24.0,
+            1.0,
+        );
+        let mut tree = Tree::new(&content);
+        let renderer = Renderer::new(cosmic::iced::Font::DEFAULT, cosmic::iced::Pixels(16.0));
+        let node = content.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(150.0, 24.0)),
+        );
+        // 150 less the gap, shared: the end half keeps its 50.
+        let bounds: Vec<_> = node
+            .children()
+            .iter()
+            .map(|node| (node.bounds().x, node.bounds().width))
+            .collect();
+        assert_eq!(bounds[1..3], [(0.0, 94.0), (100.0, 50.0)]);
+        let mut messages = Vec::new();
+        for event in [
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            dispatch(
+                &mut content,
+                &mut tree,
+                &node,
+                &renderer,
+                &event,
+                Point::new(90.0, 10.0),
+                &mut messages,
+            );
+        }
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::Control(crate::control::Command::Reload)]
+        ));
+    }
+
+    #[test]
     fn overflowing_region_clips_clicks_and_scrolls_to_hidden_controls() {
         let left = widget::Row::new()
             .push(button(200.0, Message::ClosePopup))
@@ -737,12 +995,14 @@ mod tests {
             [
                 left,
                 button(50.0, Message::Control(crate::control::Command::Close)),
+                none(),
                 button(
                     50.0,
                     Message::Control(crate::control::Command::BrightnessMode(None)),
                 ),
             ],
             24.0,
+            1.0,
         );
         let mut tree = Tree::new(&content);
         let renderer = Renderer::new(cosmic::iced::Font::DEFAULT, cosmic::iced::Pixels(16.0));
@@ -818,9 +1078,11 @@ mod tests {
             [
                 left,
                 button(50.0, Message::ClosePopup),
+                none(),
                 button(50.0, Message::ClosePopup),
             ],
             24.0,
+            1.0,
         );
         let mut tree = Tree::new(&content);
         let renderer = Renderer::new(cosmic::iced::Font::DEFAULT, cosmic::iced::Pixels(16.0));
@@ -878,9 +1140,11 @@ mod tests {
             [
                 left,
                 button(50.0, Message::ClosePopup),
+                none(),
                 button(50.0, Message::ClosePopup),
             ],
             24.0,
+            1.0,
         );
         let mut tree = Tree::new(&content);
         let renderer = Renderer::new(cosmic::iced::Font::DEFAULT, cosmic::iced::Pixels(16.0));

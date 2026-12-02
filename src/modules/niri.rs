@@ -18,7 +18,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
@@ -345,7 +345,7 @@ pub struct Space {
 /// A frame draws every visible icon, so anything left undone here — rebuilding
 /// a handle from a path, uppercasing a letter — is work per icon per frame.
 #[derive(Debug, Clone)]
-enum AppIcon {
+pub enum AppIcon {
     /// A theme or desktop-entry icon file. `icon::Handle` is what
     /// `widget::icon::icon` consumes, and cloning one is a refcount bump.
     File(widget::icon::Handle),
@@ -935,7 +935,7 @@ fn list_icon_size(ctx: &Ctx) -> u16 {
 
 /// A window with no icon still has to be the size of one, so its letter sits in
 /// a box as big as the icon it stands in for.
-fn letter_tile(letter: &str, size: u16) -> Element<'_, Message> {
+pub(crate) fn letter_tile(letter: &str, size: u16) -> Element<'_, Message> {
     crate::theme::text(letter)
         .size(f32::from(size) * 0.75)
         .apply(widget::container)
@@ -947,19 +947,26 @@ fn letter_tile(letter: &str, size: u16) -> Element<'_, Message> {
 }
 
 /// What an app_id draws as, looked up once per process: both niri modules
-/// may draw the same app, and the lookup touches the disk.
-fn resolve(app_id: &str) -> AppIcon {
+/// and the volume mixer may draw the same app, and the lookup touches the
+/// disk.
+///
+/// The cache is not held across the lookup. The mixer resolves on a blocking
+/// thread, and a window arriving meanwhile must not wait out that thread's
+/// disk reads on the UI thread; two lookups of one app racing only means the
+/// first to finish is kept.
+pub(crate) fn resolve(app_id: &str) -> AppIcon {
     static RESOLVED: LazyLock<Mutex<HashMap<String, AppIcon>>> = LazyLock::new(Default::default);
-    let mut resolved = RESOLVED.lock().expect("icon cache poisoned");
-    if let Some(icon) = resolved.get(app_id) {
+    // A panic mid-insert leaves the map whole; a poisoned cache is still a
+    // cache.
+    let cache = || RESOLVED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(icon) = cache().get(app_id) {
         return icon.clone();
     }
     let icon = match lookup_icon(app_id) {
         Some(path) => AppIcon::File(widget::icon::from_path(path)),
         None => AppIcon::Letter(letter_of(app_id)),
     };
-    resolved.insert(app_id.to_owned(), icon.clone());
-    icon
+    cache().entry(app_id.to_owned()).or_insert(icon).clone()
 }
 
 /// The letter an app with no icon draws instead. A string rather than a `char`

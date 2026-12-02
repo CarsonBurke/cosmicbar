@@ -349,9 +349,8 @@ pub fn switch_header<'a>(
         )
         .spacing(ROW_GAP + 2.0)
         .align_y(Alignment::Center);
-    let switch = switch.map(|(on, on_press)| {
-        Element::from(crate::toggle::toggle(on, on_press, ctx.palette))
-    });
+    let switch = switch
+        .map(|(on, on_press)| Element::from(crate::toggle::toggle(on, on_press, ctx.palette)));
     split(identity, actions.into_iter().chain(switch))
 }
 
@@ -566,7 +565,7 @@ impl Chip {
 /// Vertical padding inside a chip. The horizontal one is [`ROW_GAP`], so a
 /// chip's label keeps the same distance from its edge that two chips keep from
 /// each other.
-const CHIP_PAD: f32 = 3.0;
+pub const CHIP_PAD: f32 = 3.0;
 
 /// An inline action. `None` draws it disabled, which still says the affordance
 /// exists — a cancel already requested, an update with nothing to update.
@@ -1019,7 +1018,7 @@ impl Outcome {
 /// around its text instead of a seam against it, and no more, because the
 /// difference is also how far that row's text sits in from the text of a block
 /// that has no rows to light.
-const ROW_INSET_X: f32 = 6.0;
+pub const ROW_INSET_X: f32 = 6.0;
 const ROW_INSET_Y: f32 = 3.0;
 
 /// A row you can click: a launcher target, a device to switch to, a

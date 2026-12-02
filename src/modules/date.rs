@@ -26,7 +26,9 @@ use crate::modules::{Ctx, ModuleEvent};
 use crate::popup::{self, Card, Chip};
 use crate::theme::Island;
 
-pub const ISLAND: Island = Island::Join;
+/// Opens the clock's island: the date, time and what waits on the user read as
+/// one thing, apart from the machine readings that sit before it.
+pub const ISLAND: Island = Island::Start;
 
 /// nf-md-calendar-month
 const ICON: &str = "\u{f0e17}";

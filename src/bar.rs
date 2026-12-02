@@ -39,7 +39,7 @@ const POPUP_MIN_WIDTH: f32 = 280.0;
 pub const POPUP_MAX_WIDTH: f32 = 420.0;
 /// Quick settings with a menu open: two columns and the hairline between.
 const QUICK_WIDTH: f32 = 2.0 * crate::modules::group::QUICK_COLUMN + 1.0;
-/// How close to the output's edge a popup placed by the bar may come.
+/// How close to the output's left edge the control center's popup may come.
 const POPUP_EDGE: f32 = 6.0;
 /// Tabs' width: three tabs of a reading each, or a process name and three
 /// columns.
@@ -59,8 +59,9 @@ pub enum Message {
     /// An output appeared (or its info changed): place a bar on it.
     OutputReady(WlOutput, Option<String>),
     OutputRemoved(WlOutput),
-    /// A module was clicked on a particular bar surface. A group's member
-    /// opens the group's popup with its part expanded.
+    /// A module was clicked on a particular bar surface. A tabs group's
+    /// member opens the group's popup on its tab; a quick group's own cell
+    /// opens the control center.
     Toggle(SurfaceId, ModuleId),
     /// Expand this member's part of the open group popup, or collapse the
     /// expanded one: a tile's chevron, a tab.
@@ -916,8 +917,8 @@ impl Bar {
             true => ModuleId::Overflow,
             false => module,
         };
-        // A group has no cell of its own, only its members': asked for by
-        // name (`cosmicbar toggle group:status`), it opens under the first.
+        // A tabs group has no cell of its own, only its members': asked for
+        // by name (`cosmicbar toggle group:system`), it opens under the first.
         self.tracker
             .get(&(parent, cell))
             .or_else(|| {
@@ -936,52 +937,26 @@ impl Bar {
 
     /// Where `module`'s popup, opened from `cell`, hangs on `parent`.
     ///
-    /// Centred under the cell, except quick settings: their menu opens beside
-    /// the control center, to its right, and the popup is placed for both
-    /// columns from the start: its right edge, menu open, at the island's
-    /// right edge, kept on the output. Opening a menu then only grows the
-    /// popup into space it already had, the control center stays where it
-    /// was, and whichever member opened it, it opens in the same place.
+    /// Centred under the cell, except the control center: its right edge at
+    /// its cell's, which ends the island. A member's menu opens on its left,
+    /// so the popup grows leftward into it and the control center stays
+    /// where it was, under the pointer.
     fn placement(&self, parent: SurfaceId, module: ModuleId, cell: ModuleId) -> Placement {
         let anchor = self.anchor(parent, cell);
-        if self.config.group(module).map(|group| group.layout)
-            != Some(crate::config::GroupLayout::Quick)
-        {
-            return Placement::Under(anchor);
-        }
-        // The island: the cells its members draw, or the `⋯` cell it is
-        // folded into. A member with nothing to show is not on the bar, though
-        // the tracker still has where it last was.
-        let island = match self.folded(parent).contains(&module) {
-            true => anchor,
-            false => {
-                let ctx = self.ctx_for(Some(parent));
-                self.config
-                    .members(module)
-                    .iter()
-                    .filter(|&&member| self.modules.view(member, &ctx).is_some())
-                    .filter_map(|&member| self.tracker.get(&(parent, member)))
-                    .reduce(|island, cell| island.union(&cell))
-                    .unwrap_or(anchor)
-            }
-        };
-        let output = self
-            .bars
-            .iter()
-            .find(|bar| bar.surface == parent)
-            .and_then(|bar| bar.width)
-            .unwrap_or(f32::INFINITY);
-        Placement::From {
-            x: quick_left(island.x + island.width, output),
-            y: island.y,
-            height: island.height,
+        match self.config.group(module).map(|group| group.layout) {
+            Some(crate::config::GroupLayout::Quick) => Placement::Ending {
+                right: quick_right(anchor.x + anchor.width),
+                y: anchor.y,
+                height: anchor.height,
+            },
+            _ => Placement::Under(anchor),
         }
     }
 
-    /// Open `cell`'s popup on `parent`, or close it if it is open. A group's
-    /// member opens the group's popup with its own part expanded; asked for
-    /// again it closes it, and another member of the same group only moves
-    /// what is expanded.
+    /// Open `cell`'s popup on `parent`, or close it if it is open. A tabs
+    /// group's member opens the group's popup on its own tab; asked for again
+    /// it closes it, and another member of the same group only switches the
+    /// tab. A quick group's member opens its own popup.
     fn toggle_popup(&mut self, parent: SurfaceId, cell: ModuleId, grab: bool) -> Task<Message> {
         // Every config declares the shipped groups, placed or not; a popup for
         // one that is not on the bar would anchor to nothing and show modules
@@ -990,7 +965,7 @@ impl Bar {
             log::debug!("{} is not placed; no popup", cell.name());
             return Task::none();
         }
-        let (module, asked) = match self.config.group_of(cell) {
+        let (module, asked) = match self.config.opened_by(cell) {
             Some(group) => (group, Some(cell)),
             None => (cell, None),
         };
@@ -1100,8 +1075,8 @@ impl Bar {
     }
 
     /// Whether `id` has a popup to open from `surface`: the `⋯` cell has one
-    /// while that bar folds something, a group's member when the group does,
-    /// any other cell when its module does.
+    /// while that bar folds something, a tabs group's member when the group
+    /// does, any other cell when its module does.
     fn has_popup(&self, surface: SurfaceId, id: ModuleId) -> bool {
         match id {
             ModuleId::Overflow => !self.folded(surface).is_empty(),
@@ -1109,7 +1084,7 @@ impl Bar {
                 self.modules.has_popup(id)
                     || self
                         .config
-                        .group_of(id)
+                        .opened_by(id)
                         .is_some_and(|group| self.modules.has_popup(group))
             }
         }
@@ -1162,8 +1137,19 @@ impl Bar {
         }
         let mut list = crate::popup::column();
         let mut listed: Vec<ModuleId> = Vec::with_capacity(folded.len());
-        // A folded group is listed as its members, each opening the group.
-        for id in self.config.modules() {
+        // A folded group is listed as its cells, in bar order (its members,
+        // then its own), each opening what it opens on the bar.
+        let placed = self
+            .config
+            .left
+            .iter()
+            .chain(&self.config.center)
+            .chain(&self.config.right);
+        let cells = placed.flat_map(|&id| {
+            let members = self.config.members(id).iter().copied();
+            members.chain(std::iter::once(id))
+        });
+        for id in cells {
             let here = folded.contains(&id)
                 || self
                     .config
@@ -1173,13 +1159,18 @@ impl Bar {
                 continue;
             }
             listed.push(id);
-            let Some(content) = self.modules.view(id, ctx) else {
+            let Some(content) = self.bar_cell(id, ctx) else {
                 continue;
+            };
+            let name = match id {
+                // The only group with a cell of its own is a quick one.
+                ModuleId::Group(_) => "control center".into(),
+                id => crate::overflow::name(id),
             };
             let line = widget::Row::new()
                 .push(content)
                 .push(widget::space::horizontal().width(Length::Fill))
-                .push(crate::popup::detail(crate::overflow::name(id), ctx))
+                .push(crate::popup::detail(name, ctx))
                 .spacing(crate::popup::ROW_GAP)
                 .align_y(Alignment::Center);
             let row = crate::popup::row(
@@ -1213,7 +1204,7 @@ impl Bar {
             .iter()
             .chain(&self.config.center)
             .chain(&self.config.right)
-            .map(|&id| self.config.members(id).len().max(1))
+            .map(|&id| self.config.cells(id))
             .sum();
         let capacity = cells + 1;
         let mut fold = crate::overflow::Fold::new(
@@ -1372,9 +1363,10 @@ impl Bar {
         row.into()
     }
 
-    /// The cells `placed` draws: its own, or a group's members', led by the
-    /// `⋯` cell when the group hosts it. The first member opens the pill, or
-    /// joins the `⋯` cell's while that shows; the rest join it.
+    /// The cells `placed` draws: its own, or a group's members' and then the
+    /// group's own (a quick group's control center), led by the `⋯` cell when
+    /// the group hosts it. The first opens the pill, or joins the `⋯` cell's
+    /// while that shows; the rest join it.
     fn cells<'a>(
         &'a self,
         placed: ModuleId,
@@ -1386,11 +1378,7 @@ impl Bar {
             // Once only: a second placement would be a second count of the
             // same cells. A folded group counts as the cells it folds.
             (!fold.slots.iter().any(|slot| slot.id == ModuleId::Overflow)).then(|| {
-                let count = fold
-                    .current
-                    .iter()
-                    .map(|&id| self.config.members(id).len().max(1))
-                    .sum();
+                let count = fold.current.iter().map(|&id| self.config.cells(id)).sum();
                 Cell::alone(ModuleId::Overflow, crate::overflow::cell(count, ctx))
             })
         };
@@ -1400,8 +1388,9 @@ impl Bar {
                 let hosts = host == Some(placed);
                 let mut cells: Vec<Cell<'a>> = hosts.then(overflow).flatten().into_iter().collect();
                 let mut first = true;
-                for &member in self.config.members(placed) {
-                    let Some(content) = self.modules.view(member, ctx) else {
+                let members = self.config.members(placed).iter().copied();
+                for member in members.chain([placed]) {
+                    let Some(content) = self.bar_cell(member, ctx) else {
                         continue;
                     };
                     cells.push(Cell {
@@ -1424,6 +1413,21 @@ impl Bar {
                 .map(|content| Cell::alone(id, content))
                 .into_iter()
                 .collect(),
+        }
+    }
+
+    /// What `id` draws on the bar: its module's cell, except a quick group's
+    /// member, which leaves it to the control center while it is only a tile
+    /// there ([`modules::group::member_cell`]).
+    fn bar_cell<'a>(&'a self, id: ModuleId, ctx: &Ctx) -> Option<Element<'a, Message>> {
+        let quick = self
+            .config
+            .group_of(id)
+            .and_then(|group| self.config.group(group))
+            .is_some_and(|group| group.layout == crate::config::GroupLayout::Quick);
+        match quick {
+            true => modules::group::member_cell(&self.modules, id, ctx),
+            false => self.modules.view(id, ctx),
         }
     }
 
@@ -1572,18 +1576,18 @@ impl Bar {
 enum Placement {
     /// Centred under this rectangle.
     Under(Rectangle),
-    /// Its left edge at `x`, under a bar cell `height` tall at `y`, growing
-    /// to the right.
-    From { x: f32, y: f32, height: f32 },
+    /// Its right edge at `right`, under a bar cell `height` tall at `y`,
+    /// growing to the left.
+    Ending { right: f32, y: f32, height: f32 },
 }
 
-/// The left edge of quick settings whose island ends at `right` on an output
-/// `output` wide: both columns' right edge at the island's, kept
-/// [`POPUP_EDGE`] in from either side of the output.
-fn quick_left(right: f32, output: f32) -> f32 {
-    (right - QUICK_WIDTH)
-        .min(output - QUICK_WIDTH - POPUP_EDGE)
-        .max(POPUP_EDGE)
+/// The control center's right edge under a cell ending at `right`: there, or
+/// far enough in from the output's left edge that both columns fit. A popup
+/// that would run off the left the compositor flips to grow rightward, and
+/// the control center, the right column, would jump away from the pointer
+/// the moment a menu opened.
+fn quick_right(right: f32) -> f32 {
+    right.max(QUICK_WIDTH + POPUP_EDGE)
 }
 
 fn popup_positioner(
@@ -1596,15 +1600,17 @@ fn popup_positioner(
     };
     let (anchor, edge, gravity) = match placement {
         Placement::Under(anchor) => (anchor, Anchor::Bottom, Gravity::Bottom),
-        Placement::From { x, y, height } => (
+        // A resize repositions the popup with this same positioner, so it
+        // keeps its right edge as it grows.
+        Placement::Ending { right, y, height } => (
             Rectangle {
-                x,
+                x: right - 1.0,
                 y,
                 width: 1.0,
                 height,
             },
-            Anchor::BottomLeft,
-            Gravity::BottomRight,
+            Anchor::BottomRight,
+            Gravity::BottomLeft,
         ),
     };
     SctkPositioner {
@@ -1786,18 +1792,9 @@ mod tests {
     use cosmic::iced::event::wayland::PopupEvent;
 
     #[test]
-    fn quick_settings_end_at_their_island_and_stay_on_the_output() {
-        // Room on the output: both columns end where the island does.
-        assert_eq!(quick_left(2000.0, 2540.0), 2000.0 - QUICK_WIDTH);
-        // An island at the output's right edge keeps the popup off that edge.
-        assert_eq!(
-            quick_left(2540.0, 2540.0),
-            2540.0 - QUICK_WIDTH - POPUP_EDGE
-        );
-        // An island at the left starts the popup inside the output, and an
-        // output narrower than both columns starts it at the left edge.
-        assert_eq!(quick_left(300.0, 2540.0), POPUP_EDGE);
-        assert_eq!(quick_left(400.0, 600.0), POPUP_EDGE);
+    fn the_control_center_keeps_room_for_a_menu_on_its_left() {
+        assert_eq!(quick_right(2000.0), 2000.0);
+        assert_eq!(quick_right(300.0), QUICK_WIDTH + POPUP_EDGE);
     }
 
     // Date and power always have a popup, so neither needs live data.
@@ -1918,6 +1915,38 @@ mod tests {
         // The expanded member again closes it.
         assert_eq!(h.toggle(A), (vec![Sent::Destroy(id)], true));
         assert_eq!(h.module(), None);
+    }
+
+    #[tokio::test]
+    async fn a_quick_member_opens_its_own_popup_and_the_group_the_control_center() {
+        let config = Config::from_toml(
+            r#"
+            left = []
+            center = []
+            right = ["group:pair"]
+            [groups.pair]
+            members = ["date", "power"]
+            layout = "quick"
+            "#,
+        )
+        .unwrap();
+        let pair = ModuleId::group("pair");
+        let mut h = Harness::with(config);
+        let (sent, _) = h.toggle(A);
+        let id = h.id();
+        assert_eq!(sent, [Sent::Open(id)]);
+        assert_eq!((h.module(), h.expanded()), (Some(A), None));
+        // Another cell of the island moves the one popup to its own.
+        h.opened();
+        assert_eq!(h.toggle(pair), (vec![Sent::Reposition(id)], false));
+        assert_eq!((h.module(), h.expanded()), (Some(pair), None));
+        // A tile's chevron opens a member's menu beside the control center.
+        h.step(Message::Expand(Some(B)));
+        assert_eq!((h.module(), h.expanded()), (Some(pair), Some(B)));
+        // The control center's cell again closes it.
+        assert_eq!(h.toggle(pair), (vec![Sent::Destroy(id)], false));
+        assert_eq!(h.module(), None);
+        assert_eq!(h.bar.config.cells(pair), 3);
     }
 
     #[tokio::test]

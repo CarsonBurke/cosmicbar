@@ -2,21 +2,23 @@
 //!
 //! A group is declared in the config (`[groups.status] members = [...]`) and
 //! placed as `group:<name>`. Its members keep their own cells, wheels and
-//! right-clicks; a left click on any of them opens the group's popup with that
-//! member's part expanded. The popup has one of two shapes:
+//! right-clicks. The group has one of two shapes:
 //!
-//! - quick settings, two columns: the control center on the left, the
-//!   expanded member's menu on the right. The control center has a tile for
-//!   each member that is a switch (Wi-Fi, Bluetooth, do not disturb, stay
-//!   awake), then the sound levels (output, input) and the display levels
-//!   (every display, and the brightness modes as chips) under headings that
-//!   open their menus, as the tiles' chevrons and the device chips do. The
-//!   menu is the member's own: the networks, the devices, the sound devices,
-//!   the displays. No media: the config keeps mpris and extensions out of a
-//!   quick group ([`GroupLayout::quick_holds`]);
-//! - tabs: one tab per member, the expanded one shown. The cpu, memory and gpu
-//!   tabs chart their history with mlq jobs' starts and ends marked on it, and
-//!   share one process table sorted by the tab.
+//! - quick settings: each member's cell opens the member's own popup, and the
+//!   island ends in a cell of the group's own ([`cell`]) that opens the
+//!   control center. That has a tile for each member that is a switch (Wi-Fi,
+//!   Bluetooth, do not disturb, stay awake), then the sound levels (output,
+//!   input) and the display levels (every display, and the brightness modes
+//!   as chips) under headings. A tile's chevron, a heading or a device chip
+//!   opens that member's menu in a second column beside it: the networks, the
+//!   devices, the sound devices, the displays. A member that is only a switch
+//!   is its tile, and on the bar only while it is on ([`member_cell`]). No
+//!   media: the config keeps mpris and extensions out of a quick group
+//!   ([`GroupLayout::quick_holds`]);
+//! - tabs: a left click on any member opens the group's popup, one tab per
+//!   member, on the clicked one. The cpu, memory and gpu tabs chart their
+//!   history with mlq jobs' starts and ends marked on it, and share one
+//!   process table sorted by the tab.
 //!
 //! The popup state is the group and its expanded member; see
 //! [`crate::modules::Open`]. What a member streams only while its popup is
@@ -47,6 +49,9 @@ const CHARTED: [ModuleId; 3] = [ModuleId::Cpu, ModuleId::Memory, ModuleId::Gpu];
 /// while its popup is open: a display's level is a DDC read nobody makes
 /// while the popup is shut.
 const LIVE_IN_QUICK: [ModuleId; 1] = [ModuleId::Brightness];
+
+/// nf-md-tune-variant: the control center's cell.
+const CONTROL_CENTER: &str = "\u{f1542}";
 
 /// Each quick-settings column's width: two tiles to a row, each a name and
 /// what it is on; and the menu beside them.
@@ -260,6 +265,36 @@ fn expand(expanded: Option<ModuleId>, member: ModuleId) -> Message {
     Message::Expand((expanded != Some(member)).then_some(member))
 }
 
+/// The cell a quick group draws of its own, last in its island: the control
+/// center's.
+pub fn cell(ctx: &Ctx) -> Element<'static, Message> {
+    crate::theme::glyph_only(CONTROL_CENTER, ctx.font_size)
+        .class(cosmic::theme::Text::Color(ctx.palette.fg()))
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// `member`'s cell in a quick group's island. A member with no popup of its
+/// own that is a switch is its control-center tile: a cell beside it would
+/// only repeat it, so it is on the bar just while it is on, which is when it
+/// changes what the machine does (the stay-awake lock holding off sleep).
+pub fn member_cell<'a>(
+    modules: &'a Modules,
+    member: ModuleId,
+    ctx: &Ctx,
+) -> Option<Element<'a, Message>> {
+    match only_a_tile(modules, member) {
+        true => None,
+        false => modules.view(member, ctx),
+    }
+}
+
+/// Whether a quick group's `member` is, as things stand, nothing its tile
+/// does not already say: a switch, switched off, with no popup of its own.
+fn only_a_tile(modules: &Modules, member: ModuleId) -> bool {
+    !modules.has_popup(member) && tile_of(modules, member).is_some_and(|tile| !tile.on)
+}
+
 fn tile_of<'a>(modules: &'a Modules, member: ModuleId) -> Option<Tile<'a>> {
     match member {
         ModuleId::Network => modules.network.tile(),
@@ -270,16 +305,15 @@ fn tile_of<'a>(modules: &'a Modules, member: ModuleId) -> Option<Tile<'a>> {
     }
 }
 
-/// Quick settings: the control center, and beside it the expanded member's
+/// Quick settings: the control center, and on its left the expanded member's
 /// menu.
 ///
 /// The control center reads top to bottom: tiles, the sound levels, the
 /// display levels, the members that are none of these as rows, and updates as
 /// the footer. Whatever opens a menu (a tile's chevron, a device chip, a
 /// heading, a row) is marked while its menu is the one open, and pressing it
-/// again puts the menu away. The bar places the popup for both columns
-/// whether or not a menu is open, so opening one only fills space the popup
-/// already had.
+/// again puts the menu away. The bar hangs the popup by its right edge, so
+/// opening a menu grows it leftward and the control center does not move.
 fn quick<'a>(
     modules: &'a Modules,
     members: &'a [ModuleId],
@@ -302,14 +336,14 @@ fn quick<'a>(
             ModuleId::Volume => {
                 let levels = modules.volume.levels(ctx, expand(expanded, member), open);
                 if !levels.is_empty() {
-                    sound = Some(heading("sound", member, expanded, ctx).extend(levels));
+                    sound = Some(heading("Sound", member, expanded, ctx).extend(levels));
                 }
             }
             ModuleId::Brightness => {
                 let sliders = modules.brightness.sliders(ctx);
                 if !sliders.is_empty() {
                     display = Some(
-                        heading("display", member, expanded, ctx)
+                        heading("Display", member, expanded, ctx)
                             .extend(sliders)
                             .push_maybe(
                                 modules.brightness.mode_chips(ctx, expand(expanded, member)),
@@ -355,28 +389,36 @@ fn quick<'a>(
                 .footer(ctx, expand(expanded, ModuleId::Updates)),
         );
     }
-    // The control center is the row's first child whether or not a menu is
-    // beside it, so opening or closing one leaves its widget tree, and the
-    // keyboard focus in it, where they were.
     let center = crate::focus::pane(
         center
             .build()
             .apply(widget::container)
             .width(Length::Fixed(QUICK_COLUMN)),
     );
-    let menu = expanded.and_then(|member| menu(modules, member, ctx));
-    // The rule the card draws between its blocks, upright.
-    let divider = menu.is_some().then(widget::divider::vertical::default);
-    Some(
-        widget::Row::new()
-            .push(center)
-            .push_maybe(divider)
-            .push_maybe(menu.map(|menu| {
+    // The menu opens on the left, where the popup grows (see
+    // `Bar::placement`), and the control center stays the row's third child
+    // whether or not one is open: opening or closing a menu leaves its widget
+    // tree, and the keyboard focus in it, where they were.
+    let (menu, divider): (Element<'a, Message>, Element<'a, Message>) =
+        match expanded.and_then(|member| menu(modules, member, ctx)) {
+            Some(menu) => (
                 crate::focus::pane(
                     menu.apply(widget::container)
                         .width(Length::Fixed(QUICK_COLUMN)),
-                )
-            }))
+                ),
+                // The rule the card draws between its blocks, upright.
+                widget::divider::vertical::default().into(),
+            ),
+            None => (
+                widget::space::horizontal().width(0).into(),
+                widget::space::horizontal().width(0).into(),
+            ),
+        };
+    Some(
+        widget::Row::new()
+            .push(menu)
+            .push(divider)
+            .push(center)
             .into(),
     )
 }
@@ -772,6 +814,16 @@ mod tests {
         // A plain popup is its module's alone.
         let own = open(ModuleId::Cpu, None);
         assert!(state.shows(own, ModuleId::Cpu) && !state.shows(own, ModuleId::Memory));
+    }
+
+    #[test]
+    fn a_switch_with_no_popup_leaves_the_bar_to_its_tile_while_off() {
+        // Engaged, its tile is on (a real logind lock, so not built here).
+        let modules = Modules::default();
+        assert!(only_a_tile(&modules, ModuleId::IdleInhibitor));
+        // A member with no tile keeps its cell; so does one with a popup.
+        assert!(!only_a_tile(&modules, ModuleId::Time));
+        assert!(!only_a_tile(&modules, ModuleId::Power));
     }
 
     #[test]

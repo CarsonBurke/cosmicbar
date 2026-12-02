@@ -79,7 +79,7 @@ known, Tux. `launcher_icon` takes any text, such as a Nerd Font glyph.
 
 ## Groups
 
-A group draws several modules as one island with one popup:
+A group draws several modules as one island:
 
 ```toml
 right = ["group:media", "group:status", "power"]
@@ -98,28 +98,30 @@ settings). A `[groups.<name>]` with either name replaces that group whole and
 leaves the other alone; any other name adds a group. A group no region places
 costs nothing.
 
-Each member keeps its own cell, wheel and right-click. A left click on one, or
-`cosmicbar toggle <member>`, opens the group's popup with that member's part
-expanded. Another member's cell switches the part without moving the popup;
-the same one again closes it. `cosmicbar toggle group:<name>` opens it on its
-first part. `layout` defaults to `quick` for a group named `status` and `tabs`
-for any other.
+Each member keeps its own cell, wheel and right-click. `layout` defaults to
+`quick` for a group named `status` and `tabs` for any other.
 
-**`quick`** has two columns: the control center on the left, the expanded
-member's menu on the right. The control center has tiles for Wi-Fi, Bluetooth,
-do not disturb and stay awake; a sound section with output and input sliders;
-a display section with a slider per display and the brightness modes as chips;
-the other members as rows; and pending updates as a footer. The menus are the
-members' own: networks, Bluetooth devices, sound devices, displays and their
-modes. A tile's chevron, a section's heading, the device chip beside a sound
-slider and a member's cell each open that member's menu, and pressing the same
-one again puts it away. The popup is placed for both columns from the start,
-so opening a menu never moves the control center.
+**`quick`** islands end in a control-center cell. A member's cell, or
+`cosmicbar toggle <member>`, opens that member's own popup, if it has one; the control-center
+cell, or `cosmicbar toggle group:<name>`, opens the control center. It has
+tiles for Wi-Fi, Bluetooth, do not disturb and stay awake; a sound section with
+output and input sliders; a display section with a slider per display and the
+brightness modes as chips; the other members as rows; and pending updates as a
+footer. A tile's chevron, a section's heading and the device chip beside a
+sound slider open that member's menu in a second column on its left (networks, Bluetooth
+devices, sound devices, displays and their modes), and pressing the same one
+again puts it away. The popup hangs with its right edge at the control-center
+cell's and grows leftward, so opening a menu never moves the control center. A member that is only a switch,
+with no popup of its own (`idle_inhibitor`), is its tile, and shows on the bar
+only while it is on.
 
 A `quick` group drops `mpris` and `extension:` members and logs a warning.
 No group can hold a `group:` or `overflow`.
 
-**`tabs`** has one tab per member, labelled with its bar cell. The cpu, memory
+**`tabs`** has one tab per member, labelled with its bar cell. A left click on
+a member, or `cosmicbar toggle <member>`, opens the popup on its tab; another
+member's cell switches the tab without moving the popup, and the same one again
+closes it. `cosmicbar toggle group:<name>` opens it on its first tab. The cpu, memory
 and gpu tabs chart the last three minutes, with mlq jobs' starts and ends
 marked, over one process table (CPU, resident memory, VRAM) sorted by the
 open tab. A process an mlq job launched is named by its job. Only the visible

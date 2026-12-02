@@ -386,8 +386,8 @@ macro_rules! modules {
 
             /// Tell each extension whether its popup is the one on screen, so a
             /// program only gathers popup detail while it can be seen. Returns
-            /// the work a module's dismissal left to do, such as ending a scan
-            /// the popup started.
+            /// the work opening or dismissing a popup starts, such as the scan
+            /// the bluetooth popup runs while it is on screen, and ending it.
             pub fn set_popup(&mut self, open: Option<Open>) -> Task<Message> {
                 // Popup dismissal can originate at the compositor, output
                 // removal or another module. Transient gestures, destructive
@@ -407,7 +407,7 @@ macro_rules! modules {
                         .filter(|&id| self.shows(open, id) && !self.shows(before, id))
                         .collect();
                     dismissed = gone.into_iter().map(|id| self.dismissed(id)).collect();
-                    new.into_iter().for_each(|id| self.opened(id));
+                    dismissed.extend(new.into_iter().map(|id| self.opened(id)));
                     let table = self.group.table(open);
                     self.cpu.set_table(table);
                     self.memory.set_table(table);
@@ -636,8 +636,9 @@ impl Modules {
     }
 
     /// `id`'s popup just came on screen. The counterpart of [`Self::dismissed`],
-    /// for the modules that need to know someone is looking again.
-    fn opened(&mut self, id: ModuleId) {
+    /// for the modules that need to know someone is looking again, and the
+    /// work that looking starts.
+    fn opened(&mut self, id: ModuleId) -> Task<Message> {
         match id {
             ModuleId::Network => {
                 let _ = self.network.update(network::Event::Opened);
@@ -646,8 +647,11 @@ impl Modules {
             ModuleId::Date => self.date.set_open(true),
             ModuleId::Tray => tray::popup_shown(true),
             ModuleId::Launcher => self.launcher.opened(),
+            // The popup lists what is nearby, which takes a scan to know.
+            ModuleId::Bluetooth => return self.bluetooth.update(bluetooth::Event::Opened),
             _ => {}
         }
+        Task::none()
     }
 
     /// Keys `id`'s popup takes for itself while it is open, ahead of the

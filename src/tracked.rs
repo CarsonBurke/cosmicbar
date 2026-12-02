@@ -316,6 +316,7 @@ mod tests {
             ],
             24.0,
             1.0,
+            false,
         );
         let mut tree = Tree::new(&content);
         let renderer = Renderer::new(cosmic::iced::Font::DEFAULT, cosmic::iced::Pixels(16.0));

@@ -626,6 +626,35 @@ impl Config {
             .flat_map(|&id| std::iter::once(id).chain(self.members(id).iter().copied()))
     }
 
+    /// Where the center region splits into the halves whose gap sits on the
+    /// bar's midline, as an index into `center`: before the configured island
+    /// [`crate::regions::split`] picks. `None` for a center of fewer than two
+    /// islands, which is centered whole.
+    ///
+    /// Read off the config, not off what shows: a module that is hidden (no
+    /// media playing) or folded leaves the boundary where it is, so the other
+    /// side's islands never cross the midline when it comes and goes.
+    pub fn center_split(&self) -> Option<usize> {
+        let islands = || {
+            let mut open = None;
+            self.center
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, id)| {
+                    let island = id.island();
+                    let joins = island.joins(open);
+                    if !joins {
+                        open = Some(island.opened());
+                    }
+                    (!joins).then_some(index)
+                })
+        };
+        match crate::regions::split(islands().count()) {
+            0 => None,
+            at => islands().nth(at),
+        }
+    }
+
     /// A group's members, left to right; empty for anything that is not a
     /// declared group.
     pub fn members(&self, group: ModuleId) -> &[ModuleId] {
@@ -828,6 +857,32 @@ mod tests {
             unreachable!()
         };
         assert!(modules.extensions.contains_key(&index));
+    }
+
+    #[test]
+    fn center_splits_at_the_configured_island_nearest_its_middle() {
+        let split = |center: &str| {
+            Config::from_toml(&format!("center = {center}"))
+                .unwrap()
+                .center_split()
+        };
+        // The shipped center: the system group, then the clock's island.
+        assert_eq!(Config::default().center_split(), Some(1));
+        assert_eq!(split(r#"["date", "time"]"#), None);
+        assert_eq!(split("[]"), None);
+        // Mpris draws nothing while nothing plays, but the boundary is the
+        // config's: the system group stays right of it either way.
+        assert_eq!(
+            split(r#"["mpris", "group:system", "date", "time"]"#),
+            Some(1)
+        );
+        // A continuation after a module that paints no island opens its own.
+        assert_eq!(split(r#"["mpris", "time", "date"]"#), Some(1));
+        assert_eq!(
+            split(r#"["cpu", "memory", "date", "time", "updates"]"#),
+            Some(1)
+        );
+        assert_eq!(split(r#"["cpu", "memory", "gpu", "date"]"#), Some(2));
     }
 
     #[test]

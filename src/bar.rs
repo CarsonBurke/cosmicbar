@@ -1240,20 +1240,15 @@ impl Bar {
             &ctx,
             &mut fold,
         );
-        // The center splits at the island boundary nearest its middle, so the
-        // regions widget can put the gap there on the bar's midline.
-        let mut start = self.region(
-            surface,
-            1,
-            self.config.center.iter().copied(),
-            host,
-            &ctx,
-            &mut fold,
-        );
-        let end = start.split_off(crate::regions::split(start.len()));
+        // The center splits where the config's islands do, so the regions
+        // widget can put the gap there on the bar's midline.
+        let split = self.config.center_split();
+        let (start, end) = self.config.center.split_at(split.unwrap_or(0));
+        let start = self.region(surface, 1, start.iter().copied(), host, &ctx, &mut fold);
+        let end = self.region(surface, 2, end.iter().copied(), host, &ctx, &mut fold);
         let right = self.region(
             surface,
-            2,
+            3,
             implicit
                 .into_iter()
                 .chain(self.config.right.iter().copied()),
@@ -1264,12 +1259,18 @@ impl Bar {
         let regions = [left, start, end, right].map(|islands| self.islands(islands));
 
         crate::hover::guard(
-            crate::regions::folding(regions, self.config.height as f32, ctx.scale, fold)
-                .apply(widget::container)
-                .class(crate::theme::bar(ctx.palette))
-                .padding([0.0, 8.0])
-                .width(Length::Fill)
-                .height(height),
+            crate::regions::folding(
+                regions,
+                self.config.height as f32,
+                ctx.scale,
+                split.is_some(),
+                fold,
+            )
+            .apply(widget::container)
+            .class(crate::theme::bar(ctx.palette))
+            .padding([0.0, 8.0])
+            .width(Length::Fill)
+            .height(height),
         )
     }
 
@@ -1283,11 +1284,12 @@ impl Bar {
     /// same and handed to it to be measured instead of placed. A group's cells
     /// are registered under the group's id, so they fold as one.
     ///
-    /// The region's islands, in order, for [`Self::islands`] to lay out.
+    /// The islands of one of [`crate::regions`]' parts (a region, or a half
+    /// of the center), in order, for [`Self::islands`] to lay out.
     fn region<'a>(
         &'a self,
         surface: SurfaceId,
-        region: u8,
+        part: u8,
         ids: impl Iterator<Item = ModuleId>,
         host: Option<ModuleId>,
         ctx: &Ctx,
@@ -1311,7 +1313,7 @@ impl Bar {
                 } = cell;
                 let priority = crate::overflow::priority(&self.config, fold_id);
                 let Some(slot) = fold.slot(crate::overflow::Slot {
-                    region,
+                    part,
                     id: fold_id,
                     island,
                     priority,

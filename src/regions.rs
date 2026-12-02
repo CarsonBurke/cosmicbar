@@ -369,7 +369,20 @@ fn placement(width: f32, natural: [f32; PARTS], scale: f32, split: bool) -> Plac
     // pixel at common scales.
     let edge = snap_within(x + start, lo + start, hi - inner - end, scale);
     let end_x = match both {
-        true => snap_within(edge + inner, edge, hi - end, scale),
+        // From where the edge would be, not from the snapped start edge: the
+        // same point the end half snaps from when the start half is empty, so
+        // the end half does not move a pixel as the start half comes and goes.
+        // Never more than half a pixel nearer the start edge than the gap,
+        // which a free pair never is, so one pushed away from an edge region
+        // keeps its gap too.
+        true => snap_within(
+            x + start + inner,
+            // Less a hair, for the free pair whose gap rounds to exactly
+            // that, so float error cannot push it a pixel over.
+            edge + inner - 0.5 / scale - 1e-3,
+            hi - end,
+            scale,
+        ),
         false => edge,
     };
     Placement {
@@ -837,6 +850,17 @@ mod tests {
         // And the other way round.
         let plan = placement(1000.0, [100.0, 150.0, 0.0, 250.0], 1.0, true);
         assert_eq!(plan.x[1], 347.0);
+        // To the pixel, at scales where the gap is not a whole number of
+        // them.
+        for scale in [1.25, 1.5, 1.75, 2.0] {
+            for width in [1000.0, 1001.0, 1920.0 / scale, 2561.0 / scale] {
+                let at = |natural| placement(width, natural, scale, true);
+                let both = at([100.0, 150.0, 80.0, 250.0]);
+                assert_eq!(at([100.0, 0.0, 80.0, 250.0]).x[2], both.x[2]);
+                let start_edge = |plan: Placement| plan.x[1] + plan.widths[1];
+                assert_eq!(start_edge(at([100.0, 150.0, 0.0, 250.0])), start_edge(both));
+            }
+        }
     }
 
     #[test]

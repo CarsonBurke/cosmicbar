@@ -415,6 +415,16 @@ macro_rules! modules {
                     self.group.set_table(table);
                 }
                 self.open = open;
+                // App icons are drawn by the mixer alone, and looked up for
+                // it alone: the volume's own popup, or its tab. The control
+                // center's sound menu lists devices, not what is playing.
+                let mixer = open.is_some_and(|open| {
+                    open.id == ModuleId::Volume
+                        || (open.expanded == Some(ModuleId::Volume)
+                            && self.group.layout(open.id)
+                                == Some(crate::config::GroupLayout::Tabs))
+                });
+                dismissed.push(self.volume.set_open(mixer));
                 let group = &self.group;
                 for (index, state) in &mut self.extensions {
                     state.set_open(
@@ -596,7 +606,6 @@ impl Modules {
             // A scan started from the popup is the popup's: it must not keep
             // the radio busy, and the bus noisy, once nobody is looking.
             ModuleId::Bluetooth => self.bluetooth.update(bluetooth::Event::Closed),
-            ModuleId::Volume => self.volume.set_open(false),
             ModuleId::Tray => {
                 tray::popup_shown(false);
                 Task::none()
@@ -650,8 +659,6 @@ impl Modules {
             ModuleId::Launcher => self.launcher.opened(),
             // The popup lists what is nearby, which takes a scan to know.
             ModuleId::Bluetooth => return self.bluetooth.update(bluetooth::Event::Opened),
-            // App icons are the mixer's alone, and looked up for it alone.
-            ModuleId::Volume => return self.volume.set_open(true),
             _ => {}
         }
         Task::none()

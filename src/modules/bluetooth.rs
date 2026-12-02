@@ -309,6 +309,10 @@ impl State {
                 (Scan::Off, Some(adapter)) => {
                     self.error = None;
                     self.scan = Scan::Starting { keep: true };
+                    // Numbered as it is asked for, not once it answers: the
+                    // timer of the scan before must not stop this one while
+                    // its start is still out.
+                    self.scans += 1;
                     Task::future(async move {
                         // Only new devices and changed properties, not every
                         // repeated advertisement: the default reports each
@@ -361,7 +365,6 @@ impl State {
                 match (started, keep) {
                     (true, true) => {
                         self.scan = Scan::On;
-                        self.scans += 1;
                         let scan = self.scans;
                         Task::future(async move {
                             tokio::time::sleep(SCAN_LENGTH).await;
@@ -2087,6 +2090,12 @@ mod regression_tests {
         assert_eq!(state.scan, Scan::On);
         assert_eq!(state.update(Event::ScanExpired(state.scans)).units(), 1);
         assert_eq!(state.scan, Scan::Off);
+
+        // Nor while the next start is still out.
+        let stale = state.scans;
+        let _ = state.update(Event::SetDiscovering(true));
+        let _ = state.update(Event::ScanExpired(stale));
+        assert_eq!(state.scan, Scan::Starting { keep: true });
     }
 
     #[test]

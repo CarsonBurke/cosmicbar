@@ -965,9 +965,10 @@ impl State {
 
     /// The popup came on screen or left it. Opening looks up the icons of
     /// whatever started playing while it was shut.
+    /// Told after every message, so only a change does anything.
     pub fn set_open(&mut self, open: bool) -> Task<Message> {
-        self.open = open;
-        match open {
+        let was = std::mem::replace(&mut self.open, open);
+        match open && !was {
             true => self.find_icons(),
             false => Task::none(),
         }
@@ -2400,6 +2401,7 @@ mod icon_tests {
         assert_eq!(state.update(Event::Streams(Arc::clone(&streams))).units(), 0);
         // Opening looks up what played meanwhile, once.
         assert_eq!(state.set_open(true).units(), 1);
+        assert_eq!(state.set_open(true).units(), 0);
         assert_eq!(state.update(Event::Streams(streams)).units(), 0);
         let _ = state.set_open(false);
         let more = Arc::new(vec![playing("Firefox"), playing("mpv")]);

@@ -517,6 +517,9 @@ pub struct State {
     /// runs. Keyed by icon name rather than app name: every Electron app
     /// calls itself `Chromium`.
     icons: HashMap<String, Option<AppIcon>>,
+    /// The popup is on screen: the only place app icons are drawn, so the
+    /// only time they are looked up.
+    open: bool,
 }
 
 impl State {
@@ -557,7 +560,10 @@ impl State {
                 self.streams = streams;
                 self.connected = true;
                 self.settle(Kind::Stream);
-                self.find_icons()
+                match self.open {
+                    true => self.find_icons(),
+                    false => Task::none(),
+                }
             }
             Event::Unplugged(kind) => {
                 if !self.unfolded.remove(&kind) {
@@ -954,6 +960,16 @@ impl State {
                 .width(Length::Fixed(f32::from(APP_ICON)))
                 .height(Length::Fixed(f32::from(APP_ICON)))
                 .into(),
+        }
+    }
+
+    /// The popup came on screen or left it. Opening looks up the icons of
+    /// whatever started playing while it was shut.
+    pub fn set_open(&mut self, open: bool) -> Task<Message> {
+        self.open = open;
+        match open {
+            true => self.find_icons(),
+            false => Task::none(),
         }
     }
 
@@ -2354,5 +2370,40 @@ mod device_tests {
         assert!(!state.unfolded.contains(&Kind::Source));
         let _ = state.update(Event::Unplugged(Kind::Sink));
         assert!(state.unfolded.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    fn playing(app: &str) -> AppStream {
+        AppStream {
+            index: 1,
+            app: app.into(),
+            title: None,
+            sink: 0,
+            icon_names: vec![app.to_lowercase()],
+            pct: 50,
+            channels: 2,
+            mute: false,
+            writable: true,
+            corked: false,
+        }
+    }
+
+    #[test]
+    fn app_icons_are_looked_up_only_for_the_open_mixer() {
+        let mut state = State::default();
+        let streams = Arc::new(vec![playing("Firefox")]);
+        // Shut, a stream that starts playing costs no lookup.
+        assert_eq!(state.update(Event::Streams(Arc::clone(&streams))).units(), 0);
+        // Opening looks up what played meanwhile, once.
+        assert_eq!(state.set_open(true).units(), 1);
+        assert_eq!(state.update(Event::Streams(streams)).units(), 0);
+        let _ = state.set_open(false);
+        let more = Arc::new(vec![playing("Firefox"), playing("mpv")]);
+        assert_eq!(state.update(Event::Streams(Arc::clone(&more))).units(), 0);
+        assert_eq!(state.set_open(true).units(), 1);
     }
 }

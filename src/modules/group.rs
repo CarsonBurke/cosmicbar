@@ -312,9 +312,8 @@ fn tile_of<'a>(modules: &'a Modules, member: ModuleId) -> Option<Tile<'a>> {
 /// display levels, the members that are none of these as rows, and updates as
 /// the footer. Whatever opens a menu (a tile's chevron, a device chip, a
 /// heading, a row) is marked while its menu is the one open, and pressing it
-/// again puts the menu away. The bar places the popup for both columns
-/// whether or not a menu is open, so opening one only fills space the popup
-/// already had.
+/// again puts the menu away. The bar hangs the popup by its right edge, so
+/// opening a menu grows it leftward and the control center does not move.
 fn quick<'a>(
     modules: &'a Modules,
     members: &'a [ModuleId],

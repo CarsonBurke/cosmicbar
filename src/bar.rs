@@ -39,6 +39,8 @@ const POPUP_MIN_WIDTH: f32 = 280.0;
 pub const POPUP_MAX_WIDTH: f32 = 420.0;
 /// Quick settings with a menu open: two columns and the hairline between.
 const QUICK_WIDTH: f32 = 2.0 * crate::modules::group::QUICK_COLUMN + 1.0;
+/// How close to the output's left edge the control center's popup may come.
+const POPUP_EDGE: f32 = 6.0;
 /// Tabs' width: three tabs of a reading each, or a process name and three
 /// columns.
 const TABS_WIDTH: f32 = 420.0;
@@ -942,7 +944,11 @@ impl Bar {
     fn placement(&self, parent: SurfaceId, module: ModuleId, cell: ModuleId) -> Placement {
         let anchor = self.anchor(parent, cell);
         match self.config.group(module).map(|group| group.layout) {
-            Some(crate::config::GroupLayout::Quick) => Placement::Ending(anchor),
+            Some(crate::config::GroupLayout::Quick) => Placement::Ending {
+                right: quick_right(anchor.x + anchor.width),
+                y: anchor.y,
+                height: anchor.height,
+            },
             _ => Placement::Under(anchor),
         }
     }
@@ -1131,9 +1137,19 @@ impl Bar {
         }
         let mut list = crate::popup::column();
         let mut listed: Vec<ModuleId> = Vec::with_capacity(folded.len());
-        // A folded group is listed as its cells, each opening what it opens on
-        // the bar.
-        for id in self.config.modules() {
+        // A folded group is listed as its cells, in bar order (its members,
+        // then its own), each opening what it opens on the bar.
+        let placed = self
+            .config
+            .left
+            .iter()
+            .chain(&self.config.center)
+            .chain(&self.config.right);
+        let cells = placed.flat_map(|&id| {
+            let members = self.config.members(id).iter().copied();
+            members.chain(std::iter::once(id))
+        });
+        for id in cells {
             let here = folded.contains(&id)
                 || self
                     .config
@@ -1560,8 +1576,18 @@ impl Bar {
 enum Placement {
     /// Centred under this rectangle.
     Under(Rectangle),
-    /// Its right edge at this rectangle's, growing to the left.
-    Ending(Rectangle),
+    /// Its right edge at `right`, under a bar cell `height` tall at `y`,
+    /// growing to the left.
+    Ending { right: f32, y: f32, height: f32 },
+}
+
+/// The control center's right edge under a cell ending at `right`: there, or
+/// far enough in from the output's left edge that both columns fit. A popup
+/// that would run off the left the compositor flips to grow rightward, and
+/// the control center, the right column, would jump away from the pointer
+/// the moment a menu opened.
+fn quick_right(right: f32) -> f32 {
+    right.max(QUICK_WIDTH + POPUP_EDGE)
 }
 
 fn popup_positioner(
@@ -1576,7 +1602,16 @@ fn popup_positioner(
         Placement::Under(anchor) => (anchor, Anchor::Bottom, Gravity::Bottom),
         // A resize repositions the popup with this same positioner, so it
         // keeps its right edge as it grows.
-        Placement::Ending(anchor) => (anchor, Anchor::BottomRight, Gravity::BottomLeft),
+        Placement::Ending { right, y, height } => (
+            Rectangle {
+                x: right - 1.0,
+                y,
+                width: 1.0,
+                height,
+            },
+            Anchor::BottomRight,
+            Gravity::BottomLeft,
+        ),
     };
     SctkPositioner {
         size: Some(size),
@@ -1755,6 +1790,12 @@ mod tests {
     use super::*;
     use cosmic::Application;
     use cosmic::iced::event::wayland::PopupEvent;
+
+    #[test]
+    fn the_control_center_keeps_room_for_a_menu_on_its_left() {
+        assert_eq!(quick_right(2000.0), 2000.0);
+        assert_eq!(quick_right(300.0), QUICK_WIDTH + POPUP_EDGE);
+    }
 
     // Date and power always have a popup, so neither needs live data.
     const A: ModuleId = ModuleId::Date;

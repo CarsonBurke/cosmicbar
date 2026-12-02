@@ -118,8 +118,8 @@ right = ["mpris", "group:status", "battery", "power"]
 
 `group:system` is cpu, memory and gpu as tabs over a shared process table.
 `group:status` is network, bluetooth, volume and brightness, each with its own
-popup, ending in a control-center cell: Wi-Fi, Bluetooth, do not disturb and
-stay awake as tiles, with the sound and display levels. On a bar too narrow for everything, the least
+popup, ending in a control-center cell: Wi-Fi, Bluetooth and stay awake
+(idle_inhibitor) as tiles, with the sound and display levels. On a bar too narrow for everything, the least
 important cells fold into a `⋯` cell rather than overlapping.
 
 | module | cell | popup |

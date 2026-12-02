@@ -98,6 +98,12 @@ const STABLE_SESSION: Duration = Duration::from_secs(60);
 
 /// Battery levels that mirror the waybar CSS meanings (warning, critical).
 const BATTERY_CRITICAL: u8 = 20;
+
+/// How long a scan runs before it stops on its own. A device put into
+/// pairing mode advertises within a few seconds, and a scan left running
+/// costs the radio and the bar a wakeup per advertisement for as long as the
+/// popup stays open; the search chip starts another.
+const SCAN_LENGTH: Duration = Duration::from_secs(30);
 const BATTERY_WARNING: u8 = 35;
 
 #[derive(Debug, Clone)]
@@ -117,6 +123,8 @@ pub enum Event {
     SetDiscovering(bool),
     /// `StartDiscovery` answered.
     Started(Result<(), String>),
+    /// The scan numbered so has run for [`SCAN_LENGTH`].
+    ScanExpired(u64),
     /// The popup came on screen.
     Opened,
     /// The popup left the screen.
@@ -154,6 +162,9 @@ pub struct State {
     /// the bar's to stop: discovery is shared between clients, and another
     /// one's scan is not undone by closing a popup.
     scan: Scan,
+    /// Counts the scans started, so the timer of an earlier one does not
+    /// stop a later one.
+    scans: u64,
     /// The popup is on screen: the adapter powering on under it starts the
     /// scan opening it would have.
     open: bool,
@@ -299,6 +310,12 @@ impl State {
                     self.error = None;
                     self.scan = Scan::Starting { keep: true };
                     Task::future(async move {
+                        // Only new devices and changed properties, not every
+                        // repeated advertisement: the default reports each
+                        // one, and the popup draws nothing from them.
+                        if let Err(error) = discovery_filter(&adapter).await {
+                            log::debug!("bluetooth: discovery filter: {error:#}");
+                        }
                         let result = call(&adapter, IF_ADAPTER, "StartDiscovery").await;
                         cosmic::Action::App(event_message(Event::Started(
                             result.map_err(|error| format!("{error:#}")),
@@ -344,7 +361,12 @@ impl State {
                 match (started, keep) {
                     (true, true) => {
                         self.scan = Scan::On;
-                        Task::none()
+                        self.scans += 1;
+                        let scan = self.scans;
+                        Task::future(async move {
+                            tokio::time::sleep(SCAN_LENGTH).await;
+                            cosmic::Action::App(event_message(Event::ScanExpired(scan)))
+                        })
                     }
                     (true, false) => {
                         self.scan = Scan::Off;
@@ -354,13 +376,17 @@ impl State {
                 }
             }
             // Nearby devices only exist while something discovers, so the
-            // popup scans for as long as it is open instead of making the
-            // list wait for a click. Not while a device is connected, though:
+            // popup starts a scan as it opens, for [`SCAN_LENGTH`], instead
+            // of making the list wait for a click. Not while a device is connected, though:
             // inquiry shares the radio with the link, and on most controllers
             // a scan is heard as dropouts in a headset's audio or a mouse's
             // motion. Whoever opens the popup to check a battery or switch
             // a headset off does not need it, and the nearby section offers
             // the scan to whoever does.
+            Event::ScanExpired(scan) if scan == self.scans => {
+                self.update(Event::SetDiscovering(false))
+            }
+            Event::ScanExpired(_) => Task::none(),
             Event::Opened => {
                 self.open = true;
                 match self.snapshot.as_ref().filter(|_| self.available) {
@@ -845,45 +871,55 @@ impl Snapshot {
     }
 
     /// Devices this computer knows - connected or paired - connected first
-    /// and then by name. Not by signal: RSSI moves with every advertisement
-    /// while a scan runs, and a row that swaps places under the pointer is
-    /// pressed by mistake.
+    /// and then by name, as [`Self::sort`] left them.
     fn known(&self) -> Vec<&Device> {
-        let mut known: Vec<&Device> = self
-            .devices
+        self.devices
             .iter()
             .filter(|device| device.paired || device.connected)
-            .collect();
-        known.sort_by_cached_key(|device| (!device.connected, device.name.to_lowercase()));
-        known
+            .collect()
     }
 
-    /// Unpaired devices in range that have a name, by name for the same
-    /// reason as [`Self::known`], and how many more have none.
+    /// Unpaired devices in range that have a name, by name as
+    /// [`Self::sort`] left them, and how many more have none.
     fn nearby(&self) -> (Vec<&Device>, usize) {
-        let (mut named, unnamed): (Vec<&Device>, Vec<&Device>) = self
+        let mut unnamed = 0;
+        let named = self
             .devices
             .iter()
             .filter(|device| !device.paired && !device.connected)
-            .partition(|device| !device.unnamed());
-        named.sort_by_cached_key(|device| device.name.to_lowercase());
-        (named, unnamed.len())
+            .filter(|device| {
+                let hidden = device.unnamed();
+                unnamed += usize::from(hidden);
+                !hidden
+            })
+            .collect();
+        (named, unnamed)
     }
 
     fn device_mut(&mut self, path: &str) -> Option<&mut Device> {
         self.devices.iter_mut().find(|device| device.path == path)
     }
 
-    /// Connected first, then paired, then by name: an order that holds
-    /// still, so the tile's "first connected device" is the same one from
-    /// one snapshot to the next.
+    /// Connected first, then paired, then the rest, each by name: the order
+    /// every list in the popup draws in, sorted once per snapshot instead of
+    /// on every view. Not by signal: RSSI moves with every advertisement
+    /// while a scan runs, and a row that swaps places under the pointer is
+    /// pressed by mistake. An order that holds still also keeps the tile's
+    /// "first connected device" the same one from one snapshot to the next.
     fn sort(&mut self) {
-        self.devices.sort_by(|a, b| {
-            b.connected
-                .cmp(&a.connected)
-                .then(b.paired.cmp(&a.paired))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        let rank = |device: &Device| match (device.connected, device.paired) {
+            (true, _) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+        };
+        // Case-folded char by char: a sort runs on every flush while a scan
+        // hears devices, and lowercasing into new strings would allocate two
+        // per comparison.
+        fn folded(device: &Device) -> impl Iterator<Item = char> + '_ {
+            device.name.chars().flat_map(char::to_lowercase)
+        }
+        self.devices
+            .sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| folded(a).cmp(folded(b))));
     }
 }
 
@@ -892,11 +928,14 @@ impl Device {
     /// offers its address as its `Alias`, spelled with dashes, and the tree
     /// falls back to the address itself when even that is missing.
     fn unnamed(&self) -> bool {
+        let colon = |byte: u8| if byte == b'-' { b':' } else { byte };
         self.name.is_empty()
-            || self
-                .name
-                .replace('-', ":")
-                .eq_ignore_ascii_case(&self.address)
+            || (self.name.len() == self.address.len()
+                && self
+                    .name
+                    .bytes()
+                    .zip(self.address.bytes())
+                    .all(|(name, address)| colon(name).eq_ignore_ascii_case(&address)))
     }
 }
 
@@ -1761,6 +1800,18 @@ async fn call(path: &str, interface: &'static str, method: &str) -> anyhow::Resu
     Ok(())
 }
 
+/// Ask BlueZ to report an advertisement only when it carries something new.
+async fn discovery_filter(adapter: &str) -> anyhow::Result<()> {
+    let conn = connection().await?;
+    let proxy = Proxy::new(&conn, BLUEZ, adapter.to_owned(), IF_ADAPTER).await?;
+    let filter = HashMap::from([("DuplicateData", Value::from(false))]);
+    proxy
+        .call::<_, _, ()>("SetDiscoveryFilter", &(filter,))
+        .await
+        .context("SetDiscoveryFilter")?;
+    Ok(())
+}
+
 async fn set_property(
     path: &str,
     interface: &'static str,
@@ -1874,7 +1925,7 @@ mod regression_tests {
 
     #[test]
     fn nearby_hides_devices_without_a_name_and_sorts_the_rest_by_name() {
-        let snapshot = Snapshot {
+        let mut snapshot = Snapshot {
             adapter: None,
             devices: vec![
                 device("speaker", false, false),
@@ -1887,6 +1938,7 @@ mod regression_tests {
                 device("paired", false, true),
             ],
         };
+        snapshot.sort();
         let (named, unnamed) = snapshot.nearby();
         assert_eq!(names(&named), ["Beamer", "speaker"]);
         assert_eq!(unnamed, 3);
@@ -2000,12 +2052,12 @@ mod regression_tests {
     #[test]
     fn reopening_while_the_scan_is_starting_keeps_one_session() {
         // Opened, closed and opened again before `StartDiscovery` answered:
-        // one start goes out, and its answer keeps the session.
+        // one start goes out, and its answer keeps the session, its one task the timer that ends it.
         let mut state = state_with(Vec::new());
         assert_eq!(state.update(Event::Opened).units(), 1);
         assert_eq!(state.update(Event::Closed).units(), 0);
         assert_eq!(state.update(Event::Opened).units(), 0);
-        assert_eq!(state.update(Event::Started(Ok(()))).units(), 0);
+        assert_eq!(state.update(Event::Started(Ok(()))).units(), 1);
         assert_eq!(state.scan, Scan::On);
         assert_eq!(state.update(Event::Closed).units(), 1);
         assert_eq!(state.scan, Scan::Off);
@@ -2014,9 +2066,27 @@ mod regression_tests {
         let mut state = state_with(Vec::new());
         let _ = state.update(Event::Opened);
         let error = "StartDiscovery on /org/bluez/hci0: org.bluez.Error.InProgress: Operation already in progress";
-        assert_eq!(state.update(Event::Started(Err(error.into()))).units(), 0);
+        assert_eq!(state.update(Event::Started(Err(error.into()))).units(), 1);
         assert_eq!(state.scan, Scan::On);
         assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn a_scan_stops_itself_but_not_a_later_one() {
+        let mut state = powered_state();
+        let _ = state.update(Event::SetDiscovering(true));
+        let _ = state.update(Event::Started(Ok(())));
+        let first = state.scans;
+        assert_eq!(state.update(Event::ScanExpired(first)).units(), 1);
+        assert_eq!(state.scan, Scan::Off);
+
+        // Searched again: the first scan's timer no longer applies.
+        let _ = state.update(Event::SetDiscovering(true));
+        let _ = state.update(Event::Started(Ok(())));
+        assert_eq!(state.update(Event::ScanExpired(first)).units(), 0);
+        assert_eq!(state.scan, Scan::On);
+        assert_eq!(state.update(Event::ScanExpired(state.scans)).units(), 1);
+        assert_eq!(state.scan, Scan::Off);
     }
 
     #[test]
@@ -2468,9 +2538,9 @@ mod regression_tests {
         // the start, so the start's answer stops it again.
         let _ = state.update(Event::Closed);
         assert_eq!(state.update(Event::Started(Ok(()))).units(), 1);
-        // A scan the popup is still showing is left alone.
+        // A scan the popup is still showing is left alone: its one task is the timer that ends it later.
         let _ = state.update(Event::SetDiscovering(true));
-        assert_eq!(state.update(Event::Started(Ok(()))).units(), 0);
+        assert_eq!(state.update(Event::Started(Ok(()))).units(), 1);
         assert_ne!(state.scan, Scan::Off);
     }
 

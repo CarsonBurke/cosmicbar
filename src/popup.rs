@@ -317,6 +317,44 @@ pub fn title<'a>(text: impl Into<Cow<'a, str>> + 'a, ctx: &Ctx) -> Text<'a> {
         .class(cosmic::theme::Text::Color(ctx.palette.fg()))
 }
 
+/// The header of a popup about one radio or device class (Wi-Fi, Bluetooth,
+/// sound): its glyph and name, what it is doing now under them, and on the
+/// right any `actions` and then its master switch, when it has one.
+///
+/// The control center's tile for the same thing reads glyph, name, state, so
+/// the popup a cell opens starts where the tile leaves off.
+pub fn switch_header<'a>(
+    glyph: &'a str,
+    name: impl Into<Cow<'a, str>> + 'a,
+    state: impl Into<Cow<'a, str>> + 'a,
+    switch: Option<(bool, Option<Message>)>,
+    actions: impl IntoIterator<Item = Element<'a, Message>>,
+    ctx: &Ctx,
+) -> Row<'a> {
+    let on = switch.as_ref().is_none_or(|(on, _)| *on);
+    let ink = match on {
+        true => ctx.palette.accent(),
+        false => ctx.palette.muted(),
+    };
+    let identity = widget::Row::new()
+        .push(
+            crate::theme::icon_text(glyph)
+                .size(ctx.font_size + 4.0)
+                .class(cosmic::theme::Text::Color(ink)),
+        )
+        .push(
+            lines()
+                .push(one_line(title(name, ctx)))
+                .push(one_line(detail(state, ctx))),
+        )
+        .spacing(ROW_GAP + 2.0)
+        .align_y(Alignment::Center);
+    let switch = switch.map(|(on, on_press)| {
+        Element::from(crate::toggle::toggle(on, on_press, ctx.palette))
+    });
+    split(identity, actions.into_iter().chain(switch))
+}
+
 /// The label over a group of rows: `connected`, `nearby`, `history`. Small and
 /// faint, because it is a signpost and not content.
 pub fn section<'a>(text: impl Into<Cow<'a, str>> + 'a, ctx: &Ctx) -> Text<'a> {

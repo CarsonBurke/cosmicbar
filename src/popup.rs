@@ -322,7 +322,9 @@ pub fn title<'a>(text: impl Into<Cow<'a, str>> + 'a, ctx: &Ctx) -> Text<'a> {
 /// right any `actions` and then its master switch, when it has one.
 ///
 /// The control center's tile for the same thing reads glyph, name, state, so
-/// the popup a cell opens starts where the tile leaves off.
+/// the popup a cell opens starts where the tile leaves off. Without a switch
+/// the header reads as on; [`status_header`] is the switchless header whose
+/// glyph still has an off, as a muted output does.
 pub fn switch_header<'a>(
     glyph: &'a str,
     name: impl Into<Cow<'a, str>> + 'a,
@@ -332,6 +334,28 @@ pub fn switch_header<'a>(
     ctx: &Ctx,
 ) -> Row<'a> {
     let on = switch.as_ref().is_none_or(|(on, _)| *on);
+    let switch = switch
+        .map(|(on, on_press)| Element::from(crate::toggle::toggle(on, on_press, ctx.palette)));
+    status_header(
+        glyph,
+        name,
+        state,
+        on,
+        actions.into_iter().chain(switch),
+        ctx,
+    )
+}
+
+/// A [`switch_header`] with no switch: the glyph in the accent while `on`,
+/// muted while off, and `actions` on the right.
+pub fn status_header<'a>(
+    glyph: &'a str,
+    name: impl Into<Cow<'a, str>> + 'a,
+    state: impl Into<Cow<'a, str>> + 'a,
+    on: bool,
+    actions: impl IntoIterator<Item = Element<'a, Message>>,
+    ctx: &Ctx,
+) -> Row<'a> {
     let ink = match on {
         true => ctx.palette.accent(),
         false => ctx.palette.muted(),
@@ -349,9 +373,7 @@ pub fn switch_header<'a>(
         )
         .spacing(ROW_GAP + 2.0)
         .align_y(Alignment::Center);
-    let switch = switch
-        .map(|(on, on_press)| Element::from(crate::toggle::toggle(on, on_press, ctx.palette)));
-    split(identity, actions.into_iter().chain(switch))
+    split(identity, actions)
 }
 
 /// The label over a group of rows: `connected`, `nearby`, `history`. Small and

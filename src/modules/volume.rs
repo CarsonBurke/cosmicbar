@@ -744,19 +744,23 @@ impl State {
         }
         // The bar cell's own glyph: the header says what the cell that
         // opened it says, muted included.
-        let (glyph, state) = match self.sink() {
+        let (glyph, state, on) = match self.sink() {
             Some(sink) => {
                 let pct = self.shown(Kind::Sink, sink.index, sink.pct);
                 let level = match sink.mute {
                     true => "muted".to_owned(),
                     false => format!("{pct}%"),
                 };
-                (sink.form.glyph(sink.mute, pct), format!("{} · {level}", sink.label))
+                (
+                    sink.form.glyph(sink.mute, pct),
+                    format!("{} · {level}", sink.label),
+                    !sink.mute,
+                )
             }
-            None => (SPEAKER_MUTED, "no output".to_owned()),
+            None => (SPEAKER_MUTED, "no output".to_owned(), false),
         };
         let card = Card::new()
-            .block(popup::switch_header(glyph, "Sound", state, None, [], ctx))
+            .block(popup::status_header(glyph, "Sound", state, on, [], ctx))
             .maybe(self.device_list(ctx, Kind::Sink, true))
             .maybe(self.device_list(ctx, Kind::Source, true));
         Some(self.playing(card, ctx).build())

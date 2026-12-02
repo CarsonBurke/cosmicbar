@@ -13,27 +13,29 @@
 //! the device becomes a real mixer: sliders, mute toggles, device switching and
 //! per-application streams.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use cosmic::Element;
+use cosmic::{Apply, Element};
 use cosmic::app::Task;
 use cosmic::iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use cosmic::iced::futures::{SinkExt, Stream, StreamExt};
-use cosmic::iced::{Alignment, Subscription};
+use cosmic::iced::{Alignment, Length, Subscription};
 use cosmic::widget;
 
 use libpulse_binding::callbacks::ListResult;
 use libpulse_binding::context::introspect::{Introspector, SinkInfo, SinkInputInfo, SourceInfo};
 use libpulse_binding::context::subscribe::{Facility, InterestMaskSet};
 use libpulse_binding::context::{Context, FlagSet, State as ContextState};
+use libpulse_binding::def::PortAvailable;
 use libpulse_binding::mainloop::threaded::Mainloop;
 use libpulse_binding::proplist::{Proplist, properties};
 use libpulse_binding::volume::{ChannelVolumes, Volume};
 
 use crate::bar::Message;
+use crate::modules::niri::{self, AppIcon};
 use crate::modules::pointer::Pointer;
 use crate::modules::{Ctx, ModuleEvent};
 use crate::popup::{self, Card, Chip};
@@ -60,6 +62,52 @@ const MIC_MUTED: &str = "\u{f036d}";
 const DEVICE_CHIP: usize = 14;
 /// A device's name on its row in the sound menu, in characters.
 const DEVICE_ROW: usize = 34;
+/// An application's name and its stream's title on a mixer row, in characters.
+const STREAM_ROW: usize = 40;
+
+/// What a device row leads with, so a list of outputs reads as headphones, a
+/// monitor and a receiver before a single name is read. nf-md-speaker;
+/// monitor; audio_input_rca, for S/PDIF out to an amplifier;
+/// tune_vertical, for a software sink such as an equalizer; webcam.
+/// Headphones, headsets and microphones use the bar cell's own glyphs. The
+/// font's bluetooth variants are drawn at half the size of the rest, so
+/// bluetooth is said in words beside the name instead.
+const DEVICE_SPEAKER: &str = "\u{f04c3}";
+const DEVICE_DISPLAY: &str = "\u{f0379}";
+const DEVICE_DIGITAL: &str = "\u{f186b}";
+const DEVICE_VIRTUAL: &str = "\u{f066a}";
+const DEVICE_WEBCAM: &str = "\u{f05a0}";
+/// nf-md-chevron_down / _up: the unplugged devices folded under a list, and
+/// unfolded.
+const FOLDED: &str = "\u{f0140}";
+const UNFOLDED: &str = "\u{f0143}";
+/// The column the mute toggles lead with, and an application's icon above its
+/// toggle: every slider in the popup starts at the same x, and every name
+/// starts over its slider.
+const LEAD: f32 = 30.0;
+/// An application's icon in the mixer: as tall as its name and title together.
+const APP_ICON: u16 = 22;
+/// The column a device row's glyph is centred in. A row is inset by its own
+/// highlight's padding, so this is [`LEAD`] less that inset on both sides:
+/// the glyph then sits on the same centre line as the mute toggle above it.
+const GLYPH_BOX: f32 = LEAD - 2.0 * popup::ROW_INSET_X;
+/// Between a device row's glyph and its name: the inset taken off the glyph's
+/// column given back, so the names start where the sliders above them do.
+const ROW_NAME_GAP: f32 = popup::ROW_GAP + popup::ROW_INSET_X;
+/// `media.name`s that only say a stream exists. Browsers name every tab's
+/// stream `Playback`, and SDL and ALSA clients their library: printed under
+/// the app's name they are noise, not a title.
+const GENERIC_TITLES: &[&str] = &[
+    "playback",
+    "audio stream",
+    "audiostream",
+    "audio",
+    "output",
+    "alsa playback",
+    "simple directmedia layer",
+    "sdl audio",
+    "pulseaudio stream",
+];
 
 /// Step per wheel notch. `volume.sh` defaulted to 1, but its keybinds pass 5.
 const STEP: u32 = 5;
@@ -91,44 +139,246 @@ pub enum Kind {
     Stream,
 }
 
-/// What a sink's hardware is, so the bar can pick waybar's headphone and
-/// headset glyphs instead of always drawing a speaker.
+/// What a device's hardware is: the bar cell picks waybar's headphone and
+/// headset glyphs from it instead of always drawing a speaker, and the sound
+/// menu leads each device's row with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Form {
     #[default]
     Speaker,
     Headphone,
     Headset,
+    /// Audio carried to a monitor or a TV over its video cable.
+    Display,
+    /// S/PDIF, optical or coaxial: a receiver or an amplifier on the far end.
+    Digital,
+    Microphone,
+    Webcam,
 }
 
 impl Form {
-    /// `device.form_factor` when the driver sets it, else the active port name,
-    /// which is what pulseaudio's own icon naming falls back to.
-    fn read(proplist: &Proplist, port: Option<&str>, description: &str) -> Self {
-        let hint = proplist
-            .get_str(properties::DEVICE_FORM_FACTOR)
-            .or_else(|| port.map(str::to_owned))
-            .unwrap_or_else(|| description.to_owned())
-            .to_ascii_lowercase();
-        if hint.contains("headset") || hint.contains("hands-free") || hint.contains("handset") {
-            Self::Headset
-        } else if hint.contains("headphone") || hint.contains("earpiece") {
-            Self::Headphone
-        } else {
-            Self::Speaker
-        }
-    }
-
+    /// The bar cell's glyph. Only headphones and headsets have their own in
+    /// waybar's `format-icons`; everything else that plays is a speaker.
     fn glyph(self, muted: bool, pct: u32) -> &'static str {
         match (self, muted) {
             (Self::Headphone, false) => HEADPHONE,
             (Self::Headphone, true) => HEADPHONE_MUTED,
             (Self::Headset, false) => HEADSET,
             (Self::Headset, true) => HEADSET_MUTED,
-            (Self::Speaker, true) => SPEAKER_MUTED,
+            (Self::Microphone | Self::Webcam, false) => MIC,
+            (Self::Microphone | Self::Webcam, true) => MIC_MUTED,
+            (_, true) => SPEAKER_MUTED,
             // waybar split `default` into thirds by level.
-            (Self::Speaker, false) => SPEAKER[level(pct)],
+            (_, false) => SPEAKER[level(pct)],
         }
+    }
+
+    /// Which form `hint` names, if any. Port names (`analog-output-headphones`,
+    /// `hdmi-output-0`, `[In] Mic2`), port descriptions, icon names
+    /// (`audio-headset-bluetooth`) and descriptions all spell it in passing,
+    /// so this looks for the word rather than matching the whole.
+    fn named_in(hint: &str) -> Option<Self> {
+        let hint = hint.to_ascii_lowercase();
+        let has = |words: &[&str]| words.iter().any(|word| hint.contains(word));
+        // Before `headphone`: a headset's port is often `headphone` and
+        // `headset` both, and the headset is the more specific.
+        if has(&["headset", "hands-free", "handsfree", "handset"]) {
+            Some(Self::Headset)
+        } else if has(&["headphone", "earpiece", "earbud"]) {
+            Some(Self::Headphone)
+        } else if has(&["hdmi", "displayport", "video-display", "television"]) || hint == "tv" {
+            Some(Self::Display)
+        } else if has(&["iec958", "spdif", "s/pdif", "optical", "toslink"]) {
+            Some(Self::Digital)
+        } else if has(&["webcam", "camera"]) {
+            Some(Self::Webcam)
+        } else if has(&["microphone"]) || says_mic(&hint) {
+            Some(Self::Microphone)
+        } else if has(&["speaker", "lineout", "line-out", "line out"]) {
+            Some(Self::Speaker)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a device of `kind` can be this: a sink is never a microphone,
+    /// and a source is never a speaker, whatever its card's icon says.
+    fn fits(self, kind: Kind) -> bool {
+        match self {
+            Self::Speaker | Self::Headphone | Self::Display => kind == Kind::Sink,
+            Self::Microphone | Self::Webcam => kind == Kind::Source,
+            Self::Headset | Self::Digital => true,
+        }
+    }
+}
+
+/// Whether `hint` has `mic` as a word of its own, or numbered: `mic`, `mic1`,
+/// `front-mic`, but not `dynamic` or `micro-usb`.
+fn says_mic(hint: &str) -> bool {
+    hint.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+        word.strip_prefix("mic")
+            .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// How a device is attached, which is what tells two outputs of the same form
+/// apart: the speakers on the desk and the ones in the monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Bluetooth,
+    Usb,
+    Hdmi,
+    DisplayPort,
+    /// A display link the driver could not tell apart: `HDMI / DisplayPort`.
+    HdmiOrDp,
+    Spdif,
+    /// On the PCI bus: the motherboard's codec or a sound card.
+    Builtin,
+    /// No hardware at all: a null sink, an equalizer's virtual device.
+    Virtual,
+}
+
+impl Transport {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Bluetooth => "bluetooth",
+            Self::Usb => "USB",
+            Self::Hdmi => "HDMI",
+            Self::DisplayPort => "DisplayPort",
+            Self::HdmiOrDp => "HDMI/DP",
+            Self::Spdif => "S/PDIF",
+            Self::Builtin => "built-in",
+            Self::Virtual => "virtual",
+        }
+    }
+}
+
+/// What the server says about a device that hints at its form and transport.
+#[derive(Debug, Default, Clone)]
+struct Hints<'a> {
+    /// `device.form_factor`: what the driver says outright, when it does.
+    form_factor: Option<String>,
+    /// `device.icon_name`, which pulseaudio derives from the same facts.
+    icon: Option<String>,
+    /// `device.bus`: `usb`, `pci`, `bluetooth`.
+    bus: Option<String>,
+    /// `device.api`: `alsa`, `bluez5`; absent on a software device.
+    api: Option<String>,
+    /// `device.class`: `sound`, or `filter`/`abstract` for a software one.
+    class: Option<String>,
+    /// The active port's name and description, which carry the jack.
+    port: Option<&'a str>,
+    port_description: Option<&'a str>,
+    description: &'a str,
+}
+
+impl<'a> Hints<'a> {
+    fn read(
+        proplist: &Proplist,
+        port: Option<&'a str>,
+        port_description: Option<&'a str>,
+        description: &'a str,
+    ) -> Self {
+        Self {
+            form_factor: proplist.get_str(properties::DEVICE_FORM_FACTOR),
+            icon: proplist.get_str(properties::DEVICE_ICON_NAME),
+            bus: proplist.get_str(properties::DEVICE_BUS),
+            api: proplist.get_str(properties::DEVICE_API),
+            class: proplist.get_str(properties::DEVICE_CLASS),
+            port,
+            port_description,
+            description,
+        }
+    }
+
+    /// The form, from the most deliberate hint to the least: the driver's own
+    /// form factor, then the jack the device plays through (the card's icon
+    /// is one per card, so every output of a USB interface would otherwise be
+    /// its speakers), then the icon, then the free-text description.
+    fn form(&self, kind: Kind) -> Form {
+        // A webcam's microphone sits on a port named `mic` like any other, so
+        // the camera is looked for in every hint before the port gets a say.
+        let webcam = [
+            self.form_factor.as_deref(),
+            self.icon.as_deref(),
+            Some(self.description),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|hint| Form::named_in(hint) == Some(Form::Webcam));
+        if kind == Kind::Source && webcam {
+            return Form::Webcam;
+        }
+        [
+            self.form_factor.as_deref(),
+            self.port,
+            self.port_description,
+            self.icon.as_deref(),
+            Some(self.description),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(Form::named_in)
+        .find(|form| form.fits(kind))
+        .unwrap_or(match kind {
+            Kind::Source => Form::Microphone,
+            _ => Form::Speaker,
+        })
+    }
+
+    fn transport(&self, form: Form) -> Option<Transport> {
+        let bluetooth =
+            self.api.as_deref() == Some("bluez5") || self.bus.as_deref() == Some("bluetooth");
+        // A filter-chain or an equalizer declares itself; failing that, a
+        // device with neither an API nor a bus has no hardware behind it.
+        let software = matches!(self.class.as_deref(), Some("filter" | "abstract"))
+            || (self.api.is_none() && self.bus.is_none());
+        Some(match (bluetooth, form, self.bus.as_deref()) {
+            (true, _, _) => Transport::Bluetooth,
+            (_, Form::Display, _) => self.display_link(),
+            (_, Form::Digital, _) => Transport::Spdif,
+            _ if software => Transport::Virtual,
+            (_, _, Some("usb")) => Transport::Usb,
+            // Another bus (`isa`, `platform`, `firewire`) is real hardware,
+            // but nothing a label would make clearer.
+            (_, _, Some("pci")) => Transport::Builtin,
+            _ => return None,
+        })
+    }
+
+    /// Which cable a display's sound goes down. The description is asked
+    /// first: it names the connector the driver found (`Digital Stereo
+    /// (HDMI)`), where the port of a GPU that drives both is often
+    /// `HDMI / DisplayPort` whichever is plugged in.
+    fn display_link(&self) -> Transport {
+        [Some(self.description), self.port_description, self.port]
+            .into_iter()
+            .flatten()
+            .map(str::to_ascii_lowercase)
+            .find_map(|hint| {
+                let hdmi = hint.contains("hdmi");
+                let dp = hint.contains("displayport") || hint.starts_with("dp-");
+                match (hdmi, dp) {
+                    (true, true) => Some(Transport::HdmiOrDp),
+                    (true, false) => Some(Transport::Hdmi),
+                    (false, true) => Some(Transport::DisplayPort),
+                    (false, false) => None,
+                }
+            })
+            .unwrap_or(Transport::Hdmi)
+    }
+
+    /// The name a row shows. A display's sink is described after the GPU's
+    /// audio function, `Radeon High Definition Audio Controller Digital
+    /// Stereo (HDMI) [U32R59x]`, and the monitor is the bracketed tail: that
+    /// is the name the user knows it by, and the one the display popup uses.
+    fn label(&self, form: Form) -> String {
+        let monitor = (form == Form::Display)
+            .then(|| self.description.strip_suffix(']')?.rsplit_once('['))
+            .flatten()
+            .map(|(_, monitor)| monitor.trim())
+            .filter(|monitor| !monitor.is_empty());
+        monitor.unwrap_or(self.description).to_owned()
     }
 }
 
@@ -146,12 +396,35 @@ fn level(pct: u32) -> usize {
 pub struct Device {
     index: u32,
     name: String,
-    description: String,
+    /// What the device is called on screen: its description, or the part of
+    /// it the user knows the device by (see `Hints::label`).
+    label: String,
     pct: u32,
     /// Channel count, so a volume write keeps the device's channel layout.
     channels: u8,
     mute: bool,
     form: Form,
+    transport: Option<Transport>,
+    /// False when the jack of the device's active port reports nothing
+    /// plugged in: a card's headphone output with no headphones in it, which
+    /// can be picked and then plays to nothing.
+    plugged: bool,
+}
+
+impl Device {
+    /// The glyph its row leads with: what it is.
+    fn icon(&self) -> &'static str {
+        match self.form {
+            Form::Headphone => HEADPHONE,
+            Form::Headset => HEADSET,
+            Form::Display => DEVICE_DISPLAY,
+            Form::Digital => DEVICE_DIGITAL,
+            Form::Microphone => MIC,
+            Form::Webcam => DEVICE_WEBCAM,
+            Form::Speaker if self.transport == Some(Transport::Virtual) => DEVICE_VIRTUAL,
+            Form::Speaker => DEVICE_SPEAKER,
+        }
+    }
 }
 
 /// One application's stream into a sink.
@@ -160,14 +433,28 @@ pub struct AppStream {
     index: u32,
     /// `application.name`, falling back to the process binary.
     app: String,
-    /// `media.name`: the track or tab title, when the app sets one.
+    /// `media.name`: the track or tab title, when the app sets one that says
+    /// more than that it is playing (see `GENERIC_TITLES`).
     title: Option<String>,
+    /// The sink it plays into, which is not always the default one.
+    sink: u32,
+    /// Names its icon may go by, most specific first: `application.icon_name`,
+    /// the sandbox's app id, `application.id`, the binary.
+    icon_names: Vec<String>,
     pct: u32,
     channels: u8,
     mute: bool,
     /// False for streams whose volume the server will not let us set.
     writable: bool,
     corked: bool,
+}
+
+impl AppStream {
+    /// What its icon is cached under: its most specific icon name. A stream
+    /// with none has nothing to look up, and draws no icon.
+    fn icon_key(&self) -> Option<&str> {
+        self.icon_names.first().map(String::as_str)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +477,12 @@ pub enum Event {
     /// the default, so a right-click on it cannot name an index.
     MuteDefault,
     SetDefault(Kind, String),
+    /// Show or hide the unplugged devices of one kind.
+    Unplugged(Kind),
+    /// An application's icon, resolved off the render path, by app name.
+    Icon(String, AppIcon),
+    /// The lookup for this key never finished.
+    IconLost(String),
     /// A command reached the pulse thread; the daemon's own event carries the
     /// resulting state, so there is nothing to apply here.
     Sent,
@@ -216,6 +509,14 @@ pub struct State {
     /// Fractional wheel travel not yet worth a step.
     wheel: f32,
     error: Option<String>,
+    /// The kinds whose unplugged devices are unfolded. Kept across openings:
+    /// whoever unfolds them wants to see them, and a list that folded itself
+    /// again every time would have to be asked again every time.
+    unfolded: HashSet<Kind>,
+    /// Application icons by `AppStream::icon_key`; `None` while the lookup
+    /// runs. Keyed by icon name rather than app name: every Electron app
+    /// calls itself `Chromium`.
+    icons: HashMap<String, Option<AppIcon>>,
 }
 
 impl State {
@@ -256,6 +557,20 @@ impl State {
                 self.streams = streams;
                 self.connected = true;
                 self.settle(Kind::Stream);
+                self.find_icons()
+            }
+            Event::Unplugged(kind) => {
+                if !self.unfolded.remove(&kind) {
+                    self.unfolded.insert(kind);
+                }
+                Task::none()
+            }
+            Event::Icon(key, icon) => {
+                self.icons.insert(key, Some(icon));
+                Task::none()
+            }
+            Event::IconLost(key) => {
+                self.icons.remove(&key);
                 Task::none()
             }
             Event::Gone => {
@@ -418,74 +733,32 @@ impl State {
         self.connected
     }
 
+    /// The sound popover. The header says where sound is going and how loud,
+    /// as the control center's tile would; under it each direction is one
+    /// block, its level first and then every device it could be, the one in
+    /// use marked and each a row that makes it the default. Whatever is
+    /// playing closes the card, each application with its own level.
     pub fn popup(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         if !self.connected {
             return None;
         }
-        let palette = ctx.palette;
-        let mut card = Card::new();
-
-        // The output is what the module is about, so its device names the card
-        // and its level is the headline the card reports.
-        if let Some(sink) = self.sink() {
-            let pct = self.shown(Kind::Sink, sink.index, sink.pct);
-            card = card
-                .block(popup::split(
-                    popup::title(popup::elide(&sink.description, 30), ctx),
-                    [popup::title(format!("{pct}%"), ctx)
-                        .class(cosmic::theme::Text::Color(palette.accent()))
-                        .into()],
-                ))
-                .block(
-                    popup::column()
-                        .push(popup::section("output", ctx))
-                        .push(self.slider_row(ctx, Kind::Sink, sink.index, pct, sink.mute, true)),
-                );
-            if self.sinks.len() > 1 {
-                card = card.block(switch_block(
-                    ctx,
-                    Kind::Sink,
-                    sink,
-                    &self.sinks,
-                ));
+        // The bar cell's own glyph: the header says what the cell that
+        // opened it says, muted included.
+        let (glyph, state) = match self.sink() {
+            Some(sink) => {
+                let pct = self.shown(Kind::Sink, sink.index, sink.pct);
+                let level = match sink.mute {
+                    true => "muted".to_owned(),
+                    false => format!("{pct}%"),
+                };
+                (sink.form.glyph(sink.mute, pct), format!("{} · {level}", sink.label))
             }
-        }
-
-        // The input names its own device: the card's title is already spoken
-        // for, and a microphone the bar is about to unmute is worth naming.
-        if let Some(source) = self.source() {
-            let pct = self.shown(Kind::Source, source.index, source.pct);
-            card = card.block(
-                popup::column()
-                    .push(popup::split(
-                        popup::section("input", ctx),
-                        [popup::detail(format!("{pct}%"), ctx)
-                            .class(cosmic::theme::Text::Color(palette.accent()))
-                            .into()],
-                    ))
-                    .push(
-                        popup::lines()
-                            .push(popup::item(popup::elide(&source.description, 30), ctx))
-                            .push(self.slider_row(
-                                ctx,
-                                Kind::Source,
-                                source.index,
-                                pct,
-                                source.mute,
-                                true,
-                            )),
-                    ),
-            );
-            if self.sources.len() > 1 {
-                card = card.block(switch_block(
-                    ctx,
-                    Kind::Source,
-                    source,
-                    &self.sources,
-                ));
-            }
-        }
-
+            None => (SPEAKER_MUTED, "no output".to_owned()),
+        };
+        let card = Card::new()
+            .block(popup::switch_header(glyph, "Sound", state, None, [], ctx))
+            .maybe(self.device_list(ctx, Kind::Sink, true))
+            .maybe(self.device_list(ctx, Kind::Source, true));
         Some(self.playing(card, ctx).build())
     }
 
@@ -508,7 +781,7 @@ impl State {
         .filter_map(|(kind, device)| {
             let device = device?;
             let pct = self.shown(kind, device.index, device.pct);
-            let name = popup::elide(&device.description, DEVICE_CHIP);
+            let name = popup::elide(&device.label, DEVICE_CHIP);
             let name: Element<'_, Message> = match switchable {
                 true => popup::disclosure(name, open, ctx, devices.clone()),
                 // Nothing to switch to: a name, not a control.
@@ -549,15 +822,17 @@ impl State {
         }
         let card = Card::new()
             .block(popup::title("Sound", ctx))
-            .maybe(self.device_list(ctx, Kind::Sink))
-            .maybe(self.device_list(ctx, Kind::Source))
+            .maybe(self.device_list(ctx, Kind::Sink, false))
+            .maybe(self.device_list(ctx, Kind::Source, false))
             .maybe(self.error_line(ctx));
         Some(card.build())
     }
 
-    /// One kind's devices in the sound menu, under its heading; `None` when
-    /// the server reports none.
-    fn device_list(&self, ctx: &Ctx, kind: Kind) -> Option<Element<'_, Message>> {
+    /// One kind's devices under its heading, as a radio list: the one in use
+    /// marked, every row pressable. With `level`, the device in use's level
+    /// leads the block, so the slider sits with the list it belongs to; the
+    /// quick settings carry their own. `None` when the server reports none.
+    fn device_list(&self, ctx: &Ctx, kind: Kind, level: bool) -> Option<Element<'_, Message>> {
         let (heading, all, current) = match kind {
             Kind::Sink => ("output", &self.sinks, self.sink()),
             Kind::Source => ("input", &self.sources, self.source()),
@@ -566,72 +841,148 @@ impl State {
         if all.is_empty() {
             return None;
         }
-        let palette = ctx.palette;
         let mut block = popup::column().push(popup::section(heading, ctx));
-        for device in all.iter() {
-            let used = current.is_some_and(|current| current.index == device.index);
-            let ink = match used {
-                true => palette.accent(),
-                false => palette.fg(),
-            };
-            let name = widget::Row::new()
-                .push(
-                    crate::theme::icon_text(match used {
-                        true => popup::RADIO_ON,
-                        false => popup::RADIO_OFF,
-                    })
-                    .size(ctx.small())
-                    .class(cosmic::theme::Text::Color(ink)),
-                )
-                .push(
-                    popup::item(popup::elide(&device.description, DEVICE_ROW), ctx)
-                        .class(cosmic::theme::Text::Color(ink)),
-                )
-                .spacing(popup::ROW_GAP)
-                .align_y(Alignment::Center);
+        if level && let Some(device) = current {
             let pct = self.shown(kind, device.index, device.pct);
-            let level = match device.mute {
-                true => format!("{pct}% · muted"),
-                false => format!("{pct}%"),
-            };
-            block = block.push(popup::row(
-                popup::split(name, [popup::detail(level, ctx).into()]),
-                palette,
-                // The default too, though choosing it again changes nothing:
-                // a row that turned inert as the pick landed would take the
-                // keyboard focus that picked it down with it.
-                Some(event_message(Event::SetDefault(kind, device.name.clone()))),
+            block = block.push(Self::level_row(
+                ctx,
+                kind,
+                device.index,
+                pct,
+                device.mute,
+                true,
+                device.form.glyph(device.mute, pct),
             ));
         }
-        Some(block.into())
+        let unfolded = self.unfolded.contains(&kind);
+        let (shown, unplugged) = fold(all, current.map(|device| device.index), unfolded);
+        let mut rows = widget::Column::new().spacing(ROW_SPACING);
+        for device in shown {
+            let used = current.is_some_and(|current| current.index == device.index);
+            rows = rows.push(device_row(ctx, kind, device, used));
+        }
+        // Beside the rows rather than among them: a widget's state follows
+        // its index in its column, and a fold row whose index moved with
+        // every row it unfolded would hand its keyboard focus to a device.
+        let list = widget::Column::new()
+            .spacing(ROW_SPACING)
+            .push(rows)
+            .push_maybe((unplugged > 0).then(|| fold_row(ctx, kind, unplugged, unfolded)));
+        Some(block.push(list).into())
     }
 
     /// The streams that are playing, each with its own level, and the last
-    /// error, closing the volume popup's `card`.
+    /// error, closing the volume popup's `card`. Paused streams are left out:
+    /// a browser keeps one open per tab that ever made a sound.
     fn playing<'a>(&'a self, mut card: Card<'a>, ctx: &Ctx) -> Card<'a> {
         let live: Vec<&AppStream> = self.streams.iter().filter(|s| !s.corked).collect();
         if !live.is_empty() {
-            let mut list = popup::column().push(popup::section("playing", ctx));
+            let list = popup::column().push(popup::section("playing", ctx));
+            let mut streams = widget::Column::new().spacing(popup::GAP * 2.0);
             for stream in live {
-                let label = match &stream.title {
-                    Some(title) => format!("{} · {}", stream.app, popup::elide(title, 30)),
-                    None => stream.app.clone(),
-                };
-                let meter = self.slider_row(
-                    ctx,
-                    Kind::Stream,
-                    stream.index,
-                    self.shown(Kind::Stream, stream.index, stream.pct),
-                    stream.mute,
-                    stream.writable,
-                );
-                list = list.push(popup::lines().push(popup::item(label, ctx)).push(meter));
+                streams = streams.push(self.stream_entry(ctx, stream));
             }
             // How many applications are playing is the session's business, not
             // the bar's, so this is the block that scrolls.
-            card = card.list(list);
+            card = card.list(list.push(streams));
         }
         card.maybe(self.error_line(ctx))
+    }
+
+    /// One application in the mixer: its icon and name, what it is playing
+    /// and where when that is not the default output, and its level.
+    fn stream_entry<'a>(&'a self, ctx: &Ctx, stream: &'a AppStream) -> Element<'a, Message> {
+        // A stream on another output is the one the user would not expect
+        // to hear where they are listening, so it says where it is.
+        let route = (self.sink().map(|sink| sink.index) != Some(stream.sink))
+            .then(|| at(&self.sinks, stream.sink))
+            .flatten()
+            .map(|sink| format!("on {}", sink.label));
+        let about = [stream.title.clone(), route]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let about = (!about.is_empty()).then(|| popup::elide(&about, STREAM_ROW).into_owned());
+        let identity = widget::Row::new()
+            .push(
+                self.app_icon(stream)
+                    .apply(widget::container)
+                    .width(Length::Fixed(LEAD))
+                    .align_x(Alignment::Center),
+            )
+            .push(
+                popup::lines()
+                    .push(popup::one_line(
+                        popup::item(popup::elide(&stream.app, STREAM_ROW), ctx)
+                            .class(cosmic::theme::Text::Color(ctx.palette.fg())),
+                    ))
+                    .push_maybe(about.map(|about| popup::one_line(popup::detail(about, ctx)))),
+            )
+            .spacing(popup::ROW_GAP)
+            .align_y(Alignment::Center);
+        let pct = self.shown(Kind::Stream, stream.index, stream.pct);
+        popup::lines()
+            .spacing(popup::GAP)
+            .push(identity)
+            .push(Self::level_row(
+                ctx,
+                Kind::Stream,
+                stream.index,
+                pct,
+                stream.mute,
+                stream.writable,
+                Form::Speaker.glyph(stream.mute, pct),
+            ))
+            .into()
+    }
+
+    /// The icon an application's stream leads with: its themed icon, the
+    /// letter tile the taskbar would draw for it, or the same space empty
+    /// while the lookup runs, so nothing moves when it lands.
+    fn app_icon<'a>(&'a self, stream: &AppStream) -> Element<'a, Message> {
+        match stream.icon_key().and_then(|key| self.icons.get(key)) {
+            Some(Some(AppIcon::File(handle))) => {
+                widget::icon::icon(handle.clone()).size(APP_ICON).into()
+            }
+            Some(Some(AppIcon::Letter(letter))) => niri::letter_tile(letter, APP_ICON),
+            _ => widget::space::horizontal()
+                .width(Length::Fixed(f32::from(APP_ICON)))
+                .height(Length::Fixed(f32::from(APP_ICON)))
+                .into(),
+        }
+    }
+
+    /// Look up the icon of every application that started playing since the
+    /// last snapshot, on a blocking thread: the lookup reads icon themes and
+    /// desktop entries, which is no work for the frame that draws it.
+    ///
+    /// Paused streams are skipped, as the mixer skips them: a browser keeps
+    /// one per tab that ever made a sound, and their icons are looked up
+    /// when they play.
+    fn find_icons(&mut self) -> Task<Message> {
+        let mut lookups = Vec::new();
+        for stream in self.streams.iter().filter(|stream| !stream.corked) {
+            let Some(key) = stream.icon_key() else {
+                continue;
+            };
+            if self.icons.contains_key(key) {
+                continue;
+            }
+            self.icons.insert(key.to_owned(), None);
+            let key = key.to_owned();
+            let (app, names) = (stream.app.clone(), stream.icon_names.clone());
+            lookups.push(Task::future(async move {
+                let icon = tokio::task::spawn_blocking(move || app_icon(&app, &names)).await;
+                cosmic::Action::App(event_message(match icon {
+                    Ok(icon) => Event::Icon(key, icon),
+                    // The lookup panicked: forget it was asked, so the next
+                    // snapshot asks again instead of leaving the row blank.
+                    Err(_) => Event::IconLost(key),
+                }))
+            }));
+        }
+        Task::batch(lookups)
     }
 
     /// The last command the audio server refused, if it still stands.
@@ -643,6 +994,64 @@ impl State {
         })
     }
 
+    /// A level in the sound popover: the mute toggle leading, wearing the
+    /// glyph the bar cell would, then the slider and the level it is at. The
+    /// toggle leads because it is what a glance at a silent popover looks
+    /// for, and because it puts every slider in the card on one left edge.
+    fn level_row<'a>(
+        ctx: &Ctx,
+        kind: Kind,
+        index: u32,
+        pct: u32,
+        mute: bool,
+        writable: bool,
+        glyph: &'static str,
+    ) -> Element<'a, Message> {
+        let palette = ctx.palette;
+        let meter: Element<'a, Message> = match writable {
+            true => popup::slider(
+                0..=MAX_PCT,
+                pct,
+                move |pct| event_message(Event::SetVolume(kind, index, pct)),
+                ctx,
+            )
+            // A muted device keeps its level; the slider says it is not live.
+            .muted(mute)
+            .into(),
+            false => popup::detail("fixed volume", ctx).width(Length::Fill).into(),
+        };
+        let glyph = crate::theme::glyph_text(glyph, ctx.body())
+            .width(Length::Fill)
+            .align_x(Alignment::Center);
+        // Muted is the state worth seeing from across the card, so the glyph
+        // goes red as the bar cell's does; live, it takes the chip's ink.
+        let glyph = match mute {
+            true => glyph.class(cosmic::theme::Text::Color(palette.red)),
+            false => glyph,
+        };
+        let toggle = widget::button::custom(glyph)
+            .width(Length::Fixed(LEAD))
+            .padding([popup::CHIP_PAD, 0.0])
+            .class(crate::theme::chip(palette))
+            .on_press(event_message(Event::ToggleMute(kind, index)));
+        widget::Row::new()
+            .push(toggle)
+            .push(meter)
+            .push(crate::theme::text_fixed(
+                format!("{pct}%"),
+                "100%",
+                ctx.small(),
+                cosmic::theme::Text::Color(match mute {
+                    true => palette.muted(),
+                    false => palette.accent(),
+                }),
+            ))
+            .spacing(popup::ROW_GAP)
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    /// The quick settings' slider: the level with its mute toggle after it.
     fn slider_row<'a>(
         &self,
         ctx: &Ctx,
@@ -784,27 +1193,113 @@ fn stream_at(streams: &[AppStream], index: u32) -> Option<&AppStream> {
     streams.iter().find(|stream| stream.index == index)
 }
 
-/// The devices of one kind the bar could point at instead, in the volume's
-/// own popup. They are a menu, so they are rows: a line that answers a click
-/// has to say so before the click.
-fn switch_block<'a>(
-    ctx: &Ctx,
-    kind: Kind,
-    current: &'a Device,
-    all: &'a [Device],
-) -> Element<'a, Message> {
-    let mut block = popup::column().push(popup::section("switch to", ctx));
-    for device in all.iter().filter(|device| device.index != current.index) {
-        block = block.push(popup::row(
-            popup::split(
-                popup::item(popup::elide(&device.description, 32), ctx),
-                [popup::detail(format!("{}%", device.pct), ctx).into()],
-            ),
-            ctx.palette,
-            Some(event_message(Event::SetDefault(kind, device.name.clone()))),
-        ));
-    }
-    block.into()
+/// Between the rows of a device list: tighter than [`popup::GAP`], since a
+/// row's own inset already parts one highlight from the next.
+const ROW_SPACING: f32 = 2.0;
+
+/// One device in a radio list: what it is, its name, how it is attached and
+/// anything that would make choosing it a surprise, and the radio mark. The
+/// one in use is in the accent; an unplugged one is faint, since choosing it
+/// plays to nothing.
+fn device_row<'a>(ctx: &Ctx, kind: Kind, device: &'a Device, used: bool) -> Element<'a, Message> {
+    let palette = ctx.palette;
+    let ink = match (used, device.plugged) {
+        (true, _) => palette.accent(),
+        (false, true) => palette.fg(),
+        (false, false) => palette.faint(),
+    };
+    let state = match (device.plugged, device.mute) {
+        (false, _) => Some("unplugged"),
+        (true, true) => Some("muted"),
+        (true, false) => None,
+    };
+    let about = [device.transport.map(Transport::label), state]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let name = widget::Row::new()
+        .push(
+            crate::theme::glyph_text(device.icon(), ctx.body())
+                .class(cosmic::theme::Text::Color(ink))
+                .width(Length::Fixed(GLYPH_BOX))
+                .align_x(Alignment::Center),
+        )
+        .push(popup::one_line(
+            popup::item(popup::elide(&device.label, DEVICE_ROW), ctx)
+                .class(cosmic::theme::Text::Color(ink)),
+        ))
+        .spacing(ROW_NAME_GAP)
+        .align_y(Alignment::Center);
+    let mark = crate::theme::icon_text(match used {
+        true => popup::RADIO_ON,
+        false => popup::RADIO_OFF,
+    })
+    .size(ctx.small())
+    .class(cosmic::theme::Text::Color(match used {
+        true => palette.accent(),
+        false => palette.faint(),
+    }));
+    popup::row(
+        popup::split(name, [popup::detail(about, ctx).into(), mark.into()]),
+        palette,
+        // The default too, though choosing it again changes nothing: a row
+        // that turned inert as the pick landed would take the keyboard focus
+        // that picked it down with it.
+        Some(event_message(Event::SetDefault(kind, device.name.clone()))),
+    )
+}
+
+/// The row that folds a list's unplugged devices away and back.
+fn fold_row<'a>(ctx: &Ctx, kind: Kind, unplugged: usize, unfolded: bool) -> Element<'a, Message> {
+    let faint = cosmic::theme::Text::Color(ctx.palette.faint());
+    let (chevron, label) = match unfolded {
+        true => (UNFOLDED, "hide unplugged".to_owned()),
+        false => (FOLDED, format!("{unplugged} unplugged")),
+    };
+    popup::row(
+        widget::Row::new()
+            .push(
+                crate::theme::icon_text(chevron)
+                    .size(ctx.small())
+                    .class(faint)
+                    .width(Length::Fixed(GLYPH_BOX))
+                    .align_x(Alignment::Center),
+            )
+            .push(popup::detail(label, ctx).class(faint))
+            .spacing(ROW_NAME_GAP)
+            .align_y(Alignment::Center),
+        ctx.palette,
+        Some(event_message(Event::Unplugged(kind))),
+    )
+}
+
+/// A device list's rows, in the server's order so a row never moves under
+/// the pointer when the default changes, and how many unplugged devices it
+/// can fold away. Those are shown only while `unfolded`, except the one in
+/// use: whatever its jack says, it is where sound is going, and it is the
+/// answer to why nothing can be heard.
+fn fold(all: &[Device], current: Option<u32>, unfolded: bool) -> (Vec<&Device>, usize) {
+    let foldable = |device: &Device| !device.plugged && Some(device.index) != current;
+    let unplugged = all.iter().filter(|device| foldable(device)).count();
+    let shown = all
+        .iter()
+        .filter(|device| unfolded || !foldable(device))
+        .collect();
+    (shown, unplugged)
+}
+
+/// An application's icon: the first of its names a theme or a desktop entry
+/// knows, else the letter tile its name draws as. Each lookup is cached for
+/// the process, beside the taskbar's.
+fn app_icon(app: &str, names: &[String]) -> AppIcon {
+    names
+        .iter()
+        .map(String::as_str)
+        .chain([app])
+        .map(niri::resolve)
+        .find(|icon| matches!(icon, AppIcon::File(_)))
+        .unwrap_or_else(|| niri::resolve(app))
 }
 
 /*----------------------------------------------------------------------------
@@ -1284,36 +1779,68 @@ fn refresh(introspect: &Introspector, wanted: Refresh, waker: &Sender<Command>) 
 }
 
 fn sink_device(info: &SinkInfo) -> Device {
-    let name = info.name.as_deref().unwrap_or_default().to_owned();
-    let description = describe(info.description.as_deref(), &name);
-    Device {
-        index: info.index,
-        form: Form::read(
-            &info.proplist,
-            info.active_port
-                .as_deref()
-                .and_then(|port| port.name.as_deref()),
-            &description,
-        ),
-        name,
-        description,
-        pct: to_pct(info.volume.avg()),
-        channels: info.volume.len(),
-        mute: info.mute,
-    }
+    let port = info.active_port.as_deref();
+    device(
+        Kind::Sink,
+        info.index,
+        info.name.as_deref(),
+        info.description.as_deref(),
+        &info.proplist,
+        port.map(|port| (port.name.as_deref(), port.description.as_deref(), port.available)),
+        &info.volume,
+        info.mute,
+    )
 }
 
 fn source_device(info: &SourceInfo) -> Device {
-    let name = info.name.as_deref().unwrap_or_default().to_owned();
+    let port = info.active_port.as_deref();
+    device(
+        Kind::Source,
+        info.index,
+        info.name.as_deref(),
+        info.description.as_deref(),
+        &info.proplist,
+        port.map(|port| (port.name.as_deref(), port.description.as_deref(), port.available)),
+        &info.volume,
+        info.mute,
+    )
+}
+
+/// The active port as `(name, description, availability)`: sinks and sources
+/// carry the same three fields in two different types.
+type Port<'a> = (Option<&'a str>, Option<&'a str>, PortAvailable);
+
+#[allow(clippy::too_many_arguments)]
+fn device(
+    kind: Kind,
+    index: u32,
+    name: Option<&str>,
+    description: Option<&str>,
+    proplist: &Proplist,
+    port: Option<Port<'_>>,
+    volume: &ChannelVolumes,
+    mute: bool,
+) -> Device {
+    let name = name.unwrap_or_default().to_owned();
+    let description = describe(description, &name);
+    let hints = Hints::read(
+        proplist,
+        port.and_then(|(name, _, _)| name),
+        port.and_then(|(_, description, _)| description),
+        &description,
+    );
+    let form = hints.form(kind);
     Device {
-        index: info.index,
-        description: describe(info.description.as_deref(), &name),
+        index,
+        label: hints.label(form),
+        transport: hints.transport(form),
+        form,
+        // `Unknown` is most ports: only a jack that can sense a plug says no.
+        plugged: !matches!(port, Some((_, _, PortAvailable::No))),
         name,
-        pct: to_pct(info.volume.avg()),
-        channels: info.volume.len(),
-        mute: info.mute,
-        // A source's glyph is always the microphone.
-        form: Form::Speaker,
+        pct: to_pct(volume.avg()),
+        channels: volume.len(),
+        mute,
     }
 }
 
@@ -1330,17 +1857,44 @@ fn app_stream(info: &SinkInputInfo) -> AppStream {
     let title = info
         .proplist
         .get_str(properties::MEDIA_NAME)
-        .filter(|title| !title.is_empty() && *title != app);
+        .filter(|title| telling(title, &app));
+    let mut icon_names: Vec<String> = [
+        properties::APPLICATION_ICON_NAME,
+        // Flatpak and snap streams carry the sandbox's app id, which is the
+        // name their desktop entry and icon are installed under.
+        "pipewire.access.portal.app_id",
+        properties::APPLICATION_ID,
+        properties::APPLICATION_PROCESS_BINARY,
+    ]
+    .into_iter()
+    .filter_map(|key| info.proplist.get_str(key))
+    .filter(|name| !name.is_empty())
+    .collect();
+    // Unique, keeping the first: the order is the preference.
+    let mut seen = HashSet::new();
+    icon_names.retain(|name| seen.insert(name.clone()));
     AppStream {
         index: info.index,
         app,
         title,
+        sink: info.sink,
+        icon_names,
         pct: to_pct(info.volume.avg()),
         channels: info.volume.len(),
         mute: info.mute,
         writable: info.has_volume && info.volume_writable,
         corked: info.corked,
     }
+}
+
+/// Whether a stream's `media.name` says anything its app's name does not.
+fn telling(title: &str, app: &str) -> bool {
+    let title = title.trim();
+    !title.is_empty()
+        && !title.eq_ignore_ascii_case(app)
+        && !GENERIC_TITLES
+            .iter()
+            .any(|generic| title.eq_ignore_ascii_case(generic))
 }
 
 fn describe(description: Option<&str>, name: &str) -> String {
@@ -1484,5 +2038,317 @@ mod regression_tests {
             state.error.as_deref(),
             Some("Audio server refused the volume change")
         );
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    /// Hints as `pactl list` prints them, with what a test leaves out absent.
+    #[derive(Default)]
+    struct Pactl {
+        form_factor: Option<&'static str>,
+        icon: Option<&'static str>,
+        bus: Option<&'static str>,
+        api: Option<&'static str>,
+        class: Option<&'static str>,
+        port: Option<&'static str>,
+        port_description: Option<&'static str>,
+        description: &'static str,
+    }
+
+    impl Pactl {
+        fn hints(&self) -> Hints<'static> {
+            Hints {
+                form_factor: self.form_factor.map(str::to_owned),
+                icon: self.icon.map(str::to_owned),
+                bus: self.bus.map(str::to_owned),
+                api: self.api.map(str::to_owned),
+                class: self.class.map(str::to_owned),
+                port: self.port,
+                port_description: self.port_description,
+                description: self.description,
+            }
+        }
+
+        fn classify(&self, kind: Kind) -> (Form, Option<Transport>, String) {
+            let hints = self.hints();
+            let form = hints.form(kind);
+            (form, hints.transport(form), hints.label(form))
+        }
+    }
+
+    fn device(index: u32, plugged: bool) -> Device {
+        Device {
+            index,
+            name: format!("sink{index}"),
+            label: format!("sink {index}"),
+            pct: 50,
+            channels: 2,
+            mute: false,
+            form: Form::Speaker,
+            transport: None,
+            plugged,
+        }
+    }
+
+    fn indices(devices: &[&Device]) -> Vec<u32> {
+        devices.iter().map(|device| device.index).collect()
+    }
+
+    #[test]
+    fn a_bluetooth_headset_is_a_headset_over_bluetooth() {
+        let headset = Pactl {
+            form_factor: Some("headset"),
+            icon: Some("audio-headset-bluetooth"),
+            bus: Some("bluetooth"),
+            api: Some("bluez5"),
+            port: Some("headset-output"),
+            description: "soundcore Space One",
+            ..Pactl::default()
+        };
+        assert_eq!(
+            headset.classify(Kind::Sink),
+            (
+                Form::Headset,
+                Some(Transport::Bluetooth),
+                "soundcore Space One".into()
+            )
+        );
+        // Its microphone is the same headset, not a generic microphone.
+        assert_eq!(headset.classify(Kind::Source).0, Form::Headset);
+    }
+
+    #[test]
+    fn a_display_sink_is_named_after_its_monitor() {
+        let hdmi = Pactl {
+            icon: Some("audio-card-analog"),
+            bus: Some("pci"),
+            api: Some("alsa"),
+            port: Some("hdmi-output-0"),
+            port_description: Some("HDMI / DisplayPort"),
+            description: "Radeon High Definition Audio Controller Digital Stereo (HDMI) [U32R59x]",
+            ..Pactl::default()
+        };
+        assert_eq!(
+            hdmi.classify(Kind::Sink),
+            (Form::Display, Some(Transport::Hdmi), "U32R59x".into())
+        );
+        let displayport = Pactl {
+            port: Some("dp-output-1"),
+            port_description: Some("DisplayPort 1"),
+            description: "Built-in Audio Digital Stereo (DisplayPort)",
+            ..hdmi
+        };
+        // No monitor in brackets: the description stands.
+        assert_eq!(
+            displayport.classify(Kind::Sink),
+            (
+                Form::Display,
+                Some(Transport::DisplayPort),
+                "Built-in Audio Digital Stereo (DisplayPort)".into()
+            )
+        );
+    }
+
+    #[test]
+    fn the_jack_outranks_the_cards_icon() {
+        // One USB interface, one icon for all its outputs: the port is what
+        // says which of them is the headphone jack.
+        let usb = |port, description| Pactl {
+            icon: Some("audio-speakers"),
+            bus: Some("usb"),
+            api: Some("alsa"),
+            port: Some(port),
+            description,
+            ..Pactl::default()
+        };
+        assert_eq!(
+            usb("[Out] Headphones", "USB Audio Front Headphones").classify(Kind::Sink),
+            (
+                Form::Headphone,
+                Some(Transport::Usb),
+                "USB Audio Front Headphones".into()
+            )
+        );
+        assert_eq!(
+            usb("[Out] SPDIF", "USB Audio S/PDIF Output").classify(Kind::Sink),
+            (
+                Form::Digital,
+                Some(Transport::Spdif),
+                "USB Audio S/PDIF Output".into()
+            )
+        );
+        assert_eq!(
+            usb("[Out] Speaker", "USB Audio Speakers").classify(Kind::Sink).0,
+            Form::Speaker
+        );
+    }
+
+    #[test]
+    fn a_source_is_never_a_speaker() {
+        // The card's icon says speakers; the port says microphone.
+        let mic = Pactl {
+            icon: Some("audio-card-analog"),
+            bus: Some("usb"),
+            api: Some("alsa"),
+            port: Some("analog-input-mic"),
+            description: "Razer Seiren Mini Mono",
+            ..Pactl::default()
+        };
+        assert_eq!(
+            mic.classify(Kind::Source),
+            (
+                Form::Microphone,
+                Some(Transport::Usb),
+                "Razer Seiren Mini Mono".into()
+            )
+        );
+        let line_in = Pactl {
+            icon: Some("audio-speakers"),
+            port: Some("analog-input-linein"),
+            description: "Line In",
+            ..mic
+        };
+        assert_eq!(line_in.classify(Kind::Source).0, Form::Microphone);
+        let webcam = Pactl {
+            form_factor: Some("webcam"),
+            description: "C920 HD Pro Webcam",
+            ..Pactl::default()
+        };
+        assert_eq!(webcam.classify(Kind::Source).0, Form::Webcam);
+    }
+
+    #[test]
+    fn a_webcams_mic_port_does_not_hide_the_camera() {
+        let webcam = Pactl {
+            bus: Some("usb"),
+            api: Some("alsa"),
+            port: Some("analog-input-mic"),
+            description: "HD Pro Webcam C920 Analog Stereo",
+            ..Pactl::default()
+        };
+        assert_eq!(webcam.classify(Kind::Source).0, Form::Webcam);
+    }
+
+    #[test]
+    fn a_display_link_the_driver_cannot_name_says_so() {
+        let either = Pactl {
+            bus: Some("pci"),
+            api: Some("alsa"),
+            port: Some("hdmi-output-1"),
+            port_description: Some("HDMI / DisplayPort 2"),
+            description: "Navi 31 HDMI/DP Audio Digital Stereo (HDMI / DisplayPort 2)",
+            ..Pactl::default()
+        };
+        assert_eq!(either.classify(Kind::Sink).1, Some(Transport::HdmiOrDp));
+    }
+
+    #[test]
+    fn only_pci_hardware_is_built_in_and_filters_are_virtual() {
+        let filter = Pactl {
+            class: Some("filter"),
+            bus: Some("pci"),
+            api: Some("alsa"),
+            description: "Loudness Equalizer",
+            ..Pactl::default()
+        };
+        assert_eq!(filter.classify(Kind::Sink).1, Some(Transport::Virtual));
+        let codec = Pactl {
+            bus: Some("pci"),
+            api: Some("alsa"),
+            port: Some("analog-output-speaker"),
+            description: "Built-in Audio Analog Stereo",
+            ..Pactl::default()
+        };
+        assert_eq!(
+            codec.classify(Kind::Sink),
+            (
+                Form::Speaker,
+                Some(Transport::Builtin),
+                "Built-in Audio Analog Stereo".into()
+            )
+        );
+        let soc = Pactl {
+            bus: Some("platform"),
+            ..codec
+        };
+        assert_eq!(soc.classify(Kind::Sink).1, None);
+    }
+
+    #[test]
+    fn mic_is_a_word_not_a_substring() {
+        assert_eq!(Form::named_in("[In] Mic2"), Some(Form::Microphone));
+        assert_eq!(Form::named_in("Front Mic"), Some(Form::Microphone));
+        assert_eq!(Form::named_in("Dynamic Range Speakers"), Some(Form::Speaker));
+        assert_eq!(Form::named_in("micro-usb dock"), None);
+    }
+
+    #[test]
+    fn a_device_without_hardware_is_virtual() {
+        let equalizer = Pactl {
+            description: "Easy Effects Sink",
+            ..Pactl::default()
+        };
+        assert_eq!(
+            equalizer.classify(Kind::Sink),
+            (
+                Form::Speaker,
+                Some(Transport::Virtual),
+                "Easy Effects Sink".into()
+            )
+        );
+        // An API but no bus: real hardware the bar cannot place.
+        let unplaced = Pactl {
+            api: Some("alsa"),
+            description: "Something",
+            ..Pactl::default()
+        };
+        assert_eq!(unplaced.classify(Kind::Sink).1, None);
+    }
+
+    #[test]
+    fn the_bar_cell_keeps_waybars_glyphs() {
+        assert_eq!(Form::Headphone.glyph(false, 50), HEADPHONE);
+        assert_eq!(Form::Headset.glyph(true, 50), HEADSET_MUTED);
+        // A monitor's speakers and a receiver are speakers to the bar cell.
+        assert_eq!(Form::Display.glyph(false, 10), SPEAKER[0]);
+        assert_eq!(Form::Digital.glyph(true, 90), SPEAKER_MUTED);
+    }
+
+    #[test]
+    fn unplugged_devices_fold_away_but_the_one_in_use_never_does() {
+        let all = [device(1, true), device(2, false), device(3, false)];
+        let (shown, unplugged) = fold(&all, Some(3), false);
+        assert_eq!(indices(&shown), [1, 3]);
+        assert_eq!(unplugged, 1);
+        // Unfolded, in the server's order.
+        let (shown, unplugged) = fold(&all, Some(3), true);
+        assert_eq!(indices(&shown), [1, 2, 3]);
+        assert_eq!(unplugged, 1);
+        // Nothing unplugged: nothing to fold, and no row to fold it with.
+        let (shown, unplugged) = fold(&all[..1], Some(1), false);
+        assert_eq!(indices(&shown), [1]);
+        assert_eq!(unplugged, 0);
+    }
+
+    #[test]
+    fn a_title_that_only_says_audio_is_not_a_title() {
+        assert!(!telling("Playback", "Helium"));
+        assert!(!telling("audio stream", "mpv"));
+        assert!(!telling("Firefox", "firefox"));
+        assert!(!telling("  ", "mpv"));
+        assert!(telling("Lo-fi beats to relax to", "Helium"));
+    }
+
+    #[test]
+    fn unfolding_one_list_leaves_the_other_folded() {
+        let mut state = State::default();
+        let _ = state.update(Event::Unplugged(Kind::Sink));
+        assert!(state.unfolded.contains(&Kind::Sink));
+        assert!(!state.unfolded.contains(&Kind::Source));
+        let _ = state.update(Event::Unplugged(Kind::Sink));
+        assert!(state.unfolded.is_empty());
     }
 }

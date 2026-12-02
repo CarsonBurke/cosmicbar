@@ -317,6 +317,65 @@ pub fn title<'a>(text: impl Into<Cow<'a, str>> + 'a, ctx: &Ctx) -> Text<'a> {
         .class(cosmic::theme::Text::Color(ctx.palette.fg()))
 }
 
+/// The header of a popup about one radio or device class (Wi-Fi, Bluetooth,
+/// sound): its glyph and name, what it is doing now under them, and on the
+/// right any `actions` and then its master switch, when it has one.
+///
+/// The control center's tile for the same thing reads glyph, name, state, so
+/// the popup a cell opens starts where the tile leaves off. Without a switch
+/// the header reads as on; [`status_header`] is the switchless header whose
+/// glyph still has an off, as a muted output does.
+pub fn switch_header<'a>(
+    glyph: &'a str,
+    name: impl Into<Cow<'a, str>> + 'a,
+    state: impl Into<Cow<'a, str>> + 'a,
+    switch: Option<(bool, Option<Message>)>,
+    actions: impl IntoIterator<Item = Element<'a, Message>>,
+    ctx: &Ctx,
+) -> Row<'a> {
+    let on = switch.as_ref().is_none_or(|(on, _)| *on);
+    let switch = switch
+        .map(|(on, on_press)| Element::from(crate::toggle::toggle(on, on_press, ctx.palette)));
+    status_header(
+        glyph,
+        name,
+        state,
+        on,
+        actions.into_iter().chain(switch),
+        ctx,
+    )
+}
+
+/// A [`switch_header`] with no switch: the glyph in the accent while `on`,
+/// muted while off, and `actions` on the right.
+pub fn status_header<'a>(
+    glyph: &'a str,
+    name: impl Into<Cow<'a, str>> + 'a,
+    state: impl Into<Cow<'a, str>> + 'a,
+    on: bool,
+    actions: impl IntoIterator<Item = Element<'a, Message>>,
+    ctx: &Ctx,
+) -> Row<'a> {
+    let ink = match on {
+        true => ctx.palette.accent(),
+        false => ctx.palette.muted(),
+    };
+    let identity = widget::Row::new()
+        .push(
+            crate::theme::icon_text(glyph)
+                .size(ctx.font_size + 4.0)
+                .class(cosmic::theme::Text::Color(ink)),
+        )
+        .push(
+            lines()
+                .push(one_line(title(name, ctx)))
+                .push(one_line(detail(state, ctx))),
+        )
+        .spacing(ROW_GAP + 2.0)
+        .align_y(Alignment::Center);
+    split(identity, actions)
+}
+
 /// The label over a group of rows: `connected`, `nearby`, `history`. Small and
 /// faint, because it is a signpost and not content.
 pub fn section<'a>(text: impl Into<Cow<'a, str>> + 'a, ctx: &Ctx) -> Text<'a> {
@@ -346,22 +405,16 @@ pub const LABEL_WIDTH: f32 = 76.0;
 /// One labelled reading in a popup block: an optional glyph, its label in the
 /// column every other row of the card shares, and its value.
 ///
-/// Built with [`detail_row`] for a text value, or [`detail_row_with`] for a
-/// value that is a widget of its own (two rates side by side), then turned into
-/// an element wherever an element is expected.
+/// Built with [`detail_row`], then turned into an element wherever an element
+/// is expected.
 pub struct DetailRow<'a> {
     glyph: Option<&'a str>,
     label: Cow<'a, str>,
-    value: Value<'a>,
+    value: Cow<'a, str>,
     color: Option<Color>,
     size: f32,
     faint: Color,
     muted: Color,
-}
-
-enum Value<'a> {
-    Text(Cow<'a, str>),
-    Widget(Element<'a, Message>),
 }
 
 /// A row whose value is text: `ipv4  192.168.1.4/24`.
@@ -370,20 +423,11 @@ pub fn detail_row<'a>(
     value: impl Into<Cow<'a, str>>,
     ctx: &Ctx,
 ) -> DetailRow<'a> {
-    DetailRow::new(label.into(), Value::Text(value.into()), ctx)
-}
-
-/// A row whose value is already a widget, laid out in the value column.
-pub fn detail_row_with<'a>(
-    label: impl Into<Cow<'a, str>>,
-    value: impl Into<Element<'a, Message>>,
-    ctx: &Ctx,
-) -> DetailRow<'a> {
-    DetailRow::new(label.into(), Value::Widget(value.into()), ctx)
+    DetailRow::new(label.into(), value.into(), ctx)
 }
 
 impl<'a> DetailRow<'a> {
-    fn new(label: Cow<'a, str>, value: Value<'a>, ctx: &Ctx) -> Self {
+    fn new(label: Cow<'a, str>, value: Cow<'a, str>, ctx: &Ctx) -> Self {
         Self {
             glyph: None,
             label,
@@ -403,7 +447,7 @@ impl<'a> DetailRow<'a> {
     }
 
     /// The colour of the reading - a temperature's tier, a pool's share -
-    /// instead of the quiet default. Applies to the glyph and to a text value.
+    /// instead of the quiet default. Applies to the glyph and to the value.
     pub fn color(mut self, color: Color) -> Self {
         self.color = Some(color);
         self
@@ -413,14 +457,10 @@ impl<'a> DetailRow<'a> {
 impl<'a> From<DetailRow<'a>> for Element<'a, Message> {
     fn from(row: DetailRow<'a>) -> Self {
         let color = row.color.unwrap_or(row.muted);
-        let value: Element<'a, Message> = match row.value {
-            Value::Text(text) => crate::theme::text(text)
-                .size(row.size)
-                .class(cosmic::theme::Text::Color(color))
-                .width(Length::Fill)
-                .into(),
-            Value::Widget(widget) => widget,
-        };
+        let value = crate::theme::text(row.value)
+            .size(row.size)
+            .class(cosmic::theme::Text::Color(color))
+            .width(Length::Fill);
         widget::Row::new()
             .push_maybe(row.glyph.map(|glyph| {
                 crate::theme::icon_text(glyph)
@@ -528,7 +568,7 @@ impl Chip {
 /// Vertical padding inside a chip. The horizontal one is [`ROW_GAP`], so a
 /// chip's label keeps the same distance from its edge that two chips keep from
 /// each other.
-const CHIP_PAD: f32 = 3.0;
+pub const CHIP_PAD: f32 = 3.0;
 
 /// An inline action. `None` draws it disabled, which still says the affordance
 /// exists — a cancel already requested, an update with nothing to update.
@@ -981,7 +1021,7 @@ impl Outcome {
 /// around its text instead of a seam against it, and no more, because the
 /// difference is also how far that row's text sits in from the text of a block
 /// that has no rows to light.
-const ROW_INSET_X: f32 = 6.0;
+pub const ROW_INSET_X: f32 = 6.0;
 const ROW_INSET_Y: f32 = 3.0;
 
 /// A row you can click: a launcher target, a device to switch to, a

@@ -15,6 +15,7 @@ mod glyph;
 mod hairline;
 mod history;
 mod hover;
+mod keyed;
 mod modules;
 mod overflow;
 mod persist;

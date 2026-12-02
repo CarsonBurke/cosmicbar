@@ -171,7 +171,11 @@ impl State {
             Event::Snapshot(snapshot) => {
                 // Powering the adapter off, or losing it, ends every
                 // discovery session on it, the bar's included.
-                if !snapshot.adapter.as_ref().is_some_and(|adapter| adapter.powered) {
+                if !snapshot
+                    .adapter
+                    .as_ref()
+                    .is_some_and(|adapter| adapter.powered)
+                {
                     self.scanning = false;
                 }
                 self.snapshot = Some(snapshot);
@@ -271,10 +275,7 @@ impl State {
                 })
             }
             Event::Terminal(terminal) => Task::batch([
-                mutate(
-                    "".into(),
-                    async move { terminal.run("bluetoothctl").await },
-                ),
+                mutate("".into(), async move { terminal.run("bluetoothctl").await }),
                 Task::done(cosmic::Action::App(Message::ClosePopup)),
             ]),
             Event::Done { subject, result } => {
@@ -1271,7 +1272,11 @@ struct Rule<'a> {
 }
 
 /// A signal stream for one match rule, filtered by the bus.
-async fn signals(conn: &Connection, sender: &str, filter: Rule<'_>) -> anyhow::Result<MessageStream> {
+async fn signals(
+    conn: &Connection,
+    sender: &str,
+    filter: Rule<'_>,
+) -> anyhow::Result<MessageStream> {
     let mut rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
         .sender(sender.to_owned())?;
@@ -1291,7 +1296,10 @@ async fn signals(conn: &Connection, sender: &str, filter: Rule<'_>) -> anyhow::R
 }
 
 /// BlueZ's `PropertiesChanged`, of one object or of all of them.
-async fn properties_changed(conn: &Connection, path: Option<&str>) -> anyhow::Result<MessageStream> {
+async fn properties_changed(
+    conn: &Connection,
+    path: Option<&str>,
+) -> anyhow::Result<MessageStream> {
     signals(
         conn,
         BLUEZ,
@@ -1451,7 +1459,6 @@ async fn set_property(
     Ok(())
 }
 
-
 // ------------------------------------------------------- D-Bus value plumbing
 
 /// Unwrap nested variants, so a `v` inside a `a{sv}` reads like the value it
@@ -1565,7 +1572,10 @@ mod regression_tests {
     const HEADSET: &str = "/org/bluez/hci0/dev_00_00_00_00_00_01";
     const STRANGER: &str = "/org/bluez/hci0/dev_00_00_00_00_00_02";
 
-    fn object(interface: &str, props: &[(&str, OwnedValue)]) -> HashMap<String, HashMap<String, OwnedValue>> {
+    fn object(
+        interface: &str,
+        props: &[(&str, OwnedValue)],
+    ) -> HashMap<String, HashMap<String, OwnedValue>> {
         HashMap::from([(
             interface.to_owned(),
             props
@@ -1589,7 +1599,10 @@ mod regression_tests {
             OwnedObjectPath::try_from(ADAPTER).unwrap(),
             object(
                 IF_ADAPTER,
-                &[("Powered", OwnedValue::from(true)), ("Discovering", OwnedValue::from(true))],
+                &[
+                    ("Powered", OwnedValue::from(true)),
+                    ("Discovering", OwnedValue::from(true)),
+                ],
             ),
         )])
     }
@@ -1627,14 +1640,24 @@ mod regression_tests {
         (daemon, service, client)
     }
 
-    async fn changed(service: &Connection, path: &str, interface: &str, key: &str, value: OwnedValue) {
+    async fn changed(
+        service: &Connection,
+        path: &str,
+        interface: &str,
+        key: &str,
+        value: OwnedValue,
+    ) {
         service
             .emit_signal(
                 None::<&str>,
                 path,
                 IF_PROPERTIES,
                 "PropertiesChanged",
-                &(interface, HashMap::from([(key.to_owned(), value)]), Vec::<String>::new()),
+                &(
+                    interface,
+                    HashMap::from([(key.to_owned(), value)]),
+                    Vec::<String>::new(),
+                ),
             )
             .await
             .unwrap();
@@ -1658,27 +1681,73 @@ mod regression_tests {
         let mut tree = scanning_adapter();
         tree.insert(
             OwnedObjectPath::try_from(HEADSET).unwrap(),
-            object(IF_DEVICE, &[("Paired", OwnedValue::from(true)), ("Connected", OwnedValue::from(false))]),
+            object(
+                IF_DEVICE,
+                &[
+                    ("Paired", OwnedValue::from(true)),
+                    ("Connected", OwnedValue::from(false)),
+                ],
+            ),
         );
         tree.insert(
             OwnedObjectPath::try_from(STRANGER).unwrap(),
-            object(IF_DEVICE, &[("Paired", OwnedValue::from(false)), ("Connected", OwnedValue::from(false))]),
+            object(
+                IF_DEVICE,
+                &[
+                    ("Paired", OwnedValue::from(false)),
+                    ("Connected", OwnedValue::from(false)),
+                ],
+            ),
         );
         let (mut daemon, service, client) = bluez(Arc::new(tree.into())).await;
         let (mut sender, mut receiver) = cosmic::iced::futures::channel::mpsc::channel(8);
         let worker = tokio::spawn(async move { session_on(&mut sender, false, client).await });
-        let first = next_snapshot(&mut receiver, Duration::from_secs(5)).await.unwrap();
-        assert_eq!(first.bar_key(), BarKey::On { connected: 0, battery: None });
+        let first = next_snapshot(&mut receiver, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            first.bar_key(),
+            BarKey::On {
+                connected: 0,
+                battery: None
+            }
+        );
 
         // A device the cell cannot count is not followed: even a change the
         // cell would draw never reaches the bar.
-        changed(&service, STRANGER, IF_DEVICE, "Connected", OwnedValue::from(true)).await;
-        assert!(next_snapshot(&mut receiver, Duration::from_millis(500)).await.is_none());
+        changed(
+            &service,
+            STRANGER,
+            IF_DEVICE,
+            "Connected",
+            OwnedValue::from(true),
+        )
+        .await;
+        assert!(
+            next_snapshot(&mut receiver, Duration::from_millis(500))
+                .await
+                .is_none()
+        );
 
         // The paired headset is followed, battery and all.
-        changed(&service, HEADSET, IF_DEVICE, "Connected", OwnedValue::from(true)).await;
-        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
-        assert_eq!(snapshot.bar_key(), BarKey::On { connected: 1, battery: None });
+        changed(
+            &service,
+            HEADSET,
+            IF_DEVICE,
+            "Connected",
+            OwnedValue::from(true),
+        )
+        .await;
+        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot.bar_key(),
+            BarKey::On {
+                connected: 1,
+                battery: None
+            }
+        );
         service
             .emit_signal(
                 None::<&str>,
@@ -1693,13 +1762,41 @@ mod regression_tests {
             .await
             .unwrap();
         // A battery at 80% is not drawn, so it is not a frame either.
-        assert!(next_snapshot(&mut receiver, Duration::from_millis(500)).await.is_none());
-        changed(&service, HEADSET, IF_BATTERY, "Percentage", OwnedValue::from(30u8)).await;
-        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
-        assert_eq!(snapshot.bar_key(), BarKey::On { connected: 1, battery: Some((30, 1)) });
+        assert!(
+            next_snapshot(&mut receiver, Duration::from_millis(500))
+                .await
+                .is_none()
+        );
+        changed(
+            &service,
+            HEADSET,
+            IF_BATTERY,
+            "Percentage",
+            OwnedValue::from(30u8),
+        )
+        .await;
+        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot.bar_key(),
+            BarKey::On {
+                connected: 1,
+                battery: Some((30, 1))
+            }
+        );
 
-        changed(&service, ADAPTER, IF_ADAPTER, "Powered", OwnedValue::from(false)).await;
-        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
+        changed(
+            &service,
+            ADAPTER,
+            IF_ADAPTER,
+            "Powered",
+            OwnedValue::from(false),
+        )
+        .await;
+        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2))
+            .await
+            .unwrap();
         assert_eq!(snapshot.bar_key(), BarKey::Off);
 
         worker.abort();
@@ -1713,7 +1810,9 @@ mod regression_tests {
         let (mut daemon, service, client) = bluez(tree.clone()).await;
         let (mut sender, mut receiver) = cosmic::iced::futures::channel::mpsc::channel(8);
         let worker = tokio::spawn(async move { session_on(&mut sender, false, client).await });
-        next_snapshot(&mut receiver, Duration::from_secs(5)).await.unwrap();
+        next_snapshot(&mut receiver, Duration::from_secs(5))
+            .await
+            .unwrap();
         let stranger = |connected: bool| {
             object(
                 IF_DEVICE,
@@ -1730,18 +1829,31 @@ mod regression_tests {
                 "/",
                 IF_OBJECT_MANAGER,
                 "InterfacesAdded",
-                &(OwnedObjectPath::try_from(STRANGER).unwrap(), stranger(false)),
+                &(
+                    OwnedObjectPath::try_from(STRANGER).unwrap(),
+                    stranger(false),
+                ),
             )
             .await
             .unwrap();
-        assert!(next_snapshot(&mut receiver, Duration::from_millis(500)).await.is_none());
+        assert!(
+            next_snapshot(&mut receiver, Duration::from_millis(500))
+                .await
+                .is_none()
+        );
         // It connects: `Connected` goes unheard, but the transport that
         // appears under it is heard, and the session reads the tree again.
-        tree.lock().unwrap().insert(
-            OwnedObjectPath::try_from(STRANGER).unwrap(),
-            stranger(true),
-        );
-        changed(&service, STRANGER, IF_DEVICE, "Connected", OwnedValue::from(true)).await;
+        tree.lock()
+            .unwrap()
+            .insert(OwnedObjectPath::try_from(STRANGER).unwrap(), stranger(true));
+        changed(
+            &service,
+            STRANGER,
+            IF_DEVICE,
+            "Connected",
+            OwnedValue::from(true),
+        )
+        .await;
         service
             .emit_signal(
                 None::<&str>,
@@ -1755,16 +1867,39 @@ mod regression_tests {
             )
             .await
             .unwrap();
-        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
-        assert_eq!(snapshot.bar_key(), BarKey::On { connected: 1, battery: None });
+        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot.bar_key(),
+            BarKey::On {
+                connected: 1,
+                battery: None
+            }
+        );
         // Connected, it is followed now, so its disconnect is heard directly.
         tree.lock().unwrap().insert(
             OwnedObjectPath::try_from(STRANGER).unwrap(),
             stranger(false),
         );
-        changed(&service, STRANGER, IF_DEVICE, "Connected", OwnedValue::from(false)).await;
-        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
-        assert_eq!(snapshot.bar_key(), BarKey::On { connected: 0, battery: None });
+        changed(
+            &service,
+            STRANGER,
+            IF_DEVICE,
+            "Connected",
+            OwnedValue::from(false),
+        )
+        .await;
+        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot.bar_key(),
+            BarKey::On {
+                connected: 0,
+                battery: None
+            }
+        );
         worker.abort();
         daemon.kill().await.unwrap();
         daemon.wait().await.unwrap();
@@ -1775,17 +1910,40 @@ mod regression_tests {
         let mut tree = adapter_only();
         tree.insert(
             OwnedObjectPath::try_from(STRANGER).unwrap(),
-            object(IF_DEVICE, &[("Paired", OwnedValue::from(false)), ("Connected", OwnedValue::from(false))]),
+            object(
+                IF_DEVICE,
+                &[
+                    ("Paired", OwnedValue::from(false)),
+                    ("Connected", OwnedValue::from(false)),
+                ],
+            ),
         );
         let (mut daemon, service, client) = bluez(Arc::new(tree.into())).await;
         let (mut sender, mut receiver) = cosmic::iced::futures::channel::mpsc::channel(8);
         let worker = tokio::spawn(async move { session_on(&mut sender, false, client).await });
-        next_snapshot(&mut receiver, Duration::from_secs(5)).await.unwrap();
+        next_snapshot(&mut receiver, Duration::from_secs(5))
+            .await
+            .unwrap();
         // Trusted but never paired, and nothing new appears under it: only
         // its own `Connected` says it is there.
-        changed(&service, STRANGER, IF_DEVICE, "Connected", OwnedValue::from(true)).await;
-        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
-        assert_eq!(snapshot.bar_key(), BarKey::On { connected: 1, battery: None });
+        changed(
+            &service,
+            STRANGER,
+            IF_DEVICE,
+            "Connected",
+            OwnedValue::from(true),
+        )
+        .await;
+        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot.bar_key(),
+            BarKey::On {
+                connected: 1,
+                battery: None
+            }
+        );
         worker.abort();
         daemon.kill().await.unwrap();
         daemon.wait().await.unwrap();
@@ -1796,32 +1954,90 @@ mod regression_tests {
         let mut tree = scanning_adapter();
         tree.insert(
             OwnedObjectPath::try_from(STRANGER).unwrap(),
-            object(IF_DEVICE, &[("Paired", OwnedValue::from(false)), ("Connected", OwnedValue::from(false))]),
+            object(
+                IF_DEVICE,
+                &[
+                    ("Paired", OwnedValue::from(false)),
+                    ("Connected", OwnedValue::from(false)),
+                ],
+            ),
         );
         let tree = Arc::new(std::sync::Mutex::new(tree));
         let (mut daemon, service, client) = bluez(tree.clone()).await;
         let (mut sender, mut receiver) = cosmic::iced::futures::channel::mpsc::channel(8);
         let worker = tokio::spawn(async move { session_on(&mut sender, false, client).await });
-        next_snapshot(&mut receiver, Duration::from_secs(5)).await.unwrap();
+        next_snapshot(&mut receiver, Duration::from_secs(5))
+            .await
+            .unwrap();
         // The stranger connects during the scan, unheard.
         {
             let mut tree = tree.lock().unwrap();
             tree.insert(
                 OwnedObjectPath::try_from(STRANGER).unwrap(),
-                object(IF_DEVICE, &[("Paired", OwnedValue::from(false)), ("Connected", OwnedValue::from(true))]),
+                object(
+                    IF_DEVICE,
+                    &[
+                        ("Paired", OwnedValue::from(false)),
+                        ("Connected", OwnedValue::from(true)),
+                    ],
+                ),
             );
-            tree.insert(OwnedObjectPath::try_from(ADAPTER).unwrap(), adapter_only().into_values().next().unwrap());
+            tree.insert(
+                OwnedObjectPath::try_from(ADAPTER).unwrap(),
+                adapter_only().into_values().next().unwrap(),
+            );
         }
-        changed(&service, STRANGER, IF_DEVICE, "Connected", OwnedValue::from(true)).await;
-        assert!(next_snapshot(&mut receiver, Duration::from_millis(500)).await.is_none());
+        changed(
+            &service,
+            STRANGER,
+            IF_DEVICE,
+            "Connected",
+            OwnedValue::from(true),
+        )
+        .await;
+        assert!(
+            next_snapshot(&mut receiver, Duration::from_millis(500))
+                .await
+                .is_none()
+        );
         // The scan ends: the whole tree is heard again, and read again.
-        changed(&service, ADAPTER, IF_ADAPTER, "Discovering", OwnedValue::from(false)).await;
-        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
-        assert_eq!(snapshot.bar_key(), BarKey::On { connected: 1, battery: None });
+        changed(
+            &service,
+            ADAPTER,
+            IF_ADAPTER,
+            "Discovering",
+            OwnedValue::from(false),
+        )
+        .await;
+        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot.bar_key(),
+            BarKey::On {
+                connected: 1,
+                battery: None
+            }
+        );
         // And from then on, the stranger's own changes are heard.
-        changed(&service, STRANGER, IF_DEVICE, "Connected", OwnedValue::from(false)).await;
-        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2)).await.unwrap();
-        assert_eq!(snapshot.bar_key(), BarKey::On { connected: 0, battery: None });
+        changed(
+            &service,
+            STRANGER,
+            IF_DEVICE,
+            "Connected",
+            OwnedValue::from(false),
+        )
+        .await;
+        let snapshot = next_snapshot(&mut receiver, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot.bar_key(),
+            BarKey::On {
+                connected: 0,
+                battery: None
+            }
+        );
         worker.abort();
         daemon.kill().await.unwrap();
         daemon.wait().await.unwrap();

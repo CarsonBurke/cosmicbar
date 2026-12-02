@@ -349,9 +349,8 @@ pub fn switch_header<'a>(
         )
         .spacing(ROW_GAP + 2.0)
         .align_y(Alignment::Center);
-    let switch = switch.map(|(on, on_press)| {
-        Element::from(crate::toggle::toggle(on, on_press, ctx.palette))
-    });
+    let switch = switch
+        .map(|(on, on_press)| Element::from(crate::toggle::toggle(on, on_press, ctx.palette)));
     split(identity, actions.into_iter().chain(switch))
 }
 

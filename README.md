@@ -54,7 +54,7 @@ bar finds its calendar worker beside itself.
 ### From source
 
 ```bash
-cargo install --locked --git https://github.com/CarsonBurke/cosmicbar --tag v2.0.0
+cargo install --locked --git https://github.com/CarsonBurke/cosmicbar --tag v2.1.0
 ```
 
 Rust 1.93+, plus build dependencies. On Arch:

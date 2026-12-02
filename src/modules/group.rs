@@ -337,14 +337,14 @@ fn quick<'a>(
             ModuleId::Volume => {
                 let levels = modules.volume.levels(ctx, expand(expanded, member), open);
                 if !levels.is_empty() {
-                    sound = Some(heading("sound", member, expanded, ctx).extend(levels));
+                    sound = Some(heading("Sound", member, expanded, ctx).extend(levels));
                 }
             }
             ModuleId::Brightness => {
                 let sliders = modules.brightness.sliders(ctx);
                 if !sliders.is_empty() {
                     display = Some(
-                        heading("display", member, expanded, ctx)
+                        heading("Display", member, expanded, ctx)
                             .extend(sliders)
                             .push_maybe(
                                 modules.brightness.mode_chips(ctx, expand(expanded, member)),

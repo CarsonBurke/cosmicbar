@@ -950,10 +950,12 @@ pub(crate) fn letter_tile(letter: &str, size: u16) -> Element<'_, Message> {
 /// and the volume mixer may draw the same app, and the lookup touches the
 /// disk.
 ///
-/// The cache is not held across the lookup. The mixer resolves on a blocking
-/// thread, and a window arriving meanwhile must not wait out that thread's
-/// disk reads on the UI thread; two lookups of one app racing only means the
-/// first to finish is kept.
+/// The cache is not held across the lookup, so a hit never waits on another
+/// app's disk reads: the mixer resolves on a blocking thread, and a window
+/// whose icon is already known must not queue behind it on the UI thread. Two
+/// misses can still serialize, inside libcosmic's own icon theme lock that
+/// `Named::path` takes. Two lookups of one app racing only means the first to
+/// finish is kept.
 pub(crate) fn resolve(app_id: &str) -> AppIcon {
     static RESOLVED: LazyLock<Mutex<HashMap<String, AppIcon>>> = LazyLock::new(Default::default);
     // A panic mid-insert leaves the map whole; a poisoned cache is still a

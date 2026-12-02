@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use cosmic::iced::futures::{SinkExt, StreamExt};
@@ -13,6 +14,7 @@ use inotify::{EventOwned, EventStream, Inotify, WatchMask};
 use serde::Deserialize;
 
 use crate::modules::ModuleId;
+use crate::programs::{CommandLine, Terminal};
 
 /// What a save looks like, however the editor performs it: `CLOSE_WRITE` for a
 /// write in place, `MOVED_TO` for the write-a-temporary-and-rename every careful
@@ -44,10 +46,39 @@ pub struct Config {
     pub font_size: f32,
     /// Use bold weight for system text and Nerd Font icons.
     pub font_weight_bold: bool,
+    /// Text font family. Unset, the COSMIC interface font, which outside a
+    /// COSMIC session is libcosmic's default.
+    pub font: Option<String>,
+    /// Icon font family. A Nerd Font *Mono* variant: the bar lays glyphs out
+    /// as one cell each, and only the Mono variants squeeze every icon into
+    /// its cell.
+    pub icon_font: String,
     /// Palette name: `system`, `catppuccin-mocha`, or `catppuccin-latte`.
     pub palette: String,
-    /// Terminal used by modules that open a TUI.
-    pub terminal: String,
+    /// Terminal for the modules that open a TUI, as the file sets it: a known
+    /// terminal's name, or the command-line prefix that runs a program in it.
+    /// Resolved into [`Config::terminal`] by [`Config::indexed`].
+    #[serde(rename = "terminal")]
+    terminal_asked: Option<CommandLine>,
+    /// The terminal, resolved: the file's, else `$TERMINAL`, else the first
+    /// known one installed.
+    #[serde(skip)]
+    pub terminal: Terminal,
+    /// The launcher card's first entry, as the file sets it; `[]` leaves it
+    /// out. Resolved into [`Config::launcher`].
+    #[serde(rename = "launcher")]
+    launcher_asked: Option<CommandLine>,
+    /// The application launcher, resolved: the file's, else the first known
+    /// one installed.
+    #[serde(skip)]
+    pub launcher: Option<Arc<[String]>>,
+    /// Glyph on the launcher cell. Unset, the distribution's logo.
+    pub launcher_icon: Option<Arc<str>>,
+    /// The `time` cell, as a strftime format. A format with seconds in it
+    /// ticks the bar every second instead of every minute.
+    pub time_format: Arc<str>,
+    /// The `date` cell, as a strftime format.
+    pub date_format: Arc<str>,
     /// Put the bar on the overlay layer instead of top (top is normal).
     pub overlay_layer: bool,
     /// Outputs to place a bar on; empty means every output.
@@ -191,8 +222,17 @@ impl Default for Config {
             height: 24,
             font_size: 16.0,
             font_weight_bold: true,
+            font: None,
+            icon_font: "CommitMono Nerd Font Mono".into(),
             palette: "system".into(),
-            terminal: "kitty".into(),
+            terminal_asked: None,
+            // Resolved by `indexed`.
+            terminal: Terminal::resolve(Some(&CommandLine::Program("xterm".into()))),
+            launcher_asked: None,
+            launcher: None,
+            launcher_icon: None,
+            time_format: "%H:%M".into(),
+            date_format: crate::modules::date::DEFAULT_FORMAT.into(),
             overlay_layer: false,
             outputs: Vec::new(),
             // waybar's taskbar listed every toplevel the compositor handed it
@@ -233,6 +273,29 @@ impl Default for Config {
         }
         .indexed()
     }
+}
+
+/// Whether a strftime format renders seconds or anything finer.
+fn shows_seconds(format: &str) -> bool {
+    let mut chars = format.chars();
+    while let Some(char) = chars.next() {
+        if char != '%' {
+            continue;
+        }
+        // Flags, a padding width and a precision sit between `%` and the
+        // directive itself: `%-S`, `%_3S`, `%.3f`.
+        let directive = chars
+            .by_ref()
+            .find(|char| !matches!(char, '-' | '_' | '^' | '#' | '.' | ':' | '0'..='9'));
+        // `%T`, `%r`, `%X` and `%c` are compounds that include the seconds.
+        if matches!(
+            directive,
+            Some('S' | 's' | 'f' | 'N' | 'T' | 'r' | 'X' | 'c')
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Name of the shipped tabs group of machine readings.
@@ -323,6 +386,40 @@ impl Config {
             config.font_size.is_finite() && config.font_size > 0.0,
             "font_size must be finite and positive"
         );
+        for (key, format) in [
+            ("time_format", &config.time_format),
+            ("date_format", &config.date_format),
+        ] {
+            // Formatting is where jiff finds a bad directive, and a Display
+            // that fails panics in `to_string`; better to refuse the file.
+            jiff::fmt::strtime::format(format.as_bytes(), &jiff::Zoned::now())
+                .map_err(|error| anyhow::anyhow!("{key}: {error}"))?;
+        }
+        for (key, command) in [
+            ("terminal", &config.terminal_asked),
+            ("launcher", &config.launcher_asked),
+        ] {
+            let empty = match command {
+                Some(CommandLine::Program(program)) => program.is_empty(),
+                Some(CommandLine::Argv(argv)) => match argv.first() {
+                    Some(program) => program.is_empty(),
+                    // An empty launcher list is how to leave the entry out.
+                    None => key == "terminal",
+                },
+                None => false,
+            };
+            anyhow::ensure!(!empty, "{key} needs a program");
+            // `"rofi -show drun"` would be looked up as one program's name,
+            // not found, and quietly leave the entry out.
+            if let Some(CommandLine::Program(program)) = command {
+                anyhow::ensure!(
+                    !program.contains(char::is_whitespace),
+                    "{key} = {program:?} is one program's name; write a command with \
+                     arguments as a list, such as {:?}",
+                    program.split_whitespace().collect::<Vec<_>>()
+                );
+            }
+        }
         for (name, group) in &config.groups {
             anyhow::ensure!(!name.is_empty(), "a group needs a name");
             // A group is a popup of its own, and the `⋯` cell holds groups:
@@ -503,6 +600,13 @@ impl Config {
         crate::theme::Palette::by_name(&self.palette)
     }
 
+    /// Whether a placed cell renders seconds, so the bar must tick every
+    /// second.
+    pub fn clock_shows_seconds(&self) -> bool {
+        (self.wants(ModuleId::Time) && shows_seconds(&self.time_format))
+            || (self.wants(ModuleId::Date) && shows_seconds(&self.date_format))
+    }
+
     pub fn wants_output(&self, name: Option<&str>) -> bool {
         self.outputs.is_empty()
             || name.is_some_and(|name| self.outputs.iter().any(|wanted| wanted == name))
@@ -592,6 +696,8 @@ impl Config {
             })
             .collect();
         self.placed = self.mask();
+        self.terminal = Terminal::resolve(self.terminal_asked.as_ref());
+        self.launcher = crate::programs::launcher(self.launcher_asked.as_ref());
         // The strip takes the taskbar's place on the left rather than sitting
         // beside it, unless the file says otherwise.
         self.workspace_windows = self
@@ -876,5 +982,69 @@ mod tests {
         }
         assert!(Config::parse("height = 1\nfont_size = 0.5").is_ok());
         assert!(Config::parse("height = 2147483647\nfont_size = 1000.0").is_ok());
+    }
+
+    #[test]
+    fn reads_the_programs_fonts_and_formats() {
+        let config = Config::from_toml(
+            r#"
+            terminal = ["ptyxis", "--"]
+            launcher = "fuzzel"
+            launcher_icon = "λ"
+            font = "Inter"
+            icon_font = "Symbols Nerd Font"
+            time_format = "%I:%M %p"
+            date_format = "%a %d"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.terminal.to_string(), "ptyxis --");
+        assert_eq!(config.launcher.as_deref(), Some(&["fuzzel".to_owned()][..]));
+        assert_eq!(config.launcher_icon.as_deref(), Some("λ"));
+        assert_eq!(config.font.as_deref(), Some("Inter"));
+        assert_eq!(config.icon_font, "Symbols Nerd Font");
+        assert_eq!(&*config.time_format, "%I:%M %p");
+        assert_eq!(&*config.date_format, "%a %d");
+        assert_eq!(
+            Config::from_toml("launcher = []").unwrap().launcher,
+            None,
+            "an empty list turns the launcher entry off"
+        );
+    }
+
+    #[test]
+    fn rejects_unusable_programs_and_formats() {
+        for text in [
+            "terminal = \"\"",
+            "terminal = []",
+            "terminal = [\"\", \"-e\"]",
+            "launcher = \"\"",
+            "launcher = [\"\"]",
+            "launcher = \"rofi -show drun\"",
+            "terminal = \"kitty -e\"",
+            "time_format = \"%K\"",
+            "date_format = \"%\"",
+        ] {
+            assert!(Config::parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_clock_ticks_each_second_only_when_it_shows_seconds() {
+        for format in [
+            "%H:%M:%S", "%T", "%-S", "%_2S", "%r", "%X", "%c", "%s", "%.3f",
+        ] {
+            assert!(shows_seconds(format), "{format}");
+        }
+        for format in ["%H:%M", "%I:%M %p", "%%S", "%:z", "seconds", "%-M"] {
+            assert!(!shows_seconds(format), "{format}");
+        }
+        let config = |text: &str| Config::from_toml(text).unwrap().clock_shows_seconds();
+        assert!(config("time_format = \"%T\""));
+        assert!(!config("time_format = \"%H:%M\""));
+        assert!(
+            !config("time_format = \"%T\"\nleft = []\ncenter = []\nright = []"),
+            "a clock that is not placed does not tick"
+        );
     }
 }

@@ -26,12 +26,85 @@ use crate::theme::Island;
 /// waybar: `#custom-trigger` sits directly on the bar background.
 pub const ISLAND: Island = Island::Flat;
 
-/// nf-linux-cachyos. Waybar's `custom/distro` used the generic Arch mark
-/// (nf-md-arch); this machine is CachyOS and the font has its actual logo.
-const ICON: &str = "\u{f385}";
+/// nf-linux logos by `/etc/os-release` `ID`. `ID_LIKE` is tried after `ID`,
+/// so a derivative this table does not know still gets its parent's mark.
+const LOGOS: &[(&str, &str)] = &[
+    ("almalinux", "\u{f31d}"),
+    ("alpine", "\u{f300}"),
+    ("arch", "\u{f303}"),
+    ("archcraft", "\u{f345}"),
+    ("arcolinux", "\u{f346}"),
+    ("artix", "\u{f31f}"),
+    ("cachyos", "\u{f385}"),
+    ("centos", "\u{f304}"),
+    ("debian", "\u{f306}"),
+    ("deepin", "\u{f321}"),
+    ("devuan", "\u{f307}"),
+    ("elementary", "\u{f309}"),
+    ("endeavouros", "\u{f322}"),
+    ("fedora", "\u{f30a}"),
+    ("garuda", "\u{f337}"),
+    ("gentoo", "\u{f30d}"),
+    ("guix", "\u{f325}"),
+    ("kali", "\u{f327}"),
+    ("linuxmint", "\u{f30e}"),
+    ("mageia", "\u{f310}"),
+    ("manjaro", "\u{f312}"),
+    ("neon", "\u{f331}"),
+    ("nixos", "\u{f313}"),
+    ("nobara", "\u{f380}"),
+    ("opensuse", "\u{f314}"),
+    ("opensuse-leap", "\u{f37e}"),
+    ("opensuse-tumbleweed", "\u{f37d}"),
+    ("parrot", "\u{f329}"),
+    ("pop", "\u{f32a}"),
+    ("postmarketos", "\u{f374}"),
+    ("raspbian", "\u{f315}"),
+    ("rhel", "\u{f316}"),
+    ("rocky", "\u{f32b}"),
+    ("slackware", "\u{f318}"),
+    ("solus", "\u{f32d}"),
+    ("ubuntu", "\u{f31b}"),
+    ("void", "\u{f32e}"),
+    ("zorin", "\u{f32f}"),
+];
 
-/// The session launcher: niri binds Mod+D to it, waybar's trigger clicked it.
-const LAUNCHER: &str = "walker";
+/// nf-linux-tux, for a distribution with no logo of its own in the font.
+const TUX: &str = "\u{f31a}";
+
+/// This distribution's logo, read once.
+fn logo() -> &'static str {
+    static LOGO: LazyLock<&'static str> = LazyLock::new(|| {
+        let release = std::fs::read_to_string("/etc/os-release")
+            .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
+            .unwrap_or_default();
+        logo_for(&release)
+    });
+    *LOGO
+}
+
+fn logo_for(os_release: &str) -> &'static str {
+    let field = |key: &str| {
+        os_release
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+            .map(|value| value.trim().trim_matches(['"', '\'']))
+            .unwrap_or_default()
+    };
+    let id = field("ID");
+    std::iter::once(id)
+        .chain(field("ID_LIKE").split_whitespace())
+        .find_map(|id| {
+            LOGOS
+                .binary_search_by_key(&id, |(known, _)| known)
+                .ok()
+                .map(|index| LOGOS[index].1)
+        })
+        .unwrap_or(TUX)
+}
+
+/// What the card's entries were resolved with.
+type Programs = (crate::programs::Terminal, Option<std::sync::Arc<[String]>>);
 
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -42,10 +115,10 @@ pub enum Event {
 #[derive(Debug, Default)]
 pub struct State {
     error: Option<String>,
-    /// The card's entries, resolved once per opening for the terminal they
+    /// The card's entries, resolved once per opening for the programs they
     /// were resolved with: `popup` runs on every frame while the card is
     /// open, and resolving reads the `mimeapps.list` chain and desktop files.
-    entries: RefCell<Option<(String, Vec<Entry>)>>,
+    entries: RefCell<Option<(Programs, Vec<Entry>)>>,
 }
 
 impl State {
@@ -88,8 +161,13 @@ impl State {
         } else {
             ctx.palette.fg()
         };
+        // The cell outlives this frame's `Ctx`, so a configured glyph is copied.
+        let icon: std::borrow::Cow<'static, str> = match &ctx.launcher_icon {
+            Some(icon) => icon.to_string().into(),
+            None => logo().into(),
+        };
         Some(
-            crate::theme::glyph_only(ICON, ctx.font_size)
+            crate::theme::glyph_only(icon, ctx.font_size)
                 .class(cosmic::theme::Text::Color(color))
                 .align_y(Alignment::Center)
                 .into(),
@@ -110,11 +188,12 @@ impl State {
 
     fn entries(&self, ctx: &Ctx) -> Vec<Entry> {
         let mut cache = self.entries.borrow_mut();
+        let programs = (ctx.terminal.clone(), ctx.launcher.clone());
         match &*cache {
-            Some((terminal, entries)) if *terminal == ctx.terminal => entries.clone(),
+            Some((resolved, entries)) if *resolved == programs => entries.clone(),
             _ => {
                 let entries = entries(ctx);
-                *cache = Some((ctx.terminal.clone(), entries.clone()));
+                *cache = Some((programs, entries.clone()));
                 entries
             }
         }
@@ -186,6 +265,15 @@ struct Target {
 }
 
 impl Target {
+    /// A command line whose program is installed.
+    fn command(argv: &[String]) -> Option<Self> {
+        let program = argv.first()?;
+        present(program).then(|| Self {
+            hint: leaf(program).to_string(),
+            argv: argv.to_vec(),
+        })
+    }
+
     /// A binary on `PATH`, or an absolute path to one.
     fn binary(program: &str) -> Option<Self> {
         present(program).then(|| Self {
@@ -265,10 +353,14 @@ fn entries(ctx: &Ctx) -> Vec<Entry> {
     const MONITOR_GLYPH: &str = "\u{f012a}";
 
     let mut entries = Vec::with_capacity(5);
-    if let Some(launcher) = Target::binary(LAUNCHER) {
+    if let Some(launcher) = ctx.launcher.as_deref().and_then(Target::command) {
         entries.push(Entry::new(LAUNCHER_GLYPH, "Applications", launcher));
     }
-    if let Some(terminal) = Target::binary(&ctx.terminal) {
+    if let Some(terminal) = Target::command(ctx.terminal.shell()) {
+        let terminal = Target {
+            hint: ctx.terminal.name().to_owned(),
+            ..terminal
+        };
         entries.push(Entry::new(TERMINAL_GLYPH, "Terminal", terminal));
     }
     if let Some(files) = first_target(&["nautilus", "dolphin", "thunar", "nemo", "pcmanfm"]) {
@@ -295,11 +387,10 @@ fn monitor(ctx: &Ctx) -> Option<Target> {
         .or_else(|| Target::binary("plasma-systemmonitor"))
         .or_else(|| {
             let tui = first_target(&["btop", "htop"])?;
-            let terminal = Target::binary(&ctx.terminal)?;
+            Target::binary(ctx.terminal.program())?;
             Some(Target {
+                argv: ctx.terminal.wrap([tui.argv[0].as_str()]),
                 hint: tui.hint,
-                // `-e` is how the waybar power menu opened its TUI in kitty.
-                argv: vec![terminal.argv[0].clone(), "-e".to_string(), tui.argv[0].clone()],
             })
         })
 }
@@ -442,4 +533,29 @@ fn spawn_detached(argv: &[String]) -> anyhow::Result<()> {
         let _ = child.wait().await;
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_logo_table_is_sorted_for_its_binary_search() {
+        assert!(LOGOS.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    }
+
+    #[test]
+    fn the_logo_follows_id_then_id_like_then_tux() {
+        assert_eq!(logo_for("NAME=\"CachyOS Linux\"\nID=cachyos\nID_LIKE=arch\n"), "\u{f385}");
+        assert_eq!(logo_for("ID=\"fedora\"\n"), "\u{f30a}");
+        assert_eq!(logo_for("ID='debian'\n"), "\u{f306}");
+        assert_eq!(
+            logo_for("ID=bazzite\nID_LIKE=\"fedora rhel\"\n"),
+            "\u{f30a}",
+            "an unknown derivative takes its parent's logo"
+        );
+        assert_eq!(logo_for("ID=pop\nVERSION_ID=\"22.04\"\n"), "\u{f32a}");
+        assert_eq!(logo_for("ID=somethingnew\n"), TUX);
+        assert_eq!(logo_for(""), TUX);
+    }
 }

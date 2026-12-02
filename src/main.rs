@@ -21,6 +21,7 @@ mod persist;
 mod plot;
 mod popup;
 mod pressure;
+mod programs;
 mod progress;
 mod regions;
 mod reserve;
@@ -82,8 +83,7 @@ fn main() -> cosmic::iced::Result {
         return Ok(());
     }
 
-    theme::set_font(theme::font(config.font_weight_bold));
-    theme::set_icon_font(theme::icon_font(config.font_weight_bold));
+    theme::set_fonts(&config);
 
     let settings = cosmic::app::Settings::default()
         // The bar owns layer surfaces only: no xdg-toplevel, and closing a
@@ -93,7 +93,7 @@ fn main() -> cosmic::iced::Result {
         .antialiasing(true)
         .client_decorations(false)
         .default_text_size(config.font_size)
-        .default_font(theme::font(config.font_weight_bold))
+        .default_font(theme::bar_font())
         // Use the live COSMIC preference so default widgets and the bar's own
         // palette agree, including after a light/dark or accent change.
         .theme(cosmic::theme::system_preference());

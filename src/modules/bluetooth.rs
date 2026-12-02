@@ -107,7 +107,7 @@ pub enum Event {
     Disconnect(String),
     Pair(String),
     /// Pairing that needs a PIN prompt belongs in a TUI.
-    Terminal(String),
+    Terminal(crate::programs::Terminal),
     Done {
         /// Object path the call was made on, so its row stops being busy.
         subject: Option<String>,
@@ -273,7 +273,7 @@ impl State {
             Event::Terminal(terminal) => Task::batch([
                 mutate(
                     "".into(),
-                    async move { spawn(&terminal, "bluetoothctl").await },
+                    async move { terminal.run("bluetoothctl").await },
                 ),
                 Task::done(cosmic::Action::App(Message::ClosePopup)),
             ]),
@@ -1451,19 +1451,6 @@ async fn set_property(
     Ok(())
 }
 
-/// Waybar opened its TUI helpers the same way: `<terminal> -e <program>`.
-async fn spawn(terminal: &str, program: &str) -> anyhow::Result<()> {
-    let status = tokio::process::Command::new(terminal)
-        .arg("-e")
-        .arg(program)
-        .status()
-        .await
-        .with_context(|| format!("spawning {terminal} -e {program}"))?;
-    if !status.success() {
-        anyhow::bail!("{terminal} -e {program}: {status}");
-    }
-    Ok(())
-}
 
 // ------------------------------------------------------- D-Bus value plumbing
 

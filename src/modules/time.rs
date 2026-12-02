@@ -27,7 +27,7 @@ impl State {
 
     pub fn view(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         Some(
-            crate::theme::text(crate::bar::local(ctx.now_ms).strftime("%H:%M").to_string())
+            crate::theme::text(crate::bar::local(ctx.now_ms).strftime(&*ctx.time_format).to_string())
                 .align_y(Alignment::Center)
                 .into(),
         )

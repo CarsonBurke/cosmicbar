@@ -6,6 +6,7 @@
 
 mod agenda;
 
+use std::fmt::Write as _;
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -29,6 +30,9 @@ pub const ISLAND: Island = Island::Join;
 
 /// nf-md-calendar-month
 const ICON: &str = "\u{f0e17}";
+
+/// `date_format` when the config leaves it out.
+pub(crate) const DEFAULT_FORMAT: &str = "%m-%d";
 
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -88,10 +92,13 @@ pub struct State {
     /// widen a moment later. Only the first open after start has nothing to
     /// go on, and opens narrow.
     agenda_wide: bool,
-    /// The cell's text, rebuilt when the day changes rather than on every
+    /// The cell's text, rebuilt on the clock's tick rather than on every
     /// frame the bar draws: a hover repaints the bar, and that should not
-    /// reformat the date.
+    /// reformat the date. The tick, not the day, because `date_format` may
+    /// hold a time or a zone.
     label: String,
+    /// `date_format` from the config.
+    format: Arc<str>,
 }
 
 impl std::fmt::Debug for State {
@@ -127,7 +134,17 @@ impl State {
             agenda: None,
             failure: None,
             agenda_wide: false,
-            label: now.strftime("%m-%d").to_string(),
+            label: now.strftime(DEFAULT_FORMAT).to_string(),
+            format: DEFAULT_FORMAT.into(),
+        }
+    }
+
+    /// Take the config's `date_format`, which `Config::parse` has checked
+    /// formats.
+    pub(crate) fn configure(&mut self, format: Arc<str>, now: &jiff::Zoned) {
+        if format != self.format {
+            self.label = now.strftime(&*format).to_string();
+            self.format = format;
         }
     }
 
@@ -141,10 +158,12 @@ impl State {
         if self.follows_visible_day {
             self.calendar.visible = today;
         }
+        self.label.clear();
+        // `Config::parse` checked the format, so this cannot fail.
+        let _ = write!(self.label, "{}", now.strftime(&*self.format));
         let mut moved = self.today != today;
         if moved {
             self.today = today;
-            self.label = now.strftime("%m-%d").to_string();
         }
         if *now.time_zone() != self.tz {
             self.tz = now.time_zone().clone();

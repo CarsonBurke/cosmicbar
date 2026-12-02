@@ -12,8 +12,8 @@ on outputs that were hidden.
 
 Every key is optional. An unrecognised key is rejected rather than ignored,
 and a file that fails to parse is logged and replaced by the defaults, so a typo
-never leaves you without a bar. `height` must be positive and `font_size`
-finite and positive. The one tolerated leftover is `next_event`, a removed
+never leaves you without a bar. `height` must be positive, `font_size`
+finite and positive, and both formats valid. The one tolerated leftover is `next_event`, a removed
 option: the bar logs a warning, ignores it and loads the rest.
 
 | key | default | |
@@ -21,8 +21,14 @@ option: the bar logs a warning, ignores it and loads the rest.
 | `height` | `24` | bar height in logical pixels, also the exclusive zone |
 | `font_size` | `16.0` | base text size in logical pixels |
 | `font_weight_bold` | `true` | bold system text and icons |
+| `font` | unset | text font family; unset means the system interface font. Popup buttons and text fields keep the old family until a restart |
+| `icon_font` | `"CommitMono Nerd Font Mono"` | the font the glyphs come from; another Nerd Font Mono works, though the bar's glyph spacing is measured on CommitMono |
 | `palette` | `"system"` | `system` follows the COSMIC theme; also `catppuccin-mocha` (`mocha`) and `catppuccin-latte` (`latte`); an unknown name falls back to `system` |
-| `terminal` | `"kitty"` | runs the TUI buttons (`nmtui`, `bluetoothctl`, the upgrade) as `<terminal> -e <command>` |
+| `time_format` | `"%H:%M"` | the clock, in [strftime](https://docs.rs/jiff/latest/jiff/fmt/strtime/) syntax; `"%I:%M %p"` for 12-hour. A format with seconds makes the clock tick every second |
+| `date_format` | `"%m-%d"` | the date cell, the same way; it may hold a time too |
+| `terminal` | found on `PATH` | runs the TUI buttons; see [Programs](#programs) |
+| `launcher` | found on `PATH` | the launcher card's Applications entry; see [Programs](#programs) |
+| `launcher_icon` | your distribution's logo | the launcher cell's glyph |
 | `overlay_layer` | `false` | draw over fullscreen windows |
 | `outputs` | `[]` | connector names to put a bar on; empty means every output |
 | `taskbar_scope` | `"output"` | `workspace` lists only the visible workspace's windows |
@@ -36,6 +42,40 @@ option: the bar logs a warning, ignores it and loads the rest.
 A region places a module by name (`cpu`), a group (`group:status`), an
 extension (`extension:mlq`) or the overflow cell (`overflow`). Placing a module
 is what starts its subscription; leaving it out costs nothing.
+
+## Programs
+
+Some buttons hand off to other programs. `nmtui`, `bluetoothctl`, the upgrade
+and the launcher card's system monitor run in a terminal, and the card's
+Applications entry opens an application launcher. Unset, each is the first one
+installed:
+
+- terminal: `$TERMINAL`, `xdg-terminal-exec`, then `kitty`, `foot`,
+  `alacritty`, `ghostty`, `wezterm`, `gnome-terminal`, `konsole`,
+  `xfce4-terminal`, `terminator`, `x-terminal-emulator`, `xterm`
+- launcher: `walker`, `fuzzel`, `anyrun`, `rofi -show drun`,
+  `wofi --show drun`, `tofi-drun --drun-launch=true`
+
+A string is one program's name. A terminal given by name gets the arguments it
+expects before the command: `terminal = "gnome-terminal"` runs
+`gnome-terminal --wait -- nmtui`, and a terminal not on the list above gets
+`-e`. The terminal has to stay open until the command exits, which is how the
+bar knows the upgrade is over; the arguments above ask that of the terminals
+that would otherwise hand the window to a server. A list is used as written,
+with the command appended, and without its trailing `-e`, `-x` or `--` for the
+card's plain Terminal entry:
+
+```toml
+terminal = ["uwsm", "app", "--", "kitty", "-e"]
+launcher = ["rofi", "-show", "drun", "-theme", "launcher"]
+```
+
+`launcher = []` leaves the Applications entry out. `$TERMINAL` may carry
+options of its own, such as `alacritty --class term`; they go before the `-e`.
+
+The launcher cell shows the logo for `ID` in `/etc/os-release`, or for the
+first `ID_LIKE` it knows, so a derivative gets its parent's mark; with neither
+known, Tux. `launcher_icon` takes any text, such as a Nerd Font glyph.
 
 ## Groups
 
@@ -203,7 +243,9 @@ right-click on the bell dismisses everything at once.
 ### Updates
 
 `checkupdates` (pacman-contrib) and the first AUR helper found (`aura`,
-`paru`, `pikaur`, `trizen`, `yay`), every 30 minutes. A failed check stays
+`paru`, `pikaur`, `trizen`, `yay`), every 30 minutes. Without pacman-contrib
+it falls back to `pacman -Qu`, which only knows what the last `pacman -Sy`
+fetched; without pacman the cell stays hidden. A failed check stays
 visible instead of reading as up to date. The upgrade runs in `terminal`, stops
 if a package manager fails, and reports completion only once every step has
 succeeded.

@@ -22,7 +22,7 @@ libc = "0.2"
 # linking it, so a release binary is not tied to one distribution's sonames.
 libloading = "0.8"
 log = "0.4"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 toml = "0.9"

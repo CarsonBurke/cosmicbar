@@ -4,7 +4,7 @@
 //! once through `org.freedesktop.DBus.ObjectManager`, then keeps it current
 //! from signals: `InterfacesAdded`/`InterfacesRemoved` as devices appear and
 //! vanish, and `PropertiesChanged` on `org.bluez.Adapter1` (`Powered`,
-//! `Discovering`), `org.bluez.Device1` (`Connected`, `Name`, `RSSI`, …) and
+//! `Discovering`), `org.bluez.Device1` (`Connected`, `Name`, `Paired`, …) and
 //! `org.bluez.Battery1` (`Percentage`). Nothing polls, nothing shells out to
 //! `bluetoothctl`, and no property is read twice: every update is applied to
 //! the tree in memory.
@@ -77,6 +77,7 @@ const ICON_TABLET: &str = "\u{f04f6}";
 const ICON_CAMERA: &str = "\u{f0100}";
 const ICON_PLAYER: &str = "\u{f075a}";
 const ICON_SEARCH: &str = "\u{f0349}";
+const ICON_STOP: &str = "\u{f0156}";
 
 /// Longest device name a popup row keeps before the pixels run out. The row
 /// cuts at its own width; this only bounds the work for a name that is
@@ -143,10 +144,28 @@ pub struct State {
     attempt: Option<Attempt>,
     /// The last adapter call that failed. A device's failure is its row's.
     error: Option<String>,
-    /// This bar holds a BlueZ discovery session, or has asked for one. Only a
-    /// session of its own is the bar's to stop: discovery is shared between
-    /// clients, and another one's scan is not undone by closing a popup.
-    scanning: bool,
+    /// The bar's own BlueZ discovery session. Only a session of its own is
+    /// the bar's to stop: discovery is shared between clients, and another
+    /// one's scan is not undone by closing a popup.
+    scan: Scan,
+    /// The popup is on screen: the adapter powering on under it starts the
+    /// scan opening it would have.
+    open: bool,
+}
+
+/// Where the bar's discovery session is. BlueZ gives a client one session,
+/// and a stop that reaches it while the start is still being answered is
+/// refused, so a start in flight is a state of its own: closing and opening
+/// the popup again inside that window changes what its answer should do
+/// instead of sending a second start that BlueZ would refuse.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Scan {
+    #[default]
+    Off,
+    /// `StartDiscovery` is out. `keep` says whether the session is still
+    /// wanted once it answers, or is to be stopped straight away.
+    Starting { keep: bool },
+    On,
 }
 
 /// A call started from one device row, so its answer lands in that row
@@ -188,13 +207,12 @@ struct Device {
     connected: bool,
     paired: bool,
     battery: Option<u8>,
-    rssi: Option<i16>,
 }
 
 impl State {
     /// BlueZ pushes everything this module needs, but the popup reads far more
-    /// of the tree than the cell does: per-device RSSI above all, which every
-    /// connected device readvertises a few times a minute. `open` is part of
+    /// of the tree than the cell does: every device in range, its pairing
+    /// state, its kind and its name. `open` is part of
     /// the subscription's identity, so opening the popup restarts the session
     /// with those changes emitted again and closing it drops them.
     pub fn subscription(&self, open: bool) -> Subscription<Message> {
@@ -204,20 +222,42 @@ impl State {
     pub fn update(&mut self, event: Event) -> Task<Message> {
         match event {
             Event::Snapshot(snapshot) => {
-                // Powering the adapter off, or losing it, ends every
-                // discovery session on it, the bar's included.
-                if !snapshot.adapter.as_ref().is_some_and(|adapter| adapter.powered) {
-                    self.scanning = false;
-                }
+                let powered = |snapshot: Option<&Snapshot>| {
+                    snapshot
+                        .and_then(|snapshot| snapshot.adapter.as_ref())
+                        .is_some_and(|adapter| adapter.powered)
+                };
+                let connected =
+                    |snapshot: Option<&Snapshot>| snapshot.is_some_and(|s| s.connected().next().is_some());
+                let before = self.snapshot.as_deref().filter(|_| self.available);
+                let (was_powered, was_connected) = (powered(before), connected(before));
+                let (powered, connected) = (powered(Some(&snapshot)), connected(Some(&snapshot)));
                 self.snapshot = Some(snapshot);
                 self.available = true;
-                Task::none()
+                if !powered {
+                    // Powering the adapter off, or losing it, ends every
+                    // discovery session on it, the bar's included.
+                    self.ended();
+                    Task::none()
+                } else if connected && !was_connected {
+                    // A device connected: one paired from the nearby list, or a
+                    // headset that came back on its own. The scan that found it
+                    // has done its job, and goes on to cost its link the
+                    // dropouts `Opened` avoids.
+                    self.update(Event::SetDiscovering(false))
+                } else if !was_powered && self.open {
+                    // Switched on under an open popup: it scans as though it
+                    // had just opened.
+                    self.update(Event::Opened)
+                } else {
+                    Task::none()
+                }
             }
             Event::Unavailable => {
                 self.available = false;
                 self.busy = None;
                 // BlueZ ends a session with the client or daemon behind it.
-                self.scanning = false;
+                self.ended();
                 Task::none()
             }
             Event::SetPowered(powered) => match self.adapter_path() {
@@ -244,10 +284,10 @@ impl State {
             // Discovery leaves `busy` alone: the popup starts a scan as it
             // opens, and the power switch going inert for that round trip
             // would take the keyboard focus off it for nothing.
-            Event::SetDiscovering(true) => match self.adapter_path() {
-                Some(adapter) if !self.scanning => {
+            Event::SetDiscovering(true) => match (self.scan, self.adapter_path()) {
+                (Scan::Off, Some(adapter)) => {
                     self.error = None;
-                    self.scanning = true;
+                    self.scan = Scan::Starting { keep: true };
                     Task::future(async move {
                         let result = call(&adapter, IF_ADAPTER, "StartDiscovery").await;
                         cosmic::Action::App(event_message(Event::Started(
@@ -255,24 +295,52 @@ impl State {
                         )))
                     })
                 }
+                (Scan::Starting { .. }, _) => {
+                    self.scan = Scan::Starting { keep: true };
+                    Task::none()
+                }
                 _ => Task::none(),
             },
-            Event::SetDiscovering(false) => match std::mem::take(&mut self.scanning) {
-                true => self.stop_scan(),
-                false => Task::none(),
+            Event::SetDiscovering(false) => match self.scan {
+                Scan::On => {
+                    self.scan = Scan::Off;
+                    self.stop_scan()
+                }
+                // The answer to the start stops what it started.
+                Scan::Starting { .. } => {
+                    self.scan = Scan::Starting { keep: false };
+                    Task::none()
+                }
+                Scan::Off => Task::none(),
             },
             Event::Started(result) => {
-                match result {
-                    // The popup closed, or the scan was stopped, while the
-                    // call was in flight. The stop that went out then reached
-                    // BlueZ before this session existed, so it is sent again.
-                    Ok(()) if !self.scanning => self.stop_scan(),
-                    Ok(()) => Task::none(),
+                let keep = match self.scan {
+                    Scan::Starting { keep } => keep,
+                    // The adapter or the daemon went away while the call was
+                    // out, and the session with them.
+                    _ => return Task::none(),
+                };
+                // BlueZ calls a second start from a client that already has
+                // a session "in progress": the session exists either way.
+                let started = match result {
+                    Ok(()) => true,
+                    Err(error) if error.contains("InProgress") => true,
                     Err(error) => {
-                        self.scanning = false;
-                        self.error = Some(error);
+                        self.scan = Scan::Off;
+                        self.error = Some(explain(&error));
+                        false
+                    }
+                };
+                match (started, keep) {
+                    (true, true) => {
+                        self.scan = Scan::On;
                         Task::none()
                     }
+                    (true, false) => {
+                        self.scan = Scan::Off;
+                        self.stop_scan()
+                    }
+                    (false, _) => Task::none(),
                 }
             }
             // Nearby devices only exist while something discovers, so the
@@ -283,16 +351,20 @@ impl State {
             // motion. Whoever opens the popup to check a battery or switch
             // a headset off does not need it, and the nearby section offers
             // the scan to whoever does.
-            Event::Opened => match self.snapshot.as_ref() {
-                Some(snapshot)
-                    if snapshot.adapter.as_ref().is_some_and(|adapter| adapter.powered)
-                        && snapshot.connected().next().is_none() =>
-                {
-                    self.update(Event::SetDiscovering(true))
+            Event::Opened => {
+                self.open = true;
+                match self.snapshot.as_ref().filter(|_| self.available) {
+                    Some(snapshot)
+                        if snapshot.adapter.as_ref().is_some_and(|adapter| adapter.powered)
+                            && snapshot.connected().next().is_none() =>
+                    {
+                        self.update(Event::SetDiscovering(true))
+                    }
+                    _ => Task::none(),
                 }
-                _ => Task::none(),
-            },
+            }
             Event::Closed => {
+                self.open = false;
                 // A refusal has been read by now; one still pending keeps its
                 // row, so the answer is there on the next opening.
                 if self
@@ -305,17 +377,19 @@ impl State {
                 self.update(Event::SetDiscovering(false))
             }
             Event::Connect(device) => self.attempt(device, "connecting…", |device| async move {
-                call(&device, IF_DEVICE, "Connect").await
+                settled(call(&device, IF_DEVICE, "Connect").await, "AlreadyConnected")
             }),
             Event::Disconnect(device) => {
                 self.attempt(device, "disconnecting…", |device| async move {
-                    call(&device, IF_DEVICE, "Disconnect").await
+                    settled(call(&device, IF_DEVICE, "Disconnect").await, "NotConnected")
                 })
             }
             Event::Pair(device) => self.attempt(device, "pairing…", |device| async move {
-                // Pairing first, then the connection it was wanted for.
-                call(&device, IF_DEVICE, "Pair").await?;
-                call(&device, IF_DEVICE, "Connect").await
+                // Pairing first, then the connection it was wanted for. A
+                // device that turns out to be paired already only wants the
+                // second half.
+                settled(call(&device, IF_DEVICE, "Pair").await, "AlreadyExists")?;
+                settled(call(&device, IF_DEVICE, "Connect").await, "AlreadyConnected")
             }),
             Event::Terminal(terminal) => Task::batch([
                 mutate(
@@ -328,7 +402,12 @@ impl State {
                 if subject.is_none() || subject.as_deref() == self.busy.as_deref() {
                     self.busy = None;
                 }
-                self.error = result.err();
+                // A terminal that would not start says so in its own words;
+                // BlueZ's answers are put in the popup's.
+                self.error = result.err().map(|error| match subject.as_deref() {
+                    Some("") | None => error,
+                    Some(_) => explain(&error),
+                });
                 Task::none()
             }
             Event::Settled { device, result } => {
@@ -350,8 +429,20 @@ impl State {
         }
     }
 
+    /// BlueZ ended the bar's session, or is about to: the adapter is off or
+    /// gone. A start still in flight is answered later, and that answer stops
+    /// whatever it started rather than keeping it.
+    fn ended(&mut self) {
+        self.scan = match self.scan {
+            Scan::Starting { .. } => Scan::Starting { keep: false },
+            _ => Scan::Off,
+        };
+    }
+
     /// Start `call` on `device`'s behalf, with its row saying `pending` until
-    /// it answers.
+    /// it answers. Pressing the row again meanwhile does nothing: the row
+    /// stays pressable, so the keyboard focus that pressed it stays too, but
+    /// the same request twice is one BlueZ refuses as already in progress.
     fn attempt<F>(
         &mut self,
         device: String,
@@ -361,6 +452,13 @@ impl State {
     where
         F: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
+        if self
+            .attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.device == device && attempt.outcome.is_pending())
+        {
+            return Task::none();
+        }
         self.attempt = Some(Attempt {
             device: device.clone(),
             outcome: Outcome::Pending(pending),
@@ -534,16 +632,24 @@ impl State {
         // Another client's scan fills this list as well as the bar's does,
         // so either one is "searching"; only the bar's own is stopped when
         // the popup closes.
-        let status = match self.scanning || adapter.discovering {
-            true => popup::detail("searching…", ctx).into(),
-            false => popup::glyph_chip(
-                ICON_SEARCH,
-                "search",
-                Chip::Plain,
-                ctx,
-                Some(event_message(Event::SetDiscovering(true))),
-            ),
+        let ours = self.scan != Scan::Off;
+        let searching = ours || adapter.discovering;
+        // The chip stays where it is as it turns from one verb into the
+        // other, so the keyboard focus that pressed it stays on it. Another
+        // client's scan has nothing for it to do.
+        let chip = match (ours, searching) {
+            (true, _) => Some((ICON_STOP, "stop", Event::SetDiscovering(false))),
+            (false, false) => Some((ICON_SEARCH, "search", Event::SetDiscovering(true))),
+            (false, true) => None,
         };
+        let status = widget::Row::new()
+            .push_maybe(searching.then(|| popup::detail("searching…", ctx)))
+            .push_maybe(chip.map(|(glyph, verb, event)| {
+                popup::glyph_chip(glyph, verb, Chip::Plain, ctx, Some(event_message(event)))
+            }))
+            .spacing(popup::ROW_GAP)
+            .align_y(Alignment::Center)
+            .into();
         let (named, unnamed) = snapshot.nearby();
         let mut block = popup::column().push(popup::split(popup::section("nearby", ctx), [status]));
         for device in named {
@@ -555,7 +661,7 @@ impl State {
         // says the scan is hearing things.
         if unnamed > 0 {
             block = block.push(
-                popup::detail(format!("+{unnamed} without a name"), ctx)
+                popup::detail(format!("+{unnamed} unnamed"), ctx)
                     .class(cosmic::theme::Text::Color(ctx.palette.faint())),
             );
         }
@@ -604,10 +710,9 @@ impl State {
             (false, true) => Event::Connect(device.path.clone()),
             (false, false) => Event::Pair(device.path.clone()),
         };
-        // Inert while its call is out: a second press would be the same
-        // request again, which BlueZ refuses as already in progress.
-        let pending = outcome.is_some_and(Outcome::is_pending);
-        popup::row(content, palette, (!pending).then(|| event_message(verb)))
+        // Pressable while its call is out too: `attempt` drops the second
+        // press, and a row turning inert would drop the keyboard focus.
+        popup::row(content, palette, Some(event_message(verb)))
     }
 
     /// The card's last block: the name this computer goes by over the air,
@@ -628,9 +733,11 @@ impl State {
         // is said once.
         identity = match adapter.alias.is_empty() {
             true => identity.push(popup::detail(adapter.address.as_str(), ctx)),
+            // A long alias is cut rather than squeezing the address onto
+            // several lines beside it.
             false => identity
-                .push(popup::one_line(popup::detail(adapter.alias.as_str(), ctx)))
-                .push(popup::detail(adapter.address.as_str(), ctx).class(faint)),
+                .push(popup::one_line(popup::detail(adapter.alias.as_str(), ctx)).width(Length::Fill))
+                .push(popup::one_line(popup::detail(adapter.address.as_str(), ctx).class(faint))),
         };
         card.block(popup::split(
             identity,
@@ -720,9 +827,9 @@ impl Snapshot {
     }
 
     /// Devices this computer knows - connected or paired - connected first
-    /// and then by name. Not by signal, as the tree is sorted: a paired
-    /// device's RSSI moves with every advertisement while a scan runs, and a
-    /// row that swaps places under the pointer is pressed by mistake.
+    /// and then by name. Not by signal: RSSI moves with every advertisement
+    /// while a scan runs, and a row that swaps places under the pointer is
+    /// pressed by mistake.
     fn known(&self) -> Vec<&Device> {
         let mut known: Vec<&Device> = self
             .devices
@@ -749,13 +856,14 @@ impl Snapshot {
         self.devices.iter_mut().find(|device| device.path == path)
     }
 
-    /// Connected first, then paired, then the strongest advertisements.
+    /// Connected first, then paired, then by name: an order that holds
+    /// still, so the tile's "first connected device" is the same one from
+    /// one snapshot to the next.
     fn sort(&mut self) {
         self.devices.sort_by(|a, b| {
             b.connected
                 .cmp(&a.connected)
                 .then(b.paired.cmp(&a.paired))
-                .then(b.rssi.cmp(&a.rssi))
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
     }
@@ -863,16 +971,34 @@ fn battery<'a>(level: u8, ctx: &Ctx) -> Element<'a, Message> {
         .into()
 }
 
+/// A call's answer, with `already` - BlueZ's way of saying the call has
+/// nothing left to do, such as connecting a device that is connected - taken
+/// as the success it amounts to.
+fn settled(result: anyhow::Result<()>, already: &str) -> anyhow::Result<()> {
+    match result {
+        Err(error) if format!("{error:#}").contains(already) => Ok(()),
+        result => result,
+    }
+}
+
 /// What a refused device call means, in the few words a row has room for.
 /// BlueZ answers with an error name and a reason code meant for a log:
 /// `org.bluez.Error.Failed: br-connection-page-timeout` is a headset that is
 /// switched off or out of range.
 fn explain(error: &str) -> String {
-    const KNOWN: [(&str, &str); 9] = [
-        ("page-timeout", "no answer · is it on and in range?"),
-        ("ConnectionAttemptFailed", "no answer · is it on and in range?"),
-        ("NoReply", "no answer · is it on and in range?"),
+    const UNREACHABLE: &str = "no answer · is it on and in range?";
+    // First match wins, so the specific reasons go before the families
+    // they belong to.
+    const KNOWN: [(&str, &str); 14] = [
+        ("page-timeout", UNREACHABLE),
+        ("le-connection-abort-by-local", UNREACHABLE),
+        ("ConnectionAttemptFailed", UNREACHABLE),
+        ("Host is down", UNREACHABLE),
+        ("NoReply", UNREACHABLE),
         ("profile-unavailable", "nothing here can use it"),
+        ("key-missing", "it forgot this computer · pair it again"),
+        ("AuthenticationRejected", "it declined to pair"),
+        ("AuthenticationCanceled", "pairing was cancelled"),
         // Without an agent the bar can only pair what needs no code.
         ("Authentication", "needs a PIN · pair it in bluetoothctl"),
         ("InProgress", "already in progress"),
@@ -1093,9 +1219,8 @@ async fn next_before_deadline<S: Stream + Unpin>(
 enum Change {
     Ignore,
     /// The tree was updated in place, but only in fields the popup renders: a
-    /// device's RSSI, icon or pairing state, the adapter's alias. RSSI is the
-    /// loud one — a connected device readvertises every few seconds — and none
-    /// of it fits in the cell.
+    /// device's icon or pairing state, a device in range appearing, the
+    /// adapter's alias. None of it fits in the cell.
     Detail,
     /// The tree was updated in place and the cell can draw the difference;
     /// emit it.
@@ -1107,9 +1232,10 @@ enum Change {
     Restart,
 }
 
-/// A device's own state reaches the cell only while it is connected: the cell
-/// counts connected devices, names the single one and prints the worst battery
-/// among them. Everything about an idle device is a popup row.
+/// A device's own state reaches the bar only while it is connected: the cell
+/// counts connected devices and prints the worst battery among them, and the
+/// control center's tile names one with its battery. Everything about an idle
+/// device is a popup row.
 fn device_change(connected: bool) -> Change {
     if connected {
         Change::Patch
@@ -1257,8 +1383,8 @@ fn merge(
                 }
                 adapter.discovering = discovering;
             }
-            // The alias and the address name the adapter in the popup header;
-            // the cell never prints either.
+            // The alias and the address name the adapter in the popup's
+            // footer; the cell never prints either.
             if let Some(alias) = string_of(props, "Alias").or_else(|| string_of(props, "Name")) {
                 if adapter.alias != alias {
                     change = change.max(Change::Detail);
@@ -1325,20 +1451,15 @@ fn merge(
                 }
                 device.name = name;
             }
-            // The icon picks a popup row's glyph, and RSSI is a popup row's
-            // detail line: the cell has room for neither. RSSI is also by far
-            // the loudest property on this bus.
+            // The icon picks a popup row's glyph, which the cell has no room
+            // for. RSSI, by far the loudest property on this bus, is not read
+            // at all: nothing draws it, so every readvertisement folds to
+            // `Ignore` and costs no frame.
             if let Some(icon) = string_of(props, "Icon") {
                 if device.icon.as_deref() != Some(icon.as_str()) {
                     change = change.max(Change::Detail);
                 }
                 device.icon = Some(icon);
-            }
-            if let Some(rssi) = i16_of(props, "RSSI") {
-                if device.rssi != Some(rssi) {
-                    change = change.max(Change::Detail);
-                }
-                device.rssi = Some(rssi);
             }
             if device.name.is_empty() {
                 device.name = device.address.clone();
@@ -1655,14 +1776,6 @@ fn u8_of(props: &HashMap<String, OwnedValue>, key: &str) -> Option<u8> {
     }
 }
 
-fn i16_of(props: &HashMap<String, OwnedValue>, key: &str) -> Option<i16> {
-    match field(props, key)? {
-        Value::I16(value) => Some(*value),
-        Value::I32(value) => i16::try_from(*value).ok(),
-        Value::U8(value) => Some(i16::from(*value)),
-        _ => None,
-    }
-}
 
 #[cfg(test)]
 mod regression_tests {
@@ -1688,14 +1801,13 @@ mod regression_tests {
         assert!(snapshot(30).bar_key() != snapshot(29).bar_key());
     }
 
-    fn device(name: &str, connected: bool, paired: bool, rssi: Option<i16>) -> Device {
+    fn device(name: &str, connected: bool, paired: bool) -> Device {
         Device {
             path: format!("/org/bluez/hci0/{name}"),
             address: "AA:BB:CC:DD:EE:FF".into(),
             name: name.into(),
             connected,
             paired,
-            rssi,
             ..Device::default()
         }
     }
@@ -1705,15 +1817,15 @@ mod regression_tests {
     }
 
     #[test]
-    fn known_devices_list_connected_first_then_by_name_whatever_the_signal() {
+    fn known_devices_list_connected_first_then_by_name() {
         let mut snapshot = Snapshot {
             adapter: None,
             devices: vec![
-                device("keyboard", false, true, Some(-40)),
-                device("Headset", true, true, Some(-80)),
-                device("mouse", false, true, None),
-                device("Arc", false, true, Some(-90)),
-                device("stranger", false, false, Some(-30)),
+                device("keyboard", false, true),
+                device("Headset", true, true),
+                device("mouse", false, true),
+                device("Arc", false, true),
+                device("stranger", false, false),
             ],
         };
         snapshot.sort();
@@ -1725,14 +1837,14 @@ mod regression_tests {
         let snapshot = Snapshot {
             adapter: None,
             devices: vec![
-                device("speaker", false, false, Some(-40)),
+                device("speaker", false, false),
                 // BlueZ's alias for a device that never said its name.
-                device("AA-BB-CC-DD-EE-FF", false, false, Some(-30)),
+                device("AA-BB-CC-DD-EE-FF", false, false),
                 // The tree's own fallback, and nothing at all.
-                device("aa:bb:cc:dd:ee:ff", false, false, None),
-                device("", false, false, None),
-                device("Beamer", false, false, Some(-90)),
-                device("paired", false, true, Some(-20)),
+                device("aa:bb:cc:dd:ee:ff", false, false),
+                device("", false, false),
+                device("Beamer", false, false),
+                device("paired", false, true),
             ],
         };
         let (named, unnamed) = snapshot.nearby();
@@ -1764,10 +1876,18 @@ mod regression_tests {
             explain("Pair on /org/bluez/hci0/dev_X: org.bluez.Error.AuthenticationFailed: Authentication Failed"),
             "needs a PIN · pair it in bluetoothctl"
         );
-        // Anything else keeps its reason, without the path and error name.
         assert_eq!(
             explain("Connect on /org/bluez/hci0/dev_X: org.bluez.Error.Failed: le-connection-abort-by-local"),
-            "le-connection-abort-by-local"
+            "no answer · is it on and in range?"
+        );
+        assert_eq!(
+            explain("Pair on /org/bluez/hci0/dev_X: org.bluez.Error.AuthenticationRejected: Authentication Rejected"),
+            "it declined to pair"
+        );
+        // Anything else keeps its reason, without the path and error name.
+        assert_eq!(
+            explain("Connect on /org/bluez/hci0/dev_X: org.bluez.Error.Failed: some-new-reason"),
+            "some-new-reason"
         );
     }
 
@@ -1788,21 +1908,22 @@ mod regression_tests {
     fn opening_the_popup_scans_unless_a_device_is_connected() {
         let mut state = state_with(Vec::new());
         assert_eq!(state.update(Event::Opened).units(), 1);
-        assert!(state.scanning);
+        assert_ne!(state.scan, Scan::Off);
+        let _ = state.update(Event::Started(Ok(())));
         // Already scanning: a second session would be the same one.
         assert_eq!(state.update(Event::Opened).units(), 0);
         assert_eq!(state.update(Event::Closed).units(), 1);
 
-        let mut state = state_with(vec![device("headset", true, true, None)]);
+        let mut state = state_with(vec![device("headset", true, true)]);
         assert_eq!(state.update(Event::Opened).units(), 0);
-        assert!(!state.scanning);
+        assert_eq!(state.scan, Scan::Off);
     }
 
     #[test]
     fn a_device_call_answers_in_its_own_row() {
         let mut state = state_with(vec![
-            device("headset", false, true, None),
-            device("speaker", false, true, None),
+            device("headset", false, true),
+            device("speaker", false, true),
         ]);
         let headset = "/org/bluez/hci0/headset".to_string();
         let speaker = "/org/bluez/hci0/speaker".to_string();
@@ -1834,6 +1955,104 @@ mod regression_tests {
             result: Ok(()),
         });
         assert!(state.attempt.is_none());
+    }
+
+    #[test]
+    fn reopening_while_the_scan_is_starting_keeps_one_session() {
+        // Opened, closed and opened again before `StartDiscovery` answered:
+        // one start goes out, and its answer keeps the session.
+        let mut state = state_with(Vec::new());
+        assert_eq!(state.update(Event::Opened).units(), 1);
+        assert_eq!(state.update(Event::Closed).units(), 0);
+        assert_eq!(state.update(Event::Opened).units(), 0);
+        assert_eq!(state.update(Event::Started(Ok(()))).units(), 0);
+        assert_eq!(state.scan, Scan::On);
+        assert_eq!(state.update(Event::Closed).units(), 1);
+        assert_eq!(state.scan, Scan::Off);
+
+        // A start BlueZ calls in progress is a session all the same.
+        let mut state = state_with(Vec::new());
+        let _ = state.update(Event::Opened);
+        let error = "StartDiscovery on /org/bluez/hci0: org.bluez.Error.InProgress: Operation already in progress";
+        assert_eq!(state.update(Event::Started(Err(error.into()))).units(), 0);
+        assert_eq!(state.scan, Scan::On);
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn a_device_connecting_ends_the_scan_that_found_it() {
+        let mut state = state_with(vec![device("headset", false, true)]);
+        let _ = state.update(Event::Opened);
+        let _ = state.update(Event::Started(Ok(())));
+        let connected = Snapshot {
+            adapter: Some(Adapter {
+                path: ADAPTER.into(),
+                powered: true,
+                ..Adapter::default()
+            }),
+            devices: vec![device("headset", true, true)],
+        };
+        assert_eq!(state.update(Event::Snapshot(Arc::new(connected.clone()))).units(), 1);
+        assert_eq!(state.scan, Scan::Off);
+
+        // A scan asked for with the device already connected is left alone.
+        let _ = state.update(Event::SetDiscovering(true));
+        let _ = state.update(Event::Started(Ok(())));
+        assert_eq!(state.update(Event::Snapshot(Arc::new(connected))).units(), 0);
+        assert_eq!(state.scan, Scan::On);
+    }
+
+    #[test]
+    fn switching_the_adapter_on_under_the_open_popup_scans() {
+        let off = Snapshot {
+            adapter: Some(Adapter {
+                path: ADAPTER.into(),
+                powered: false,
+                ..Adapter::default()
+            }),
+            devices: Vec::new(),
+        };
+        let mut state = State::default();
+        let _ = state.update(Event::Snapshot(Arc::new(off)));
+        assert_eq!(state.update(Event::Opened).units(), 0);
+        let on = state_with(Vec::new()).snapshot.unwrap();
+        assert_eq!(state.update(Event::Snapshot(on.clone())).units(), 1);
+        assert_ne!(state.scan, Scan::Off);
+
+        // Shut, it does not.
+        let mut state = State::default();
+        let _ = state.update(Event::Snapshot(Arc::new(Snapshot {
+            adapter: Some(Adapter {
+                path: ADAPTER.into(),
+                ..Adapter::default()
+            }),
+            devices: Vec::new(),
+        })));
+        assert_eq!(state.update(Event::Snapshot(on)).units(), 0);
+    }
+
+    #[test]
+    fn a_second_press_on_a_pending_row_is_dropped() {
+        let mut state = state_with(vec![device("headset", false, true)]);
+        let headset = "/org/bluez/hci0/headset".to_string();
+        assert_eq!(state.update(Event::Connect(headset.clone())).units(), 1);
+        assert_eq!(state.update(Event::Connect(headset.clone())).units(), 0);
+        // Once it has answered, the row is the device's verb again.
+        let _ = state.update(Event::Settled {
+            device: headset.clone(),
+            result: Err("br-connection-page-timeout".into()),
+        });
+        assert_eq!(state.update(Event::Connect(headset)).units(), 1);
+    }
+
+    #[test]
+    fn a_call_with_nothing_left_to_do_succeeded() {
+        let refused = |reason: &str| -> anyhow::Result<()> {
+            Err(anyhow::anyhow!("org.bluez.Error.{reason}").context("Connect on /dev"))
+        };
+        assert!(settled(refused("AlreadyConnected"), "AlreadyConnected").is_ok());
+        assert!(settled(refused("Failed"), "AlreadyConnected").is_err());
+        assert!(settled(Ok(()), "AlreadyConnected").is_ok());
     }
 
     #[tokio::test]
@@ -2159,10 +2378,10 @@ mod regression_tests {
         assert_eq!(state.update(Event::Closed).units(), 0);
 
         let _ = state.update(Event::SetDiscovering(true));
-        assert!(state.scanning);
+        assert_ne!(state.scan, Scan::Off);
         let _ = state.update(Event::Started(Ok(())));
         assert_eq!(state.update(Event::Closed).units(), 1);
-        assert!(!state.scanning);
+        assert_eq!(state.scan, Scan::Off);
         assert_eq!(state.update(Event::Closed).units(), 0);
     }
 
@@ -2179,7 +2398,7 @@ mod regression_tests {
             }),
             devices: Vec::new(),
         })));
-        assert!(!state.scanning);
+        assert_eq!(state.scan, Scan::Off);
         assert_eq!(state.update(Event::Closed).units(), 0);
     }
 
@@ -2194,7 +2413,7 @@ mod regression_tests {
         // A scan the popup is still showing is left alone.
         let _ = state.update(Event::SetDiscovering(true));
         assert_eq!(state.update(Event::Started(Ok(()))).units(), 0);
-        assert!(state.scanning);
+        assert_ne!(state.scan, Scan::Off);
     }
 
     #[tokio::test]

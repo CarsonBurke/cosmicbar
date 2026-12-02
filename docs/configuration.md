@@ -43,6 +43,15 @@ A region places a module by name (`cpu`), a group (`group:status`), an
 extension (`extension:mlq`) or the overflow cell (`overflow`). Placing a module
 is what starts its subscription; leaving it out costs nothing.
 
+The center splits in two at an island boundary: the one nearest the middle of
+the islands `center` places, counted from the config (with an odd count, the
+middle island goes right). The gap there sits on the bar's center line, the
+islands before it grow leftward and the ones after it rightward, so one side
+changing width, or a module on it appearing or folding, doesn't move the
+other. That holds while each side fits between its edge region and the center
+line; a side wider than that pushes both sides over, together, into the free
+space. A center of a single island is centered whole.
+
 ## Programs
 
 Some buttons hand off to other programs. `nmtui`, `bluetoothctl`, the upgrade

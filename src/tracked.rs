@@ -311,9 +311,12 @@ mod tests {
             [
                 left,
                 button(50.0, parent, ModuleId::Date),
+                cosmic::widget::Row::new().into(),
                 button(50.0, parent, ModuleId::Power),
             ],
             24.0,
+            1.0,
+            false,
         );
         let mut tree = Tree::new(&content);
         let renderer = Renderer::new(cosmic::iced::Font::DEFAULT, cosmic::iced::Pixels(16.0));

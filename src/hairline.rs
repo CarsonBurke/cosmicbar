@@ -38,7 +38,7 @@ pub fn width(scale: f32) -> f32 {
 }
 
 /// A scale the compositor has not told us yet, or nonsense, draws as 1.
-fn sane(scale: f32) -> f32 {
+pub fn sane(scale: f32) -> f32 {
     match scale.is_finite() && scale > 0.0 {
         true => scale,
         false => 1.0,
@@ -46,7 +46,7 @@ fn sane(scale: f32) -> f32 {
 }
 
 /// `at` moved to the nearest physical pixel boundary, in logical pixels.
-fn snap(at: f32, scale: f32) -> f32 {
+pub fn snap(at: f32, scale: f32) -> f32 {
     (at * scale).round() / scale
 }
 

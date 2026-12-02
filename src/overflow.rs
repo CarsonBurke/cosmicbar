@@ -90,11 +90,12 @@ pub fn priority(config: &Config, id: ModuleId) -> u8 {
         })
 }
 
-/// One cell the bar would draw, in bar order: left to right, region by region.
+/// One cell the bar would draw, in bar order: left to right, part by part.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Slot {
-    /// 0, 1 or 2: left, center, right.
-    pub region: u8,
+    /// Which of [`crate::regions`]' parts it is drawn in: 0 the left region,
+    /// 1 and 2 the center's start and end halves, 3 the right region.
+    pub part: u8,
     pub id: ModuleId,
     pub island: Island,
     pub priority: u8,
@@ -148,42 +149,42 @@ fn required(
 }
 
 /// Width of the cells `shown` keeps, laid out the way the bar lays them out:
-/// islands spaced apart, the cells of one island split by a hairline, and the
-/// non-empty regions by their own gap.
+/// islands spaced apart, the cells of one island split by a hairline, the
+/// center's two halves an island gap apart, and the non-empty regions by their
+/// own gap. No island spans the center's halves: each half opens its own.
 fn width(slots: &[Slot], widths: &[f32], spacing: Spacing, shown: impl Fn(usize) -> bool) -> f32 {
-    let mut total = 0.0;
-    let mut regions = 0usize;
-    for region in 0..3 {
-        let mut width = 0.0;
-        let mut any = false;
+    let parts: [Option<f32>; 4] = std::array::from_fn(|part| {
+        let mut width = None;
         let mut open = None;
         let mut last = None;
         for (index, slot) in slots.iter().enumerate() {
-            if slot.region != region || !shown(index) {
+            if usize::from(slot.part) != part || !shown(index) {
                 continue;
             }
             let joins =
                 slot.after.is_some_and(|after| last == Some(after)) || slot.island.joins(open);
             last = Some(slot.id);
-            if any {
-                width += if joins {
-                    spacing.hairline
-                } else {
-                    spacing.island
-                };
-            }
+            let gap = match joins {
+                true => spacing.hairline,
+                false => spacing.island,
+            };
             if !joins {
                 open = Some(slot.island.opened());
             }
-            width += widths[index];
-            any = true;
+            width = Some(width.map_or(0.0, |width| width + gap) + widths[index]);
         }
-        if any {
-            total += width;
-            regions += 1;
-        }
-    }
-    total + spacing.region * regions.saturating_sub(1) as f32
+        width
+    });
+    let [left, start, end, right] = parts;
+    let center = match (start, end) {
+        (Some(start), Some(end)) => Some(start + spacing.island + end),
+        (start, end) => start.or(end),
+    };
+    let regions = [left, center, right].into_iter().flatten();
+    let (count, total) = regions.fold((0usize, 0.0), |(count, total), width| {
+        (count + 1, total + width)
+    });
+    total + spacing.region * count.saturating_sub(1) as f32
 }
 
 /// The cells to fold so the bar fits `available`, given the ones folded now.
@@ -555,9 +556,9 @@ mod tests {
         region: 6.0,
     };
 
-    fn slot(region: u8, id: ModuleId, island: Island, priority: u8) -> Slot {
+    fn slot(part: u8, id: ModuleId, island: Island, priority: u8) -> Slot {
         Slot {
-            region,
+            part,
             id,
             island,
             priority,
@@ -572,11 +573,11 @@ mod tests {
         let slots = vec![
             slot(0, ModuleId::Launcher, Island::Flat, 9),
             slot(1, ModuleId::Time, Island::Start, 9),
-            slot(2, ModuleId::Overflow, Island::Start, u8::MAX),
-            slot(2, ModuleId::Mpris, Island::Flat, 2),
-            slot(2, ModuleId::Volume, Island::Start, 7),
-            slot(2, ModuleId::Tray, Island::Join, 1),
-            slot(2, ModuleId::Power, Island::Flat, 9),
+            slot(3, ModuleId::Overflow, Island::Start, u8::MAX),
+            slot(3, ModuleId::Mpris, Island::Flat, 2),
+            slot(3, ModuleId::Volume, Island::Start, 7),
+            slot(3, ModuleId::Tray, Island::Join, 1),
+            slot(3, ModuleId::Power, Island::Flat, 9),
         ];
         let widths = vec![30.0, 60.0, 24.0, 40.0, 50.0, 40.0, 30.0];
         (slots, widths)
@@ -627,6 +628,23 @@ mod tests {
     }
 
     #[test]
+    fn no_island_spans_the_center_halves() {
+        // The clock's island is configured to start the end half; with the
+        // date folded the time cell opens its own there rather than weld onto
+        // the start half's island: 30 + 6 + 30, then 6 to the right region.
+        let slots = vec![
+            slot(1, ModuleId::Cpu, Island::Start, 4),
+            slot(2, ModuleId::Date, Island::Start, 1),
+            slot(2, ModuleId::Time, Island::Join, 9),
+            slot(3, ModuleId::Power, Island::Flat, 9),
+        ];
+        let widths = [30.0, 40.0, 30.0, 20.0];
+        let rank = rank(&slots);
+        assert_eq!(required(&slots, &widths, &rank, 0, SPACING), 133.0);
+        assert_eq!(required(&slots, &widths, &rank, 1, SPACING), 92.0);
+    }
+
+    #[test]
     fn a_joined_cell_whose_island_folds_opens_its_own() {
         let slots = vec![
             slot(1, ModuleId::Network, Island::Start, 1),
@@ -645,15 +663,15 @@ mod tests {
     fn a_group_folds_as_one_and_shares_its_pill_with_the_overflow_cell() {
         let status = ModuleId::group("status");
         let slots = vec![
-            slot(2, ModuleId::Mpris, Island::Start, 2),
-            slot(2, ModuleId::Overflow, Island::Start, u8::MAX),
+            slot(3, ModuleId::Mpris, Island::Start, 2),
+            slot(3, ModuleId::Overflow, Island::Start, u8::MAX),
             // The members, each under the group's id: one in the fold order.
             Slot {
                 after: Some(ModuleId::Overflow),
-                ..slot(2, status, Island::Start, 7)
+                ..slot(3, status, Island::Start, 7)
             },
-            slot(2, status, Island::Join, 7),
-            slot(2, ModuleId::Power, Island::Start, 9),
+            slot(3, status, Island::Join, 7),
+            slot(3, ModuleId::Power, Island::Start, 9),
         ];
         let widths = [50.0, 20.0, 30.0, 40.0, 30.0];
         let rank = rank(&slots);

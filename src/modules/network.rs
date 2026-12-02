@@ -1959,14 +1959,19 @@ type Boxed = std::pin::Pin<Box<dyn Stream<Item = Message> + Send>>;
 /// Byte counters are the one source with no push interface, so they are
 /// polled — once a second, and only while the popup is on screen.
 ///
-/// Every sample is sent, even one that prints the same as the last: each is
-/// a slot of the popup's traffic chart, which moves a step left per second
-/// whatever the numbers under it say. That is one rebuild a second, for as
-/// long as someone is looking at the chart and no longer.
+/// A sample that prints the same as the last is still sent: each is a slot
+/// of the popup's traffic chart, which moves a step left per second whatever
+/// the numbers under it say. Once a whole chart's worth of samples has read
+/// the same, though, the chart is a flat line that scrolling leaves pixel for
+/// pixel as it was, and the stream holds its samples back until the reading
+/// changes. The module fills the slots that skipped with the held value, so
+/// the chart comes out the same: an idle link costs nothing a second.
 fn rate_stream(iface: &Arc<str>) -> Boxed {
     let iface = Arc::clone(iface);
     Box::pin(cosmic::iced::stream::channel(4, async move |mut sender| {
         let mut previous: Option<(Instant, u64, u64)> = None;
+        let mut last: Option<(f64, f64)> = None;
+        let mut repeats = 0usize;
         loop {
             if let Some((rx, tx)) = counters(&iface) {
                 let now = Instant::now();
@@ -1974,10 +1979,17 @@ fn rate_stream(iface: &Arc<str>) -> Boxed {
                     let seconds = now.duration_since(then).as_secs_f64().max(0.001);
                     let rx = rx.saturating_sub(rx0) as f64 / seconds;
                     let tx = tx.saturating_sub(tx0) as f64 / seconds;
-                    if sender
-                        .send(event_message(Event::Rates { rx, tx }))
-                        .await
-                        .is_err()
+                    repeats = match last == Some((rx, tx)) {
+                        true => repeats.saturating_add(1),
+                        false => 0,
+                    };
+                    last = Some((rx, tx));
+                    let flat = repeats >= RATE_SLOTS;
+                    if !flat
+                        && sender
+                            .send(event_message(Event::Rates { rx, tx }))
+                            .await
+                            .is_err()
                     {
                         return;
                     }

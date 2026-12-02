@@ -28,7 +28,7 @@ where an interface belongs, and layout tricks for anything that isn't a label.
   or DDC values is only gathered while its popup is open.
 - **Real popups.** A cell opens a surface with sliders, switches, lists and
   buttons, reachable from a keybind as well as the pointer. Things that belong
-  to another program (`walker`, `nmtui`, the upgrade, your locker) are handed
+  to another program (your launcher, `nmtui`, the upgrade, your locker) are handed
   off to it, not reimplemented.
 - **Cheap.** About 0.3% of one core and under 40 MB resident, idling on a busy
   niri desktop. The waybar setup it replaced used 2.4% on the same machine.
@@ -64,7 +64,8 @@ On Debian 13 or Ubuntu 25.04+, run `sudo contrib/debian-deps.sh` from a clone.
 ### What the modules use
 
 Icons come from **CommitMono Nerd Font Mono** (`otf-commit-mono-nerd` on
-Arch); text uses your system interface font. Everything else is optional, and
+Arch) unless `icon_font` names another Nerd Font; text uses your system
+interface font unless `font` names one. Everything else is optional, and
 a module whose source is missing hides or says so:
 
 | for | install |
@@ -73,10 +74,10 @@ a module whose source is missing hides or says so:
 | notifications | [mako](https://github.com/emersion/mako) |
 | calendar agenda | Evolution Data Server 3.56+, accounts set up in GNOME Calendar |
 | external monitor brightness | `ddcutil` |
-| updates | `checkupdates` (pacman-contrib), optionally an AUR helper |
-| launcher | [walker](https://github.com/abenz1267/walker) |
+| updates | pacman with `checkupdates` (pacman-contrib), optionally an AUR helper |
+| launcher | an application launcher: walker, fuzzel, anyrun, rofi, wofi or tofi, or the one `launcher` names |
 | GPU | the NVIDIA driver's NVML, or amdgpu |
-| TUI buttons | a terminal, `kitty` unless `terminal` says otherwise |
+| TUI buttons | a terminal: `$TERMINAL`, `xdg-terminal-exec` or a common one, or the one `terminal` names |
 
 ## Run
 
@@ -122,7 +123,7 @@ important cells fold into a `⋯` cell rather than overlapping.
 
 | module | cell | popup |
 | --- | --- | --- |
-| `launcher` | distro badge | quick-launch card, opens `walker` |
+| `launcher` | your distribution's logo | quick-launch card, opens your launcher |
 | `workspaces` | per-output capsules of window icons | window list with type-to-filter |
 | `taskbar` | this output's windows (opt-in) | window list |
 | `cpu` | usage sparkline, percent, temperature | per-core load, 3-minute chart, processes |
@@ -141,6 +142,15 @@ important cells fold into a `⋯` cell rather than overlapping.
 | `idle_inhibitor` | stay-awake toggle | |
 | `battery` | charge and time left | peripherals too |
 | `power` | power glyph | lock, log out, suspend, hibernate, reboot, off |
+
+The programs buttons hand off to are found on `PATH`, and the clock is
+24-hour; both are keys like the layout:
+
+```toml
+terminal = "foot"
+launcher = "fuzzel"
+time_format = "%I:%M %p"
+```
 
 [docs/configuration.md](docs/configuration.md) is the full reference.
 

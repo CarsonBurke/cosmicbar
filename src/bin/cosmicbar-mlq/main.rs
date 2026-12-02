@@ -4,8 +4,10 @@
 //! and stdin never waits for either. Only the main thread owns drawing state and
 //! stdout, so an older frame cannot race a newer one onto the bar.
 //!
-//! It speaks protocol 2: cancel is a button the bar confirms inline, so a press
-//! that reaches this program is already a decision. Per-job cpu and VRAM come
+//! It asks for protocol 3: cancel is a button the bar confirms inline, so a
+//! press that reaches this program is already a decision, and a run with a time
+//! limit draws a line under the cell that the bar advances by itself. Against
+//! a bar that answers 2 it leaves the line out. Per-job cpu and VRAM come
 //! from [`usage`], which runs only while the popup is open with a job running.
 
 mod usage;
@@ -217,6 +219,24 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// A job's time limit, when it has one.
+fn time_limit(job: &Value) -> Option<i64> {
+    millis(&job["timeLimitMs"]).filter(|limit| *limit > 0)
+}
+
+/// Whether most of a run's time limit is spent.
+fn near_limit(elapsed: i64, limit: i64) -> bool {
+    elapsed as f64 / limit as f64 >= LIMIT_WARNING
+}
+
+/// A run's meter turns peach once it is [`near_limit`].
+fn limit_color(elapsed: i64, limit: i64) -> &'static str {
+    match near_limit(elapsed, limit) {
+        true => "peach",
+        false => "green",
+    }
+}
+
 /// Epoch milliseconds, which mlqd sends as integers but JSON allows as floats.
 fn millis(value: &Value) -> Option<i64> {
     value
@@ -389,6 +409,9 @@ struct Extension {
     pressed: Option<(String, Instant)>,
     /// What each running job is using, while the popup is open.
     usage: HashMap<i64, usage::Usage>,
+    /// The protocol the bar answered the hello with; 2 until it has, because
+    /// frames go out before the answer arrives and must not be refused.
+    protocol: Option<u32>,
     last: String,
 }
 
@@ -488,7 +511,11 @@ impl Extension {
                 text.push_str(&format!(" +{others}"));
             }
             text.push_str(&format!(" · {}", duration(self.elapsed_ms(job, now))));
-            json!({"glyph": ICON, "text": text, "color": if self.connected { "green" } else { "muted" }})
+            let mut cell = json!({"glyph": ICON, "text": text, "color": if self.connected { "green" } else { "muted" }});
+            if let Some(progress) = self.cell_progress(job, now) {
+                cell["progress"] = progress;
+            }
+            cell
         } else if lost > 0 {
             // The same words as the popup's header, loudest first: a lost run
             // wants `mlq recover`, a held one only waits to be released.
@@ -504,6 +531,24 @@ impl Extension {
         } else {
             Value::Null
         }
+    }
+
+    /// The headline run against its time limit, as a span the bar advances on
+    /// its own clock: no frame is needed for the line to move. It is the
+    /// bar's accent until the run nears its limit, then peach; the green of a
+    /// healthy run is already the cell's text.
+    fn cell_progress(&self, job: &Value, now: i64) -> Option<Value> {
+        if self.protocol.unwrap_or(2) < 3 || job["state"].as_str() == Some("starting") {
+            return None;
+        }
+        let limit = time_limit(job)?;
+        let elapsed = self.elapsed_ms(job, now);
+        let start = now - elapsed;
+        let mut progress = json!({"start": start, "end": start.saturating_add(limit)});
+        if near_limit(elapsed, limit) {
+            progress["color"] = json!("peach");
+        }
+        Some(progress)
     }
 
     /// What the queue is doing, and the verb for all of it.
@@ -563,7 +608,7 @@ impl Extension {
 
     fn running_row(&self, job: &Value, now: i64) -> Value {
         let elapsed = self.elapsed_ms(job, now);
-        let limit = millis(&job["timeLimitMs"]).filter(|limit| *limit > 0);
+        let limit = time_limit(job);
         let mut detail = match (job["state"].as_str(), limit) {
             (Some("starting"), _) => "starting".to_owned(),
             (_, Some(limit)) => format!("{} of {}", duration(elapsed), duration(limit)),
@@ -585,10 +630,9 @@ impl Extension {
             }
         }
         let progress = limit.map(|limit| {
-            let share = elapsed as f64 / limit as f64;
             json!({
-                "value": share.min(1.0),
-                "color": if share >= LIMIT_WARNING { "peach" } else { "green" },
+                "value": (elapsed as f64 / limit as f64).min(1.0),
+                "color": limit_color(elapsed, limit),
             })
         });
         row(
@@ -750,10 +794,10 @@ impl Extension {
     fn emit(&mut self, stdout: &mut impl Write) -> io::Result<()> {
         // `last` is empty only before the first frame.
         if self.last.is_empty() {
-            // Protocol 2 before any frame: the bar reads this program's cancel
-            // confirmations only once it has said so. The bar's answer needs
-            // no reading; this program ships with the bar it speaks to.
-            stdout.write_all(b"{\"hello\":{\"protocol\":2}}\n")?;
+            // Before any frame: the bar reads this program's cancel
+            // confirmations only once it has said so. Its answer, read by
+            // `commands`, says whether the cell's progress line may be sent.
+            stdout.write_all(b"{\"hello\":{\"protocol\":3}}\n")?;
         }
         let frame = self.frame().to_string();
         if frame != self.last {
@@ -766,7 +810,7 @@ impl Extension {
     }
 
     /// When the next frame is due on its own: an elapsed time about to change
-    /// its last digit.
+    /// its last digit, or a run whose meter is about to turn peach.
     fn cadence(&self) -> Option<Duration> {
         self.status.as_ref().and_then(|status| {
             let now = now_ms();
@@ -774,11 +818,28 @@ impl Extension {
                 let step = if elapsed < 60_000 { 1000 } else { 60_000 };
                 step - elapsed % step
             };
+            // The meters on screen: every run's with the popup open, else only
+            // the line under the cell, which names the longest run.
+            let until_warning = |job: &Value| {
+                let limit = time_limit(job)?;
+                let warning = (limit as f64 * LIMIT_WARNING).ceil() as i64;
+                Some(warning - self.elapsed_ms(job, now)).filter(|wait| *wait > 0)
+            };
             let elapsed = running(status).map(|job| self.elapsed_ms(job, now));
             let wait = if self.popup_open {
-                elapsed.map(until_change).min()?
+                let digits = elapsed.map(until_change).min()?;
+                running(status)
+                    .filter_map(until_warning)
+                    .fold(digits, i64::min)
             } else {
-                until_change(elapsed.max()?)
+                // The cell keeps the first of equals; so does `min_by_key`.
+                let headline = running(status)
+                    .min_by_key(|job| std::cmp::Reverse(self.elapsed_ms(job, now)))?;
+                let digits = until_change(self.elapsed_ms(headline, now));
+                match self.protocol.unwrap_or(2) >= 3 {
+                    true => until_warning(headline).map_or(digits, |wait| wait.min(digits)),
+                    false => digits,
+                }
             };
             Some(Duration::from_millis(wait.max(MIN_TICK_MS) as u64))
         })
@@ -796,6 +857,8 @@ impl Extension {
 }
 
 enum Event {
+    /// The bar's answer to the hello: the protocol it reads.
+    Hello(u32),
     Status(Value),
     Disconnected,
     Popup(bool),
@@ -843,6 +906,18 @@ async fn subscription(events: Sender<Event>) {
     }
 }
 
+/// What one line from the bar says.
+fn command(message: &Value) -> impl Iterator<Item = Event> {
+    let hello = message["hello"]["protocol"]
+        .as_u64()
+        .map(|protocol| Event::Hello(u32::try_from(protocol).unwrap_or(u32::MAX)));
+    let popup = message["popup"].as_bool().map(Event::Popup);
+    let press = message["action"]
+        .as_str()
+        .map(|action| Event::Press(action.to_owned()));
+    hello.into_iter().chain(popup).chain(press)
+}
+
 fn commands(events: Sender<Event>) {
     for line in io::stdin().lock().lines() {
         let line = match line {
@@ -862,15 +937,10 @@ fn commands(events: Sender<Event>) {
                 continue;
             }
         };
-        if let Some(popup) = message.get("popup").and_then(Value::as_bool)
-            && events.send(Event::Popup(popup)).is_err()
-        {
-            return;
-        }
-        if let Some(action) = message.get("action").and_then(Value::as_str)
-            && events.send(Event::Press(action.to_owned())).is_err()
-        {
-            return;
+        for event in command(&message) {
+            if events.send(event).is_err() {
+                return;
+            }
         }
     }
     // EOF must stop even a blocked socket read, slow mutation, or stdout write.
@@ -936,6 +1006,7 @@ async fn main() -> Result<()> {
                 extension.connected = true;
                 extension.error = None;
             }
+            Event::Hello(protocol) => extension.protocol = Some(protocol),
             Event::Disconnected => extension.connected = false,
             Event::Popup(open) => extension.popup_open = open,
             Event::Usage(usage) => {
@@ -1254,6 +1325,75 @@ mod tests {
     }
 
     #[test]
+    fn the_cell_line_spans_the_limit_once_the_bar_reads_protocol_3() {
+        let now = now_ms();
+        let status = json!({"jobs": [
+            {"id": 1, "name": "train", "state": "running", "timeLimitMs": 360_000},
+        ]});
+        let mut extension = Extension::default();
+        extension.started.insert(1, now - 26_000);
+        // Before the bar's answer, and against a protocol 2 bar, no line.
+        assert!(extension.cell(&status, now).get("progress").is_none());
+        extension.protocol = Some(2);
+        assert!(extension.cell(&status, now).get("progress").is_none());
+
+        extension.protocol = Some(3);
+        let progress = &extension.cell(&status, now)["progress"];
+        assert_eq!(progress["start"], now - 26_000);
+        assert_eq!(progress["end"], now - 26_000 + 360_000);
+        // A healthy run is the plain line; one near its limit is tinted.
+        assert!(progress.get("color").is_none());
+        extension.started.insert(1, now - 300_000);
+        assert_eq!(extension.cell(&status, now)["progress"]["color"], "peach");
+        // Unlimited runs and runs still starting have nothing to measure.
+        let unlimited = json!({"jobs": [{"id": 1, "name": "train", "state": "running"}]});
+        assert!(extension.cell(&unlimited, now).get("progress").is_none());
+        let starting = json!({"jobs": [
+            {"id": 1, "name": "train", "state": "starting", "timeLimitMs": 360_000},
+        ]});
+        assert!(extension.cell(&starting, now).get("progress").is_none());
+    }
+
+    #[test]
+    fn the_next_frame_is_due_when_the_cell_line_turns_peach() {
+        let now = now_ms();
+        let mut extension = Extension {
+            status: Some(json!({"jobs": [
+                {"id": 1, "name": "train", "state": "running", "timeLimitMs": 1_000_000},
+            ]})),
+            protocol: Some(3),
+            ..Extension::default()
+        };
+        // 790 s in: the minute digit changes in 50 s, the colour in 10 s.
+        extension.started.insert(1, now - 790_000);
+        let wait = extension.cadence().unwrap();
+        assert!(
+            wait <= Duration::from_secs(10) && wait > Duration::from_secs(9),
+            "{wait:?}"
+        );
+        // A protocol 2 bar has no line to recolour.
+        extension.protocol = Some(2);
+        assert!(extension.cadence().unwrap() > Duration::from_secs(40));
+    }
+
+    #[test]
+    fn the_bars_lines_become_events() {
+        let events = |line: &str| command(&serde_json::from_str(line).unwrap()).collect::<Vec<_>>();
+        assert!(matches!(
+            events(r#"{"hello":{"protocol":3}}"#)[..],
+            [Event::Hello(3)]
+        ));
+        assert!(matches!(
+            events(r#"{"popup":true}"#)[..],
+            [Event::Popup(true)]
+        ));
+        assert!(
+            matches!(&events(r#"{"action":"cancel:4"}"#)[..], [Event::Press(id)] if id == "cancel:4")
+        );
+        assert!(events(r#"{"slider":{"id":"x","value":1}}"#).is_empty());
+    }
+
+    #[test]
     fn running_rows_and_the_header_show_what_jobs_use() {
         let now = now_ms();
         let status = json!({
@@ -1321,7 +1461,7 @@ mod tests {
         extension.emit(&mut out).unwrap();
         let out = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines[0], r#"{"hello":{"protocol":2}}"#);
+        assert_eq!(lines[0], r#"{"hello":{"protocol":3}}"#);
         assert_eq!(lines.len(), 3, "{out}");
         assert!(lines[1..].iter().all(|line| !line.contains("hello")));
     }

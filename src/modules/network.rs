@@ -23,6 +23,7 @@
 //! second, and only while this module's popup is on screen, because the
 //! sampler lives in a subscription that only exists then.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,14 +32,16 @@ use anyhow::Context as _;
 use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::futures::{SinkExt, Stream, StreamExt, channel::mpsc::Sender};
-use cosmic::iced::{Length, Subscription};
+use cosmic::iced::Subscription;
 use cosmic::widget;
 use zbus::message::{Message as BusMessage, Type as MessageType};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream, Proxy};
 
 use crate::bar::Message;
+use crate::history::{History, Step};
 use crate::modules::{Ctx, ModuleEvent};
+use crate::plot::{self, Plot};
 use crate::popup::{self, Card, Chip, Outcome};
 use crate::theme::{Island, Palette};
 
@@ -66,6 +69,10 @@ const ACTIVE_ACTIVATING: u32 = 1;
 const ACTIVE_ACTIVATED: u32 = 2;
 const ACTIVE_DEACTIVATING: u32 = 3;
 const ACTIVE_DEACTIVATED: u32 = 4;
+/// What a row says once its join or its disconnect worked. The second also
+/// tells a disconnect in flight apart from a join.
+const CONNECTED: &str = "connected";
+const DISCONNECTED: &str = "disconnected";
 /// How long a join may stay "connecting…" in its row before the row gives up
 /// on it. NetworkManager's own timeouts (association, DHCP) are well inside
 /// this, so reaching it means the answer got lost, not that NM is still busy.
@@ -75,7 +82,14 @@ const ACTIVATION_LIMIT: Duration = Duration::from_secs(90);
 const CONNECTIVITY_UNKNOWN: u32 = 0;
 const CONNECTIVITY_FULL: u32 = 4;
 /// NMDeviceType.
+const DEVICE_ETHERNET: u32 = 1;
 const DEVICE_WIFI: u32 = 2;
+/// NMDeviceState: an ethernet device sits here while no cable is plugged in.
+const DEVICE_UNAVAILABLE: u32 = 20;
+/// NMActivationStateFlags: the connection was brought up by something other
+/// than NetworkManager (tailscaled's tun, a docker bridge), which only
+/// mirrors it. Taking it down from here would fight its real owner.
+const ACTIVATION_EXTERNAL: u32 = 0x80;
 /// NMState: NM_STATE_CONNECTING.
 const STATE_CONNECTING: u32 = 40;
 
@@ -95,16 +109,26 @@ const ICON_LOCK: &str = "\u{f033e}";
 const ICON_DOWN: &str = "\u{f01da}";
 const ICON_UP: &str = "\u{f0552}";
 const ICON_SCAN: &str = "\u{f0450}";
-const ICON_TERMINAL: &str = "\u{f018d}";
+/// md-shield_lock: a tunnel, whatever carries it.
+const ICON_TUNNEL: &str = "\u{f099d}";
+/// md-check: on this network, though not the one the hero shows.
+const ICON_CHECK: &str = "\u{f012c}";
+/// md-chevron_down / md-chevron_up: what a fold will do when pressed.
+const ICON_UNFOLD: &str = "\u{f0140}";
+const ICON_FOLD: &str = "\u{f0143}";
 
-/// Longest connection name rendered in the bar.
-const NAME_LIMIT: usize = 18;
 /// Longest SSID rendered in a popup row.
 const SSID_LIMIT: usize = 22;
-/// Rows per popup list before it is cut off. The bar clips a popup at 720px,
-/// so both lists stay short enough for the whole card to be visible.
-const AP_LIMIT: usize = 6;
-const PROFILE_LIMIT: usize = 6;
+/// Networks listed before the rest fold away. The tail of a scan is the
+/// neighbours' weakest networks; six keeps every network worth joining in view
+/// and the card short enough that its header and the connection stay put.
+const NETWORK_LIMIT: usize = 6;
+/// Samples in the traffic chart: its last minute.
+const RATE_SLOTS: usize = 60;
+const CHART_HEIGHT: f32 = 34.0;
+/// The chart's floor for its top edge. An idle link's few hundred bytes of
+/// chatter would otherwise fill the chart, as if it were saturated.
+const CHART_FLOOR: f32 = 16_000.0;
 /// Signal bursts are coalesced for this long: one wifi scan retunes the
 /// strength of every visible access point.
 const COALESCE: Duration = Duration::from_millis(180);
@@ -165,6 +189,14 @@ pub enum Event {
         /// The popup row it was pressed in, where its answer goes.
         row: Row,
     },
+    /// Join a network nothing is saved for. Only offered for an open one: a
+    /// secured network needs a passphrase, and the bar has no secret agent
+    /// to ask for it.
+    Join {
+        device: String,
+        ap: String,
+        ssid: String,
+    },
     Deactivate {
         active: String,
         /// The saved profile behind it: the row the answer belongs in, which
@@ -185,6 +217,11 @@ pub enum Event {
         attempt: u64,
         result: Result<(), String>,
     },
+    /// Show or hide the connection's technical details.
+    Details,
+    /// Show or hide the networks past the list's limit and the saved
+    /// profiles with nothing to come up on.
+    More,
     /// The popup opened.
     Opened,
     /// The popup closed.
@@ -197,6 +234,21 @@ pub struct State {
     available: bool,
     /// Last sampled rx/tx rate of the primary device, in bytes per second.
     rates: Option<(f64, f64)>,
+    /// The samples behind `rates`, one per [`RATE_INTERVAL`], for the
+    /// popup's traffic chart. Only the popup samples, so these only cover
+    /// the time it has been open: they start over on each opening rather
+    /// than bridging the gap with a line across time nobody measured.
+    rx: History,
+    tx: History,
+    /// When the last sample arrived, so a sample the sampler skipped (a
+    /// counter that could not be read) still costs the chart its slot.
+    sampled: Option<Instant>,
+    chart: Plot,
+    /// The connection's technical details are shown. Popup-local, so every
+    /// opening starts with the summary.
+    details: bool,
+    /// The list's overflow and the out-of-reach saved profiles are shown.
+    more: bool,
     /// The last join or disconnect started from a popup row, and how far it
     /// has got. Shown in that row; see [`Attempt`].
     attempt: Option<Attempt>,
@@ -215,10 +267,11 @@ struct Attempt {
     /// dropped instead of landing on the newer row.
     id: u64,
     row: Row,
-    /// The saved profile it acts on. Every row showing that profile (its saved
-    /// row, and the nearby network it joins) is inert while this is pending:
-    /// a second press on either would be the same request again.
-    profile: String,
+    /// The saved profile it acts on, if there is one yet. Every row showing
+    /// that profile (its saved row, and the nearby network it joins) is inert
+    /// while this is pending: a second press on either would be the same
+    /// request again.
+    profile: Option<String>,
     /// What the row says once it worked.
     done: &'static str,
     outcome: Outcome,
@@ -231,7 +284,7 @@ struct Attempt {
 }
 
 /// The popup row a connection change belongs to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Row<S = String> {
     /// A saved profile, by object path.
     Saved(S),
@@ -260,6 +313,10 @@ pub struct Snapshot {
     /// The wifi device, when the machine has one. Known even when the primary
     /// connection is wired, because the popup still lists access points.
     wifi: Option<Device>,
+    /// An ethernet device has a cable in. Without one, the wired profiles have
+    /// nothing to come up on, and the popup folds them away with the other
+    /// saved profiles that are out of reach.
+    cabled: bool,
     primary: Option<Active>,
     /// Active connections that are not the primary one: VPNs, tunnels.
     secondary: Vec<Active>,
@@ -310,6 +367,8 @@ struct Device {
     path: String,
     iface: String,
     kind: u32,
+    /// NMDeviceState.
+    state: u32,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -320,6 +379,8 @@ struct Active {
     id: String,
     kind: String,
     state: u32,
+    /// Brought up outside NetworkManager; see [`ACTIVATION_EXTERNAL`].
+    external: bool,
     device: Device,
     ap: Option<ApLink>,
     /// Wifi link rate, in kb/s.
@@ -405,6 +466,14 @@ impl State {
     pub fn update(&mut self, event: Event) -> Task<Message> {
         match event {
             Event::Snapshot(snapshot) => {
+                // The sampler follows the primary interface; a chart that
+                // carried on across the switch would draw two links as one.
+                let iface = |snapshot: &Snapshot| snapshot.subscription_keys().0.to_owned();
+                if self.snapshot.as_deref().map(iface).as_deref()
+                    != Some(snapshot.subscription_keys().0)
+                {
+                    self.reset_traffic();
+                }
                 self.snapshot = Some(snapshot);
                 self.available = true;
                 Task::none()
@@ -416,7 +485,23 @@ impl State {
                 Task::none()
             }
             Event::Rates { rx, tx } => {
+                let now = Instant::now();
+                let missed = self.sampled.replace(now).map_or(0, |then| {
+                    let slots = now.duration_since(then).as_secs_f64() / RATE_INTERVAL.as_secs_f64();
+                    (slots.round() as usize).saturating_sub(1).min(RATE_SLOTS)
+                });
                 self.rates = Some((rx, tx));
+                self.rx.record(Step::Next { missed }, rx as f32);
+                self.tx.record(Step::Next { missed }, tx as f32);
+                self.chart.invalidate();
+                Task::none()
+            }
+            Event::Details => {
+                self.details = !self.details;
+                Task::none()
+            }
+            Event::More => {
+                self.more = !self.more;
                 Task::none()
             }
             // The popup stays up: the row says "connecting…" and then how it
@@ -428,14 +513,20 @@ impl State {
                 specific,
                 row,
             } => {
-                let target = profile.clone();
-                self.start(row, target, "connecting…", "connected", async move {
+                let target = Some(profile.clone());
+                self.start(row, target, "connecting…", CONNECTED, async move {
                     activate(profile, device, specific).await
+                })
+            }
+            Event::Join { device, ap, ssid } => {
+                self.start(Row::Nearby(ssid), None, "connecting…", CONNECTED, async move {
+                    add_and_activate(device, ap).await
                 })
             }
             Event::Deactivate { active, profile } => {
                 let row = Row::Saved(profile.clone());
-                self.start(row, profile, "disconnecting…", "disconnected", async move {
+                let target = Some(profile);
+                self.start(row, target, "disconnecting…", DISCONNECTED, async move {
                     deactivate(active).await
                 })
             }
@@ -460,6 +551,12 @@ impl State {
                 Task::none()
             }
             Event::Closed => {
+                self.details = false;
+                self.more = false;
+                // A scan that failed an hour ago is not news on the next
+                // opening; a failed join is, and keeps its row below.
+                self.error = None;
+                self.reset_traffic();
                 // A call still out keeps its row, so a failure that lands
                 // while the popup is shut is there on the next opening.
                 match self.attempt.as_mut() {
@@ -494,11 +591,21 @@ impl State {
         }
     }
 
+    /// Drop the traffic chart's samples: the popup closed, or the link they
+    /// measured is no longer the one being sampled.
+    fn reset_traffic(&mut self) {
+        self.rates = None;
+        self.rx = History::default();
+        self.tx = History::default();
+        self.sampled = None;
+        self.chart.invalidate();
+    }
+
     /// Start a connection change from `row`, pending until `call` answers.
     fn start(
         &mut self,
         row: Row,
-        profile: String,
+        profile: Option<String>,
         pending: &'static str,
         done: &'static str,
         call: impl Future<Output = anyhow::Result<()>> + Send + 'static,
@@ -523,11 +630,19 @@ impl State {
         })
     }
 
-    /// The outcome line for `row`, if the attempt is its.
-    fn outcome<'a>(&'a self, row: Row<&str>, ctx: &Ctx) -> Option<Element<'a, Message>> {
+    /// The attempt started from any of `rows`. A network is drawn as more
+    /// than one kind of row over a join's life - pressed in the list, then
+    /// the hero once up, then the list again once it is left - and its
+    /// answer has to follow it to wherever it is drawn now.
+    fn attempt_from(&self, rows: &[Row<&str>]) -> Option<&Attempt> {
         self.attempt
             .as_ref()
-            .filter(|attempt| attempt.row.as_deref() == row)
+            .filter(|attempt| rows.contains(&attempt.row.as_deref()))
+    }
+
+    /// The outcome line for a row drawn as any of `rows`.
+    fn outcome<'a>(&'a self, rows: &[Row<&str>], ctx: &Ctx) -> Option<Element<'a, Message>> {
+        self.attempt_from(rows)
             .map(|attempt| attempt.outcome.view(ctx).into())
     }
 
@@ -543,8 +658,9 @@ impl State {
         ))
     }
 
-    /// The rate sampler and the connection state already push a redraw when
-    /// they change, so the bar never needs a per-second tick for this module.
+    /// The rate sampler pushes its own redraw once a second while the popup
+    /// is open, and the connection state pushes one when it changes, so the
+    /// bar never needs a per-second tick for this module.
     pub fn fast_tick(&self, _open: bool) -> bool {
         false
     }
@@ -590,268 +706,677 @@ impl State {
         })
     }
 
+    /// A Wi-Fi menu, in the order a glance asks its questions: is the radio
+    /// on and which network is it on (the header), is that connection healthy
+    /// and busy (the hero, with its live traffic), and what else could it join
+    /// (one list of networks, best first, each row joining on a press).
+    /// Tunnels and wired links get a switch each. What needs neither a glance
+    /// nor a press - addresses, a long scan's weakest tail, profiles with
+    /// nothing to come up on - is folded away until asked for.
     pub fn popup(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         let snapshot = self.snapshot.as_ref().filter(|_| self.available)?;
-        let palette = ctx.palette;
-
-        let mut actions = Vec::new();
-        if snapshot.wifi.is_some() {
-            if snapshot.wireless_enabled {
-                actions.push(popup::icon_chip(
-                    ICON_SCAN,
-                    Chip::Plain,
-                    ctx,
-                    Some(event_message(Event::Rescan)),
-                ));
-            }
-            actions.push(popup::chip(
-                if snapshot.wireless_enabled {
-                    "wifi off"
-                } else {
-                    "wifi on"
-                },
-                Chip::Plain,
-                ctx,
-                Some(event_message(Event::SetWireless(
-                    !snapshot.wireless_enabled,
-                ))),
-            ));
-        }
-        actions.push(popup::icon_chip(
-            ICON_TERMINAL,
-            Chip::Plain,
-            ctx,
-            Some(event_message(Event::Nmtui(ctx.terminal.clone()))),
-        ));
-
-        // The bar cell is the glyph alone, so the popup is where the network's
-        // name is spelled out.
-        let (glyph, _, color) = snapshot.headline(&palette);
-        let mut card = Card::new().block(popup::split(
-            crate::theme::label(
-                glyph,
-                snapshot.name(),
-                ctx.font_size,
-                cosmic::theme::Text::Color(color),
-            ),
-            actions,
-        ));
-
-        let mut connection = popup::column().push(
-            popup::detail_row("state", state_name(snapshot.state, snapshot.connectivity), ctx),
-        );
-        if let Some(active) = &snapshot.primary {
-            if !active.device.iface.is_empty() {
-                connection = connection.push(
-                    popup::detail_row("interface", active.device.iface.clone(), ctx),
-                );
-            }
-            if !active.ip4.addresses.is_empty() {
-                connection = connection.push(
-                    popup::detail_row("ipv4", active.ip4.addresses.join(", "), ctx),
-                );
-            }
-            if let Some(gateway) = &active.ip4.gateway {
-                connection = connection.push(popup::detail_row("gateway", gateway.clone(), ctx));
-            }
-            if !active.ip4.dns.is_empty() {
-                connection = connection.push(
-                    popup::detail_row("dns", active.ip4.dns.join(", "), ctx),
-                );
-            }
-            if let Some(ap) = &active.ap {
-                let mut signal =
-                    format!("{}% · {:.3} GHz", ap.strength, ap.frequency as f32 / 1000.0);
-                if let Some(bitrate) = active.bitrate {
-                    signal.push_str(&format!(" · {} Mb/s", bitrate / 1000));
-                }
-                connection = connection.push(popup::detail_row("signal", signal, ctx));
-            }
-            if let Some(speed) = active.speed.filter(|speed| *speed > 0) {
-                let carrier = match active.carrier {
-                    Some(false) => " · no carrier",
-                    _ => "",
-                };
-                connection = connection.push(
-                    popup::detail_row("link", format!("{speed} Mb/s{carrier}"), ctx),
-                );
-            }
-            connection = connection.push(match self.rates {
-                Some((rx, tx)) => {
-                    // Down and up are one reading, so each direction keeps its
-                    // glyph beside its own number the way a bar cell does.
-                    let muted = cosmic::theme::Text::Color(palette.muted());
-                    let rates = widget::Row::new()
-                        .push(crate::theme::label(ICON_DOWN, rate(rx), ctx.small(), muted))
-                        .push(crate::theme::label(ICON_UP, rate(tx), ctx.small(), muted))
-                        .spacing(popup::ROW_GAP)
-                        .width(Length::Fill);
-                    popup::detail_row_with("traffic", rates, ctx)
-                }
-                None => popup::detail_row("traffic", "sampling…", ctx),
-            });
-            if !snapshot.secondary.is_empty() {
-                let also = snapshot
-                    .secondary
-                    .iter()
-                    .map(|active| active.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                connection = connection.push(popup::detail_row("also up", also, ctx));
-            }
-        }
-        card = card.block(connection);
-
-        // Saved profiles, active ones first. Both lists are capped: the bar
-        // clips a popup at 720px, and a list that runs past the edge is worse
-        // than one that says how much it is hiding.
-        let profiles: Vec<&Profile> = snapshot
-            .profiles
-            .iter()
-            .filter(|profile| profile.kind != "loopback")
-            .collect();
-        if !profiles.is_empty() {
-            let mut saved = popup::column().push(popup::section("saved", ctx));
-            for &profile in profiles.iter().take(PROFILE_LIMIT) {
-                let action = match &profile.active {
-                    Some(active) => self.action(
-                        ctx,
-                        "down",
-                        Chip::Danger,
-                        &profile.path,
-                        Event::Deactivate {
-                            active: active.clone(),
-                            profile: profile.path.clone(),
-                        },
-                    ),
-                    None => self.action(
-                        ctx,
-                        "up",
-                        Chip::Plain,
-                        &profile.path,
-                        Event::Activate {
-                            profile: profile.path.clone(),
-                            // "/" lets NetworkManager pick the device.
-                            device: "/".into(),
-                            specific: "/".into(),
-                            row: Row::Saved(profile.path.clone()),
-                        },
-                    ),
-                };
-                let name = popup::item(popup::elide(&profile.id, SSID_LIMIT), ctx).class(
-                    cosmic::theme::Text::Color(if profile.active.is_some() {
-                        palette.green
-                    } else {
-                        palette.fg()
-                    }),
-                );
-                saved = saved.push(popup::split(
-                    with_outcome(name, self.outcome(Row::Saved(&profile.path), ctx)),
-                    [popup::detail(kind_name(&profile.kind), ctx).into(), action],
-                ));
-            }
-            card = card.block(more(saved, ctx, profiles.len(), PROFILE_LIMIT));
-        }
-
-        if let Some(wifi) = &snapshot.wifi {
-            let mut nearby = popup::column().push(popup::section("nearby", ctx));
-            if !snapshot.wireless_enabled {
-                nearby = nearby.push(popup::detail("radio off", ctx));
-            } else if snapshot.aps.is_empty() {
-                nearby = nearby.push(popup::detail("scanning…", ctx));
-            }
-            for ap in snapshot.aps.iter().take(AP_LIMIT) {
-                let action: Element<'_, Message> = if ap.active {
-                    popup::detail("active", ctx)
-                        .class(cosmic::theme::Text::Color(palette.green))
-                        .into()
-                } else {
-                    match &ap.profile {
-                        Some(profile) => self.action(
-                            ctx,
-                            "join",
-                            Chip::Plain,
-                            profile,
-                            Event::Activate {
-                                profile: profile.clone(),
-                                device: wifi.path.clone(),
-                                specific: ap.path.clone(),
-                                row: Row::Nearby(ap.ssid.clone()),
-                            },
-                        ),
-                        // A new SSID needs a passphrase prompt: that is nmtui's job.
-                        None => popup::icon_chip(
-                            ICON_TERMINAL,
-                            Chip::Plain,
-                            ctx,
-                            Some(event_message(Event::Nmtui(ctx.terminal.clone()))),
-                        ),
-                    }
-                };
-                let name_class = cosmic::theme::Text::Color(if ap.active {
-                    palette.green
-                } else {
-                    palette.fg()
-                });
-                // The padlock belongs to the security word, not to the row, so
-                // it travels with it as one label.
-                let security: Element<'_, Message> = if ap.security == "open" {
-                    popup::detail(ap.security, ctx).into()
-                } else {
-                    crate::theme::label(
-                        ICON_LOCK,
-                        ap.security,
-                        ctx.small(),
-                        cosmic::theme::Text::Color(palette.muted()),
-                    )
-                };
-                let name = crate::theme::label(
-                    wifi_icon(ap.strength),
-                    popup::elide(&ap.ssid, SSID_LIMIT),
-                    ctx.body(),
-                    name_class,
-                );
-                nearby = nearby.push(popup::split(
-                    with_outcome(name, self.outcome(Row::Nearby(&ap.ssid), ctx)),
-                    [
-                        popup::detail(format!("{}% · {}", ap.strength, band(ap.frequency)), ctx)
-                            .into(),
-                        security,
-                        action,
-                    ],
-                ));
-            }
-            card = card.block(more(nearby, ctx, snapshot.aps.len(), AP_LIMIT));
-        }
-
+        let lists = snapshot.lists();
         Some(
-            card.maybe(self.error.as_ref().map(|error| {
-                popup::detail(error.as_str(), ctx).class(cosmic::theme::Text::Color(palette.red))
-            }))
-            .build(),
+            Card::new()
+                .block(self.header(snapshot, ctx))
+                .maybe(self.hero(snapshot, ctx))
+                .maybe(self.networks(snapshot, &lists, ctx))
+                .maybe(self.switches("vpn", &lists.tunnels, snapshot, ctx))
+                .maybe(self.switches("wired", &lists.wired, snapshot, ctx))
+                .maybe(self.error.as_ref().map(|error| {
+                    popup::detail(error.as_str(), ctx)
+                        .class(cosmic::theme::Text::Color(ctx.palette.red))
+                }))
+                .build(),
         )
     }
 
-    /// A row's own chip for `profile`, inert while a call on that profile is
-    /// in flight: the affordance stays where it was instead of the row
+    /// The radio and the network it is on, as the control center's tile says
+    /// them, with the radio's switch. A machine without Wi-Fi has no radio to
+    /// switch, so its header names the connection instead.
+    fn header<'a>(&self, snapshot: &'a Snapshot, ctx: &Ctx) -> Element<'a, Message> {
+        let (bar, rest, _) = snapshot.bar_key();
+        // The cell's glyph, which is the Wi-Fi link's when that is the
+        // primary one and the wired link's when nothing else is up - unless
+        // it would contradict the line beside it.
+        let link = snapshot.wifi_link();
+        let glyph = match link {
+            _ if snapshot.wifi.is_some() && !snapshot.wireless_enabled => ICON_WIFI_OFF,
+            Some(link) if link.path != snapshot.primary.as_ref().map_or("", |p| p.path.as_str()) => {
+                wifi_icon(link.ap.as_ref().map_or(0, |ap| ap.strength))
+            }
+            _ => bar,
+        };
+        // NetworkManager's own TUI, for everything this menu does not do:
+        // passphrases, hidden networks, editing a profile.
+        let nmtui = popup::popout(ctx, Some(event_message(Event::Nmtui(ctx.terminal.clone()))));
+        if snapshot.wifi.is_none() {
+            let name = snapshot
+                .primary
+                .as_ref()
+                .map_or("Network", |active| active.id.as_str());
+            let state = match rest {
+                "" => "connected",
+                rest => rest,
+            };
+            return popup::switch_header(glyph, name, state, None, [nmtui], ctx).into();
+        }
+        let on = snapshot.wireless_enabled;
+        let rescan = on.then(|| {
+            popup::icon_chip(
+                ICON_SCAN,
+                Chip::Plain,
+                ctx,
+                Some(event_message(Event::Rescan)),
+            )
+        });
+        popup::switch_header(
+            glyph,
+            "Wi-Fi",
+            snapshot.wifi_state(),
+            Some((on, Some(event_message(Event::SetWireless(!on))))),
+            rescan.into_iter().chain([nmtui]),
+            ctx,
+        )
+        .into()
+    }
+
+    /// The primary connection: whether it actually reaches the internet, how
+    /// good the link is, the last minute of its traffic, and a way off it.
+    /// The addresses behind it fold away under `details`.
+    fn hero<'a>(&'a self, snapshot: &'a Snapshot, ctx: &Ctx) -> Option<Element<'a, Message>> {
+        let active = snapshot.primary.as_ref()?;
+        let palette = ctx.palette;
+        let (status, color) = match snapshot.health(active) {
+            Health::Connecting => ("connecting…", palette.peach),
+            Health::Disconnecting => ("disconnecting…", palette.peach),
+            Health::Portal => ("sign-in required", palette.yellow),
+            Health::Offline => ("no internet", palette.yellow),
+            Health::Online => ("connected", palette.green),
+        };
+
+        // The header already names a Wi-Fi link, and on a machine with no
+        // Wi-Fi it names whatever is up; only a wired link under a Wi-Fi
+        // header is still anonymous here.
+        let mut facts: Vec<Cow<'a, str>> = Vec::new();
+        if snapshot.wifi.is_some() && active.ap.is_none() {
+            facts.push(popup::elide(&active.id, SSID_LIMIT));
+        }
+        if let Some(ap) = &active.ap {
+            facts.push(format!("{}% signal", ap.strength).into());
+            facts.push(band(ap.frequency).into());
+        }
+        if let Some(rate) = link_rate(active) {
+            facts.push(rate.into());
+        }
+        // Its join was pressed in the list, its disconnect here. A success
+        // is left out: the status line above already says it, in green.
+        let rows: Vec<Row<&str>> = std::iter::once(Row::Saved(active.profile.as_str()))
+            .chain(active.ap.as_ref().map(|ap| Row::Nearby(ap.ssid.as_str())))
+            .collect();
+        let outcome = self
+            .attempt_from(&rows)
+            .filter(|attempt| !matches!(attempt.outcome, Outcome::Succeeded(_)))
+            .map(|attempt| attempt.outcome.view(ctx));
+        let summary = popup::lines()
+            .push(popup::item(status, ctx).class(cosmic::theme::Text::Color(color)))
+            .push_maybe((!facts.is_empty()).then(|| popup::detail(facts.join(" · "), ctx)))
+            .push_maybe(outcome);
+        // A connection something else brought up is that thing's to end.
+        // One still coming up can be: a join that hangs is exactly when the
+        // way out matters, so only a disconnect already out makes it inert.
+        let disconnect = (!active.external).then(|| {
+            let leaving = self.attempt_from(&rows).is_some_and(|attempt| {
+                attempt.outcome.is_pending() && attempt.done == DISCONNECTED
+            });
+            popup::chip(
+                "disconnect",
+                Chip::Plain,
+                ctx,
+                (!leaving).then(|| {
+                    event_message(Event::Deactivate {
+                        active: active.path.clone(),
+                        profile: active.profile.clone(),
+                    })
+                }),
+            )
+        });
+
+        let (down, up) = (self.rx.last(RATE_SLOTS), self.tx.last(RATE_SLOTS));
+        // Both directions on one scale, so the taller line is the busier one.
+        let top = down
+            .iter()
+            .chain(up)
+            .copied()
+            .filter(|value| !value.is_nan())
+            .fold(CHART_FLOOR, f32::max);
+        let line = |values, color, style| plot::Line {
+            values,
+            min: Some(0.0),
+            max: Some(top),
+            color,
+            style,
+        };
+        let chart = plot::chart(
+            &self.chart,
+            [
+                line(down, palette.blue, plot::Style::Area),
+                line(up, palette.mauve, plot::Style::Solid),
+            ],
+            RATE_SLOTS,
+            palette.hairline(),
+            CHART_HEIGHT,
+            Vec::new(),
+        );
+        // The legend is the reading: each direction's rate in its line's
+        // colour, held to a fixed width so the pair does not shuffle as the
+        // digits change once a second.
+        let reading = |glyph, rate: Option<f64>, color| {
+            crate::theme::label_fixed(
+                glyph,
+                rate.map_or(Cow::Borrowed("…"), |bytes| Cow::Owned(self::rate(bytes))),
+                "99.9 MB/s",
+                ctx.small(),
+                cosmic::theme::Text::Color(color),
+            )
+        };
+        let legend = widget::Row::new()
+            .push(reading(ICON_DOWN, self.rates.map(|(rx, _)| rx), palette.blue))
+            .push(reading(ICON_UP, self.rates.map(|(_, tx)| tx), palette.mauve))
+            .spacing(popup::ROW_GAP)
+            .align_y(cosmic::iced::Alignment::Center);
+        let fold = popup::glyph_chip(
+            if self.details { ICON_FOLD } else { ICON_UNFOLD },
+            "details",
+            Chip::Plain,
+            ctx,
+            Some(event_message(Event::Details)),
+        );
+
+        Some(
+            popup::column()
+                .push(popup::split(summary, disconnect))
+                .push(chart)
+                .push(popup::split(legend, [fold]))
+                .push_maybe(self.details.then(|| snapshot.details(active, ctx)))
+                .into(),
+        )
+    }
+
+    /// Every Wi-Fi network in range but the one the hero shows, best first,
+    /// and under the fold the rest of a long scan and the saved profiles
+    /// with nothing to come up on.
+    fn networks<'a>(
+        &'a self,
+        snapshot: &'a Snapshot,
+        lists: &Lists<'a>,
+        ctx: &Ctx,
+    ) -> Option<Element<'a, Message>> {
+        let wifi = snapshot.wifi.as_ref().filter(|_| snapshot.wireless_enabled);
+        if wifi.is_none() && lists.saved.is_empty() {
+            return None;
+        }
+        let mut column = popup::column();
+        let mut hidden = Vec::new();
+        if let Some(wifi) = wifi {
+            column = column.push(popup::section("networks", ctx));
+            if lists.networks.is_empty() {
+                column = column.push(popup::detail(
+                    match snapshot.aps.is_empty() {
+                        true => "scanning…",
+                        false => "no other networks",
+                    },
+                    ctx,
+                ));
+            }
+            let shown = match self.more {
+                true => usize::MAX,
+                false => NETWORK_LIMIT,
+            };
+            for &ap in lists.networks.iter().take(shown) {
+                column = column.push(self.network(ap, wifi, snapshot, ctx));
+            }
+            let over = lists.networks.len().saturating_sub(NETWORK_LIMIT);
+            if over > 0 {
+                hidden.push(format!("{over} more"));
+            }
+        }
+        if !lists.saved.is_empty() {
+            if self.more {
+                column = column.push(popup::section("saved", ctx));
+                for &profile in &lists.saved {
+                    column = column.push(self.saved(profile, ctx));
+                }
+            }
+            hidden.push(format!("{} saved", lists.saved.len()));
+        }
+        if !hidden.is_empty() {
+            let (glyph, label) = match self.more {
+                true => (ICON_FOLD, "show less".to_string()),
+                false => (ICON_UNFOLD, hidden.join(" · ")),
+            };
+            column = column.push(popup::glyph_chip(
+                glyph,
+                label,
+                Chip::Plain,
+                ctx,
+                Some(event_message(Event::More)),
+            ));
+        }
+        Some(column.into())
+    }
+
+    /// One network in range. The row is the action: a saved network joins,
+    /// an open one is saved and joined, and a secured one nothing is saved
+    /// for opens nmtui, which can ask for its passphrase.
+    fn network<'a>(
+        &'a self,
+        ap: &'a Ap,
+        wifi: &Device,
+        snapshot: &'a Snapshot,
+        ctx: &Ctx,
+    ) -> Element<'a, Message> {
+        let palette = ctx.palette;
+        let row = Row::Nearby(ap.ssid.as_str());
+        let rows: Vec<Row<&str>> = std::iter::once(row)
+            .chain(ap.profile.as_deref().map(Row::Saved))
+            .collect();
+        let press = match (&ap.profile, ap.security) {
+            _ if ap.active || self.busy(row, ap.profile.as_deref()) => None,
+            (Some(profile), _) => Some(Event::Activate {
+                profile: profile.clone(),
+                device: wifi.path.clone(),
+                specific: ap.path.clone(),
+                row: Row::Nearby(ap.ssid.clone()),
+            }),
+            // Enhanced open needs no passphrase either: NetworkManager fills
+            // its encryption in from the access point.
+            (None, "open" | "owe") => Some(Event::Join {
+                device: wifi.path.clone(),
+                ap: ap.path.clone(),
+                ssid: ap.ssid.clone(),
+            }),
+            (None, _) => Some(Event::Nmtui(ctx.terminal.clone())),
+        };
+        let (glyph, name) = match ap.active {
+            true => (palette.green, palette.green),
+            false => (palette.muted(), palette.fg()),
+        };
+        let identity = widget::Row::new()
+            .push(
+                crate::theme::glyph_text(wifi_icon(ap.strength), ctx.body())
+                    .class(cosmic::theme::Text::Color(glyph)),
+            )
+            .push(with_outcome(
+                popup::item(popup::elide(&ap.ssid, SSID_LIMIT), ctx)
+                    .class(cosmic::theme::Text::Color(name)),
+                self.outcome(&rows, ctx),
+            ))
+            .spacing(popup::ROW_GAP)
+            .align_y(cosmic::iced::Alignment::Center);
+        let faint = cosmic::theme::Text::Color(palette.faint());
+        let mut facts: Vec<Element<'a, Message>> = Vec::new();
+        // Up, but not the hero (a wired link is primary): the row is not a
+        // join any more, and this is the only place left to leave it from.
+        let link = snapshot
+            .secondary
+            .iter()
+            .find(|active| active.ap.as_ref().is_some_and(|link| link.ssid == ap.ssid))
+            .filter(|_| ap.active);
+        if let Some(link) = link {
+            facts.push(self.action(
+                ctx,
+                "disconnect",
+                Some(&link.profile),
+                Row::Saved(&link.profile),
+                Event::Deactivate {
+                    active: link.path.clone(),
+                    profile: link.profile.clone(),
+                },
+            ));
+        }
+        if ap.active {
+            facts.push(
+                crate::theme::icon_text(ICON_CHECK)
+                    .size(ctx.small())
+                    .class(cosmic::theme::Text::Color(palette.green))
+                    .into(),
+            );
+        } else if ap.profile.is_some() {
+            facts.push(popup::detail("saved", ctx).into());
+        }
+        facts.push(popup::detail(band(ap.frequency), ctx).class(faint).into());
+        // An open network keeps the padlock's cell, blank, so every band
+        // lines up in one column.
+        facts.push(
+            crate::theme::icon_text(match ap.security {
+                "open" => " ",
+                _ => ICON_LOCK,
+            })
+            .size(ctx.small())
+            .class(faint)
+            .into(),
+        );
+        popup::row(
+            popup::split(identity, facts),
+            palette,
+            press.map(event_message),
+        )
+    }
+
+    /// Profiles that come up as a whole rather than by picking a network -
+    /// tunnels, wired links - each a row with its switch.
+    fn switches<'a>(
+        &'a self,
+        label: &'static str,
+        profiles: &[&'a Profile],
+        snapshot: &'a Snapshot,
+        ctx: &Ctx,
+    ) -> Option<Element<'a, Message>> {
+        if profiles.is_empty() {
+            return None;
+        }
+        let rows = profiles.iter().fold(
+            popup::column().push(popup::section(label, ctx)),
+            |column, profile| column.push(self.switch(profile, snapshot, ctx)),
+        );
+        Some(rows.into())
+    }
+
+    /// One profile and its switch. The whole row presses the switch, so the
+    /// switch itself is not a second keyboard stop for the same thing.
+    fn switch<'a>(
+        &'a self,
+        profile: &'a Profile,
+        snapshot: &'a Snapshot,
+        ctx: &Ctx,
+    ) -> Element<'a, Message> {
+        let palette = ctx.palette;
+        let active = profile
+            .active
+            .as_deref()
+            .and_then(|path| snapshot.active(path));
+        let row = Row::Saved(profile.path.as_str());
+        let event = match active {
+            Some(active) => Event::Deactivate {
+                active: active.path.clone(),
+                profile: profile.path.clone(),
+            },
+            None => Event::Activate {
+                profile: profile.path.clone(),
+                device: "/".into(),
+                specific: "/".into(),
+                row: Row::Saved(profile.path.clone()),
+            },
+        };
+        // tailscaled's tun is NetworkManager's only to watch: switching it
+        // off here would be undone by its daemon, or break it. So it has no
+        // switch, only the word that it is up; a dimmed switch read as off.
+        let external = active.is_some_and(|active| active.external);
+        let press = (!external && !self.busy(row, Some(&profile.path)))
+            .then(|| event_message(event));
+        let mut facts = vec![kind_name(&profile.kind).to_string()];
+        if let Some(rate) = active.and_then(link_rate) {
+            facts.push(rate);
+        }
+        if external {
+            facts.push("managed elsewhere".into());
+        }
+        let glyph = match profile.kind.as_str() {
+            "802-3-ethernet" => ICON_ETHERNET,
+            _ => ICON_TUNNEL,
+        };
+        let content = popup::split(
+            identity(
+                glyph,
+                profile,
+                facts.join(" · ").into(),
+                active.is_some(),
+                self.outcome(&[row], ctx),
+                ctx,
+            ),
+            [match external {
+                true => popup::detail("on", ctx)
+                    .class(cosmic::theme::Text::Color(palette.green))
+                    .into(),
+                false => crate::focus::inert(crate::toggle::toggle(
+                    active.is_some(),
+                    press.clone(),
+                    palette,
+                )),
+            }],
+        );
+        popup::row(content, palette, press)
+    }
+
+    /// A saved profile with nothing to come up on: a network out of range, a
+    /// wired link with no cable. A network can still be pressed, because a
+    /// hidden one never shows up in range at all.
+    fn saved<'a>(&'a self, profile: &'a Profile, ctx: &Ctx) -> Element<'a, Message> {
+        let row = Row::Saved(profile.path.as_str());
+        let (glyph, why, pressable) = match profile.kind.as_str() {
+            "802-11-wireless" => (ICON_WIFI_DOWN, "not in range", true),
+            "802-3-ethernet" => (ICON_LAN_DOWN, "no cable", false),
+            _ => (ICON_OTHER, kind_name(&profile.kind), true),
+        };
+        let on = profile.active.is_some();
+        let press = (pressable && !on && !self.busy(row, Some(&profile.path))).then(|| {
+            event_message(Event::Activate {
+                profile: profile.path.clone(),
+                device: "/".into(),
+                specific: "/".into(),
+                row: Row::Saved(profile.path.clone()),
+            })
+        });
+        popup::row(
+            identity(glyph, profile, why.into(), on, self.outcome(&[row], ctx), ctx),
+            ctx.palette,
+            press,
+        )
+    }
+
+    /// Whether a call on `profile`, or one started from `row`, is still out.
+    /// Its rows are inert meanwhile: a second press would be the same request
+    /// again, and the affordance stays where it was rather than vanishing.
+    fn busy(&self, row: Row<&str>, profile: Option<&str>) -> bool {
+        self.attempt.as_ref().is_some_and(|attempt| {
+            attempt.outcome.is_pending()
+                && (attempt.row.as_deref() == row
+                    || profile.is_some_and(|profile| attempt.profile.as_deref() == Some(profile)))
+        })
+    }
+
+    /// A chip that acts on `profile` from `row`, inert while a call on either
+    /// is in flight: the affordance stays where it was instead of the row
     /// reflowing around a button that vanished.
     fn action<'a>(
         &self,
         ctx: &Ctx,
         label: &'a str,
-        style: Chip,
-        profile: &str,
+        profile: Option<&str>,
+        row: Row<&str>,
         event: Event,
     ) -> Element<'a, Message> {
-        let busy = self
-            .attempt
-            .as_ref()
-            .is_some_and(|attempt| attempt.profile == profile && attempt.outcome.is_pending());
-        popup::chip(label, style, ctx, (!busy).then(|| event_message(event)))
+        let busy = self.busy(row, profile);
+        popup::chip(label, Chip::Plain, ctx, (!busy).then(|| event_message(event)))
     }
 }
 
+/// The popup's lists, sorted out of one snapshot. A saved profile lands in at
+/// most one of them, and in none when something else already speaks for it:
+/// the primary connection is the hero, a Wi-Fi profile in range is its
+/// network's row, the radio's switch is every network while it is off, and a
+/// profile NetworkManager generated to mirror a device something else runs
+/// (docker's bridges and veths, the loopback) is not the user's to manage.
+#[derive(Debug, Default)]
+struct Lists<'a> {
+    /// Wi-Fi in range, best first (see [`Snapshot::sort_aps`]).
+    networks: Vec<&'a Ap>,
+    tunnels: Vec<&'a Profile>,
+    /// Shown only while a cable is in, or one of them is up anyway.
+    wired: Vec<&'a Profile>,
+    /// Folded: nothing to come up on right now, or a kind this menu has no
+    /// section for (bridges, bonds).
+    saved: Vec<&'a Profile>,
+}
+
+/// Whether the primary connection is any use, which is not the same as up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Health {
+    Connecting,
+    Disconnecting,
+    /// Up, but a captive portal is holding traffic until someone signs in.
+    Portal,
+    /// Up, with nothing past the local link.
+    Offline,
+    Online,
+}
+
 impl Snapshot {
+    fn lists(&self) -> Lists<'_> {
+        let primary = self.primary.as_ref();
+        let hero = primary
+            .and_then(|active| active.ap.as_ref())
+            .map(|ap| ap.ssid.as_str());
+        let radio = self.wifi.is_some() && self.wireless_enabled;
+        let mut lists = Lists {
+            networks: match radio {
+                true => self
+                    .aps
+                    .iter()
+                    .filter(|ap| Some(ap.ssid.as_str()) != hero)
+                    .collect(),
+                false => Vec::new(),
+            },
+            ..Lists::default()
+        };
+        for profile in &self.profiles {
+            if primary.is_some_and(|active| active.profile == profile.path) {
+                continue;
+            }
+            let external = profile
+                .active
+                .as_deref()
+                .and_then(|path| self.active(path))
+                .is_some_and(|active| active.external);
+            match profile.kind.as_str() {
+                "loopback" => {}
+                // With the radio off a network is neither in range nor out
+                // of it, and the switch in the header is the whole story.
+                "802-11-wireless" if !radio || profile.active.is_some() => {}
+                "802-11-wireless" => {
+                    let in_range = self
+                        .aps
+                        .iter()
+                        .any(|ap| Some(ap.ssid.as_str()) == profile.ssid.as_deref());
+                    if !in_range {
+                        lists.saved.push(profile);
+                    }
+                }
+                "802-3-ethernet" if self.cabled || profile.active.is_some() => {
+                    lists.wired.push(profile);
+                }
+                // tailscaled's tun is external too, and still worth showing:
+                // it is a tunnel the user chose to run.
+                "vpn" | "wireguard" | "tun" | "ip-tunnel" => lists.tunnels.push(profile),
+                _ if external => {}
+                _ => lists.saved.push(profile),
+            }
+        }
+        lists
+    }
+
+    /// The Wi-Fi connection, primary or not.
+    fn wifi_link(&self) -> Option<&Active> {
+        self.primary
+            .iter()
+            .chain(&self.secondary)
+            .find(|active| active.kind.starts_with("802-11-wireless"))
+    }
+
+    /// The header's line under "Wi-Fi": the network it is on, else what the
+    /// radio is doing.
+    fn wifi_state(&self) -> Cow<'_, str> {
+        if !self.wireless_enabled {
+            return "off".into();
+        }
+        match self.wifi_link() {
+            None => "not connected".into(),
+            Some(active) if active.state == ACTIVE_DEACTIVATING => "disconnecting…".into(),
+            Some(active) if active.state != ACTIVE_ACTIVATED => "connecting…".into(),
+            Some(active) => active
+                .ap
+                .as_ref()
+                .map(|ap| ap.ssid.as_str())
+                .filter(|ssid| !ssid.is_empty())
+                .map_or(Cow::Borrowed(active.id.as_str()), |ssid| {
+                    popup::elide(ssid, SSID_LIMIT)
+                }),
+        }
+    }
+
+    /// NetworkManager's connectivity check, for the connection it ran on.
+    /// `UNKNOWN` (the check switched off) reads as online, as it does in the
+    /// bar cell.
+    fn health(&self, active: &Active) -> Health {
+        const CONNECTIVITY_PORTAL: u32 = 2;
+        match self.connectivity {
+            _ if active.state == ACTIVE_DEACTIVATING => Health::Disconnecting,
+            _ if active.state != ACTIVE_ACTIVATED => Health::Connecting,
+            CONNECTIVITY_FULL | CONNECTIVITY_UNKNOWN => Health::Online,
+            CONNECTIVITY_PORTAL => Health::Portal,
+            _ => Health::Offline,
+        }
+    }
+
+    /// The active connection at `path`.
+    fn active(&self, path: &str) -> Option<&Active> {
+        self.primary
+            .iter()
+            .chain(&self.secondary)
+            .find(|active| active.path == path)
+    }
+
+    /// The technical half of the hero, behind its `details` fold: what a
+    /// debugging session wants and a glance does not.
+    fn details<'a>(&'a self, active: &'a Active, ctx: &Ctx) -> Element<'a, Message> {
+        let mut rows = popup::column().push(popup::detail_row(
+            "state",
+            state_name(self.state, self.connectivity),
+            ctx,
+        ));
+        if !active.device.iface.is_empty() {
+            rows = rows.push(popup::detail_row("interface", active.device.iface.as_str(), ctx));
+        }
+        if !active.ip4.addresses.is_empty() {
+            rows = rows.push(popup::detail_row("ipv4", active.ip4.addresses.join(", "), ctx));
+        }
+        if let Some(gateway) = &active.ip4.gateway {
+            rows = rows.push(popup::detail_row("gateway", gateway.as_str(), ctx));
+        }
+        if !active.ip4.dns.is_empty() {
+            rows = rows.push(popup::detail_row("dns", active.ip4.dns.join(", "), ctx));
+        }
+        if let Some(ap) = &active.ap {
+            rows = rows.push(popup::detail_row(
+                "channel",
+                format!("{:.3} GHz", ap.frequency as f32 / 1000.0),
+                ctx,
+            ));
+            if let Some(found) = self.aps.iter().find(|found| found.ssid == ap.ssid) {
+                rows = rows.push(popup::detail_row("security", found.security, ctx));
+            }
+        }
+        if let Some(rate) = link_rate(active) {
+            let carrier = match active.carrier {
+                Some(false) => " · no carrier",
+                _ => "",
+            };
+            rows = rows.push(popup::detail_row("link", format!("{rate}{carrier}"), ctx));
+        }
+        rows.into()
+    }
+
     fn is_active_ap(&self, path: &str) -> bool {
         self.primary
             .iter()
@@ -929,26 +1454,10 @@ impl Snapshot {
         )
     }
 
-    /// The connection's own name: an SSID for wifi, the profile id otherwise,
-    /// and a word for the states where there is nothing connected to name.
-    fn name(&self) -> String {
-        let Some(active) = &self.primary else {
-            return if self.wifi.is_some() && !self.wireless_enabled {
-                "wifi off".to_string()
-            } else {
-                "offline".to_string()
-            };
-        };
-        let name = active
-            .ap
-            .as_ref()
-            .map(|ap| ap.ssid.clone())
-            .filter(|ssid| !ssid.is_empty())
-            .unwrap_or_else(|| active.id.clone());
-        popup::elide(&name, NAME_LIMIT).into_owned()
-    }
-
-    /// Strongest first, one row per SSID.
+    /// One row per SSID: the connected one first, then the ones a press
+    /// joins outright (saved), then the rest, each by strength. A weak saved
+    /// network outranks a strong stranger, because it is the one that is
+    /// actually a press away.
     fn sort_aps(&mut self) {
         self.aps.sort_by(|a, b| {
             a.ssid
@@ -960,6 +1469,7 @@ impl Snapshot {
         self.aps.sort_by(|a, b| {
             b.active
                 .cmp(&a.active)
+                .then(b.profile.is_some().cmp(&a.profile.is_some()))
                 .then(b.strength.cmp(&a.strength))
                 .then(a.ssid.cmp(&b.ssid))
         });
@@ -1047,17 +1557,47 @@ fn rate(bytes: f64) -> String {
     }
 }
 
-/// `+N more` when a list was cut off.
-fn more<'a>(
-    body: widget::Column<'a, Message, cosmic::Theme>,
+/// A profile row's left side: its glyph, lit while the profile is up, its
+/// name, and a line of detail under it, then the outcome of anything started
+/// from the row.
+fn identity<'a>(
+    glyph: &'static str,
+    profile: &'a Profile,
+    detail: Cow<'a, str>,
+    on: bool,
+    outcome: Option<Element<'a, Message>>,
     ctx: &Ctx,
-    total: usize,
-    limit: usize,
-) -> widget::Column<'a, Message, cosmic::Theme> {
-    if total <= limit {
-        return body;
+) -> Element<'a, Message> {
+    let palette = ctx.palette;
+    widget::Row::new()
+        .push(
+            crate::theme::glyph_text(glyph, ctx.body())
+                .class(cosmic::theme::Text::Color(match on {
+                    true => palette.green,
+                    false => palette.muted(),
+                })),
+        )
+        .push(
+            popup::lines()
+                .push(popup::item(popup::elide(&profile.id, SSID_LIMIT), ctx))
+                .push(popup::detail(detail, ctx))
+                .push_maybe(outcome),
+        )
+        .spacing(popup::ROW_GAP)
+        .align_y(cosmic::iced::Alignment::Center)
+        .into()
+}
+
+/// How fast the link itself is, as its device reports it: a Wi-Fi bitrate or
+/// an ethernet speed.
+fn link_rate(active: &Active) -> Option<String> {
+    if let Some(kbps) = active.bitrate.filter(|kbps| *kbps > 0) {
+        return Some(format!("{} Mb/s", kbps / 1000));
     }
-    body.push(popup::detail(format!("+{} more", total - limit), ctx))
+    match active.speed.filter(|speed| *speed > 0)? {
+        speed if speed % 1000 == 0 => Some(format!("{} Gb/s", speed / 1000)),
+        speed => Some(format!("{speed} Mb/s")),
+    }
 }
 
 // ---------------------------------------------------------------- subscription
@@ -1374,15 +1914,15 @@ type Boxed = std::pin::Pin<Box<dyn Stream<Item = Message> + Send>>;
 
 /// Byte counters are the one source with no push interface, so they are
 /// polled — once a second, and only while the popup is on screen.
+///
+/// Every sample is sent, even one that prints the same as the last: each is
+/// a slot of the popup's traffic chart, which moves a step left per second
+/// whatever the numbers under it say. That is one rebuild a second, for as
+/// long as someone is looking at the chart and no longer.
 fn rate_stream(iface: &Arc<str>) -> Boxed {
     let iface = Arc::clone(iface);
     Box::pin(cosmic::iced::stream::channel(4, async move |mut sender| {
         let mut previous: Option<(Instant, u64, u64)> = None;
-        // What the popup last showed. A reading that would print the same
-        // (an idle link at `0 B/s`, a steady stream at `12 kB/s`) is not
-        // sent: every message rebuilds every surface, and this one would
-        // repaint identical pixels once a second.
-        let mut shown: Option<(String, String)> = None;
         loop {
             if let Some((rx, tx)) = counters(&iface) {
                 let now = Instant::now();
@@ -1390,16 +1930,12 @@ fn rate_stream(iface: &Arc<str>) -> Boxed {
                     let seconds = now.duration_since(then).as_secs_f64().max(0.001);
                     let rx = rx.saturating_sub(rx0) as f64 / seconds;
                     let tx = tx.saturating_sub(tx0) as f64 / seconds;
-                    let reading = (rate(rx), rate(tx));
-                    if shown.as_ref() != Some(&reading) {
-                        shown = Some(reading);
-                        if sender
-                            .send(event_message(Event::Rates { rx, tx }))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
+                    if sender
+                        .send(event_message(Event::Rates { rx, tx }))
+                        .await
+                        .is_err()
+                    {
+                        return;
                     }
                 }
                 previous = Some((now, rx, tx));
@@ -1510,9 +2046,13 @@ async fn read_snapshot(bus: &Bus, detailed: bool) -> Snapshot {
             path: path.clone(),
             iface: string_of(&props, "Interface").unwrap_or_default(),
             kind: u32_of(&props, "DeviceType").unwrap_or(0),
+            state: u32_of(&props, "State").unwrap_or(0),
         };
         if device.kind == DEVICE_WIFI && snapshot.wifi.is_none() {
             snapshot.wifi = Some(device.clone());
+        }
+        if device.kind == DEVICE_ETHERNET && device.state > DEVICE_UNAVAILABLE {
+            snapshot.cabled = true;
         }
         devices.insert(path, device);
     }
@@ -1560,6 +2100,7 @@ async fn read_active(bus: &Bus, path: &str, devices: &HashMap<String, Device>) -
         id: string_of(&props, "Id").unwrap_or_default(),
         kind: string_of(&props, "Type").unwrap_or_default(),
         state: u32_of(&props, "State").unwrap_or(0),
+        external: u32_of(&props, "StateFlags").is_some_and(|flags| flags & ACTIVATION_EXTERNAL != 0),
         device,
         ..Active::default()
     };
@@ -1808,6 +2349,47 @@ fn failure_reason(reason: u32) -> &'static str {
         14 => "the device went away",
         _ => "the connection failed",
     }
+}
+
+/// Save and join an open network in one call: NetworkManager fills the new
+/// profile in from the access point. Followed like [`activate`], so the row
+/// hears how it went rather than that it started.
+async fn add_and_activate(device: String, ap: String) -> anyhow::Result<()> {
+    let bus = Bus::system().await?;
+    let proxy = bus.proxy(NM_PATH, IF_MANAGER).await?;
+    let settings: HashMap<&str, HashMap<&str, Value<'_>>> = HashMap::new();
+    let (profile, active): (OwnedObjectPath, OwnedObjectPath) = proxy
+        .call(
+            "AddAndActivateConnection",
+            &(settings, objpath(&device)?, objpath(&ap)?),
+        )
+        .await
+        .context("joining the network")?;
+    let result = match tokio::time::timeout(ACTIVATION_LIMIT, settle(&bus, active.as_str())).await
+    {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!(
+            "no answer after {}s",
+            ACTIVATION_LIMIT.as_secs()
+        )),
+    };
+    // The profile was saved before the join was tried. Left behind after a
+    // failure it would list the network as saved, and the next press would
+    // retry through it instead of starting clean - so it goes, as nmcli's
+    // does.
+    if result.is_err() {
+        let forget = async {
+            bus.proxy(profile.as_str(), IF_PROFILE)
+                .await?
+                .call::<_, _, ()>("Delete", &())
+                .await?;
+            anyhow::Ok(())
+        };
+        if let Err(error) = forget.await {
+            log::debug!("network: deleting {}: {error:#}", profile.as_str());
+        }
+    }
+    result
 }
 
 async fn deactivate(active: String) -> anyhow::Result<()> {
@@ -2223,6 +2805,269 @@ mod tests {
         };
         snapshot.sort_aps();
         assert_eq!(snapshot.aps[0].path, "/strong");
+    }
+
+    fn named(ssid: &str, strength: u8, profile: Option<&str>) -> Ap {
+        Ap {
+            path: format!("/ap/{ssid}/{strength}"),
+            ssid: ssid.into(),
+            strength,
+            security: "wpa2",
+            frequency: 5180,
+            active: false,
+            profile: profile.map(Into::into),
+        }
+    }
+
+    fn profile(path: &str, kind: &str, ssid: Option<&str>) -> Profile {
+        Profile {
+            path: path.into(),
+            id: path.trim_start_matches('/').into(),
+            kind: kind.into(),
+            ssid: ssid.map(Into::into),
+            active: None,
+        }
+    }
+
+    #[test]
+    fn the_connected_network_leads_then_saved_ones_then_the_rest_by_strength() {
+        let mut snapshot = Snapshot {
+            aps: vec![
+                named("stranger", 90, None),
+                named("weak-saved", 20, Some("/weak")),
+                named("other", 50, None),
+                named("strong-saved", 70, Some("/strong")),
+                Ap {
+                    active: true,
+                    ..named("home", 10, Some("/home"))
+                },
+            ],
+            ..Snapshot::default()
+        };
+        snapshot.sort_aps();
+        let order: Vec<_> = snapshot.aps.iter().map(|ap| ap.ssid.as_str()).collect();
+        assert_eq!(
+            order,
+            ["home", "strong-saved", "weak-saved", "stranger", "other"]
+        );
+    }
+
+    /// A machine on "home" over Wi-Fi with every kind of saved profile.
+    fn sorted_out() -> Snapshot {
+        Snapshot {
+            wireless_enabled: true,
+            wifi: Some(Device::default()),
+            primary: Some(Active {
+                profile: "/home".into(),
+                kind: "802-11-wireless".into(),
+                ap: Some(ApLink {
+                    ssid: "home".into(),
+                    ..ApLink::default()
+                }),
+                ..Active::default()
+            }),
+            aps: vec![
+                named("home", 80, Some("/home")),
+                named("cafe", 60, Some("/cafe")),
+                named("stranger", 40, None),
+            ],
+            profiles: vec![
+                profile("/home", "802-11-wireless", Some("home")),
+                profile("/cafe", "802-11-wireless", Some("cafe")),
+                profile("/cabin", "802-11-wireless", Some("cabin")),
+                profile("/lan", "802-3-ethernet", None),
+                profile("/tailscale0", "tun", None),
+                profile("/work", "wireguard", None),
+                profile("/lo", "loopback", None),
+                profile("/br0", "bridge", None),
+                Profile {
+                    active: Some("/active/docker0".into()),
+                    ..profile("/docker0", "bridge", None)
+                },
+            ],
+            secondary: vec![Active {
+                path: "/active/docker0".into(),
+                profile: "/docker0".into(),
+                kind: "bridge".into(),
+                external: true,
+                ..Active::default()
+            }],
+            ..Snapshot::default()
+        }
+    }
+
+    fn paths<'a>(profiles: &[&'a Profile]) -> Vec<&'a str> {
+        profiles.iter().map(|profile| profile.path.as_str()).collect()
+    }
+
+    #[test]
+    fn every_profile_lands_in_one_place_and_the_hero_in_none() {
+        let snapshot = sorted_out();
+        let lists = snapshot.lists();
+        let networks: Vec<_> = lists.networks.iter().map(|ap| ap.ssid.as_str()).collect();
+        // The hero shows "home", and "cafe" is its network's row.
+        assert_eq!(networks, ["cafe", "stranger"]);
+        assert_eq!(paths(&lists.tunnels), ["/tailscale0", "/work"]);
+        // No cable: the wired profile folds away with what is out of range.
+        // docker's bridge is NetworkManager's mirror of a device it does not
+        // run, so it is nowhere; a bridge the user made is folded.
+        assert!(lists.wired.is_empty());
+        assert_eq!(paths(&lists.saved), ["/cabin", "/lan", "/br0"]);
+    }
+
+    #[test]
+    fn a_cable_brings_the_wired_profiles_out_of_the_fold() {
+        let snapshot = Snapshot {
+            cabled: true,
+            ..sorted_out()
+        };
+        let lists = snapshot.lists();
+        assert_eq!(paths(&lists.wired), ["/lan"]);
+        assert_eq!(paths(&lists.saved), ["/cabin", "/br0"]);
+    }
+
+    #[test]
+    fn with_the_radio_off_no_network_is_listed_in_range_or_out() {
+        let snapshot = Snapshot {
+            wireless_enabled: false,
+            ..sorted_out()
+        };
+        let lists = snapshot.lists();
+        assert!(lists.networks.is_empty());
+        assert_eq!(paths(&lists.saved), ["/lan", "/br0"]);
+    }
+
+    #[test]
+    fn a_press_makes_every_row_for_the_same_profile_inert_until_it_answers() {
+        let mut state = State::default();
+        let _ = state.update(Event::Activate {
+            profile: "/cafe".into(),
+            device: "/device/1".into(),
+            specific: "/ap/3".into(),
+            row: Row::Nearby("cafe".into()),
+        });
+        assert!(state.busy(Row::Nearby("cafe"), Some("/cafe")));
+        assert!(state.busy(Row::Saved("/cafe"), Some("/cafe")));
+        assert!(!state.busy(Row::Nearby("stranger"), None));
+
+        // A network nothing is saved for has only its row to go by.
+        let _ = state.update(Event::Join {
+            device: "/device/1".into(),
+            ap: "/ap/9".into(),
+            ssid: "library".into(),
+        });
+        assert!(state.busy(Row::Nearby("library"), None));
+        assert!(!state.busy(Row::Nearby("cafe"), Some("/cafe")));
+        let id = state.attempt.as_ref().unwrap().id;
+        let _ = state.update(Event::Settled {
+            attempt: id,
+            result: Ok(()),
+        });
+        assert!(!state.busy(Row::Nearby("library"), None));
+    }
+
+    #[test]
+    fn the_folds_and_the_traffic_start_over_with_each_opening() {
+        let mut state = State::default();
+        let _ = state.update(Event::Details);
+        let _ = state.update(Event::More);
+        let _ = state.update(Event::Rates {
+            rx: 1_000.0,
+            tx: 10.0,
+        });
+        assert!(state.details && state.more);
+        assert_eq!(state.rx.all(), [1_000.0]);
+        let _ = state.update(Event::Closed);
+        assert!(!state.details && !state.more);
+        assert!(state.rates.is_none());
+        assert!(state.rx.all().is_empty() && state.tx.all().is_empty());
+    }
+
+    #[test]
+    fn a_captive_portal_is_not_mistaken_for_no_internet() {
+        let up = Active {
+            state: ACTIVE_ACTIVATED,
+            ..Active::default()
+        };
+        let health = |connectivity| {
+            Snapshot {
+                connectivity,
+                ..Snapshot::default()
+            }
+            .health(&up)
+        };
+        assert_eq!(health(CONNECTIVITY_FULL), Health::Online);
+        assert_eq!(health(CONNECTIVITY_UNKNOWN), Health::Online);
+        assert_eq!(health(2), Health::Portal);
+        assert_eq!(health(1), Health::Offline);
+        let coming = Active {
+            state: ACTIVE_ACTIVATING,
+            ..Active::default()
+        };
+        assert_eq!(Snapshot::default().health(&coming), Health::Connecting);
+        let going = Active {
+            state: ACTIVE_DEACTIVATING,
+            ..Active::default()
+        };
+        assert_eq!(Snapshot::default().health(&going), Health::Disconnecting);
+    }
+
+    fn on(iface: &str) -> Arc<Snapshot> {
+        Arc::new(Snapshot {
+            primary: Some(Active {
+                device: Device {
+                    iface: iface.into(),
+                    ..Device::default()
+                },
+                ..Active::default()
+            }),
+            ..Snapshot::default()
+        })
+    }
+
+    #[test]
+    fn the_chart_starts_over_when_the_sampled_link_changes() {
+        let mut state = State::default();
+        let _ = state.update(Event::Snapshot(on("wlan0")));
+        let _ = state.update(Event::Rates { rx: 5.0, tx: 1.0 });
+        // A snapshot of the same link keeps the chart going.
+        let _ = state.update(Event::Snapshot(on("wlan0")));
+        assert_eq!(state.rx.all(), [5.0]);
+        let _ = state.update(Event::Snapshot(on("enp9s0")));
+        assert!(state.rx.all().is_empty() && state.rates.is_none());
+    }
+
+    #[test]
+    fn a_disconnect_reports_wherever_the_network_is_drawn_next() {
+        let mut state = State::default();
+        let _ = state.update(Event::Deactivate {
+            active: "/active/1".into(),
+            profile: "/home".into(),
+        });
+        // Left, the network is a row of the list again, keyed by its name.
+        let rows = [Row::Nearby("home"), Row::Saved("/home")];
+        assert!(state.attempt_from(&rows).is_some());
+        assert!(state.attempt_from(&[Row::Nearby("home")]).is_none());
+    }
+
+    #[test]
+    fn link_rates_read_as_the_device_reports_them() {
+        let wifi = Active {
+            bitrate: Some(866_700),
+            ..Active::default()
+        };
+        assert_eq!(link_rate(&wifi).as_deref(), Some("866 Mb/s"));
+        let gigabit = Active {
+            speed: Some(1000),
+            ..Active::default()
+        };
+        assert_eq!(link_rate(&gigabit).as_deref(), Some("1 Gb/s"));
+        let fast = Active {
+            speed: Some(2500),
+            ..Active::default()
+        };
+        assert_eq!(link_rate(&fast).as_deref(), Some("2500 Mb/s"));
+        assert_eq!(link_rate(&Active::default()), None);
     }
 
     #[test]

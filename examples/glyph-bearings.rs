@@ -61,6 +61,11 @@ fn codepoints(dir: &Path, found: &mut BTreeSet<u32>) -> Result<()> {
             codepoints(&path, found)?;
         } else if path.extension().is_some_and(|ext| ext == "rs") {
             let source = fs::read_to_string(&path)?;
+            // Test strings are not glyphs the bar draws; an inline test module ends its file.
+            let source = source
+                .split("#[cfg(test)]\nmod tests {")
+                .next()
+                .unwrap_or_default();
             for suffix in source.split("\\u{").skip(1) {
                 let Some((hex, _)) = suffix.split_once('}') else {
                     continue;

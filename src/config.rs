@@ -152,10 +152,10 @@ pub struct Extension {
 
 /// One `[groups.<name>]` entry: modules that share an island and a popup.
 ///
-/// Each member keeps its own cell, wheel and right-click; a left click on any
-/// of them opens the group's popup with that member's part of it expanded, and
-/// `cosmicbar toggle <member>` does the same. A module placed in a group is
-/// reached through it, so it is not also placed on its own.
+/// Each member keeps its own cell, wheel and right-click. What a left click
+/// on one opens, and `cosmicbar toggle <member>` with it, depends on the
+/// [`GroupLayout`]. A module placed in a group is reached through it, so it is
+/// not also placed on its own.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Group {
@@ -171,11 +171,15 @@ pub struct Group {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GroupLayout {
-    /// Quick settings: tiles for what is on or off and sliders for levels in
-    /// one column, and the clicked member's own menu in a second beside it.
+    /// Quick settings: the island ends in a control-center cell of the
+    /// group's own, which opens the control center: tiles for what is on or
+    /// off and sliders for levels in one column, and a member's menu in a
+    /// second beside it when one is asked for. A member's cell opens that
+    /// member's own popup. A member that is only a switch, with no popup of
+    /// its own, is its tile, and shows on the bar only while it is on.
     Quick,
-    /// One tab per member, the clicked one selected. cpu, memory and gpu tabs
-    /// share a history chart and one process table.
+    /// One tab per member; a member's cell opens the popup on its tab. cpu,
+    /// memory and gpu tabs share a history chart and one process table.
     Tabs,
 }
 
@@ -244,10 +248,10 @@ impl Default for Config {
             windows_asked: None,
             workspace_title: false,
             removed_next_event: None,
-            // The machine readings, the clock and what is waiting on the user
-            // in the middle, the switches and levels as one quick-settings
-            // island on the right, each group a popup of its own; see
-            // `default_groups`.
+            // The machine readings, and the clock with what is waiting on the
+            // user, as two islands in the middle; the switches and levels as
+            // one island on the right, ending in the control center's cell;
+            // see `default_groups`.
             left: vec![ModuleId::Launcher, ModuleId::Workspaces],
             center: vec![
                 ModuleId::group(SYSTEM),
@@ -628,6 +632,15 @@ impl Config {
         self.group(group).map_or(&[], |group| &group.members)
     }
 
+    /// The most cells `id` draws on the bar: a group's members, and a quick
+    /// group's own control-center cell after them; one for anything else.
+    pub fn cells(&self, id: ModuleId) -> usize {
+        match self.group(id) {
+            Some(group) => group.members.len() + usize::from(group.layout == GroupLayout::Quick),
+            None => 1,
+        }
+    }
+
     /// A declared group, placed or not.
     pub fn group(&self, group: ModuleId) -> Option<&Resolved> {
         match group {
@@ -650,6 +663,16 @@ impl Config {
             .chain(self.right.iter())
             .copied()
             .find(|&id| self.members(id).contains(&member))
+    }
+
+    /// The placed group whose popup `member`'s click opens: a tabs group, on
+    /// `member`'s tab. A quick group's members open their own popups, and the
+    /// group's own cell opens the control center.
+    pub fn opened_by(&self, member: ModuleId) -> Option<ModuleId> {
+        self.group_of(member).filter(|&group| {
+            self.group(group)
+                .is_some_and(|group| group.layout == GroupLayout::Tabs)
+        })
     }
 
     /// The placed built-in modules, as a bitmask. Both callers of this are
@@ -764,6 +787,8 @@ mod tests {
         // Declared but not placed: its members are not on the bar.
         assert!(!config.wants(ModuleId::Cpu) && !config.wants(system));
         assert_eq!(config.group_of(ModuleId::Volume), Some(status));
+        // A quick group's member opens its own popup, not the group's.
+        assert_eq!(config.opened_by(ModuleId::Volume), None);
         assert_eq!(config.group_of(ModuleId::Cpu), None);
         assert_eq!(config.group_of(ModuleId::Power), None);
         assert_eq!(config.group(status).unwrap().layout, GroupLayout::Quick);
@@ -850,6 +875,8 @@ mod tests {
             assert!(config.wants(ModuleId::Workspaces) && config.wants(ModuleId::Updates));
             assert_eq!(config.group_of(ModuleId::Notifications), None);
             assert_eq!(config.group_of(ModuleId::Gpu), Some(system));
+            assert_eq!(config.opened_by(ModuleId::Gpu), Some(system));
+            assert_eq!(config.opened_by(ModuleId::Network), None);
         }
     }
 

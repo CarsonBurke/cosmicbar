@@ -589,11 +589,12 @@ pub fn glyph_chip<'a>(
     )
 }
 
-/// nf-md-chevron_right: what opens a menu beside it.
-pub const CHEVRON_CLOSED: &str = "\u{f0142}";
-/// nf-md-chevron_left: a menu open beside what opened it, which the chevron
+/// nf-md-chevron_left: what opens a menu beside it, on its left, as the
+/// control center's menus open.
+pub const CHEVRON_CLOSED: &str = "\u{f0141}";
+/// nf-md-chevron_right: a menu open beside what opened it, which the chevron
 /// puts away again.
-pub const CHEVRON_BACK: &str = "\u{f0141}";
+pub const CHEVRON_BACK: &str = "\u{f0142}";
 
 /// nf-md-radiobox_marked / nf-md-radiobox_blank: the one of a set in effect.
 pub const RADIO_ON: &str = "\u{f043e}";

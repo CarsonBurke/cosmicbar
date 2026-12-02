@@ -448,8 +448,13 @@ macro_rules! modules {
                     ModuleId::Extension(index) => {
                         self.extensions.get(&index)?.view(ctx)
                     }
-                    // The bar draws a group's island from its members' cells.
-                    ModuleId::Overflow | ModuleId::Group(_) => None,
+                    // The bar draws a group's island from its members' cells,
+                    // and a quick group's closes on the control center's.
+                    ModuleId::Group(_) => (self.group.layout(id)
+                        == Some(crate::config::GroupLayout::Quick)
+                        && self.has_popup(id))
+                    .then(|| group::cell(ctx)),
+                    ModuleId::Overflow => None,
                 }
             }
 

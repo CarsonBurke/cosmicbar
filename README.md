@@ -117,8 +117,9 @@ right = ["mpris", "group:status", "battery", "power"]
 ```
 
 `group:system` is cpu, memory and gpu as tabs over a shared process table.
-`group:status` is network, bluetooth, volume, brightness and idle_inhibitor as
-one quick-settings panel. On a bar too narrow for everything, the least
+`group:status` is network, bluetooth, volume and brightness, each with its own
+popup, ending in a control-center cell: Wi-Fi, Bluetooth, do not disturb and
+stay awake as tiles, with the sound and display levels. On a bar too narrow for everything, the least
 important cells fold into a `⋯` cell rather than overlapping.
 
 | module | cell | popup |
@@ -139,7 +140,7 @@ important cells fold into a `⋯` cell rather than overlapping.
 | `bluetooth` | connected devices | scan, connect, device batteries |
 | `volume` | sink and source levels | sliders and device switching |
 | `brightness` | level | a slider per display, saved modes |
-| `idle_inhibitor` | stay-awake toggle | |
+| `idle_inhibitor` | stay-awake toggle; in `group:status`, a tile shown on the bar only while on | |
 | `battery` | charge and time left | peripherals too |
 | `power` | power glyph | lock, log out, suspend, hibernate, reboot, off |
 

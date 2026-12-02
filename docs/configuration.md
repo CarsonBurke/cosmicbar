@@ -79,7 +79,7 @@ known, Tux. `launcher_icon` takes any text, such as a Nerd Font glyph.
 
 ## Groups
 
-A group draws several modules as one island with one popup:
+A group draws several modules as one island:
 
 ```toml
 right = ["group:media", "group:status", "power"]
@@ -102,7 +102,7 @@ Each member keeps its own cell, wheel and right-click. `layout` defaults to
 `quick` for a group named `status` and `tabs` for any other.
 
 **`quick`** islands end in a control-center cell. A member's cell, or
-`cosmicbar toggle <member>`, opens that member's own popup; the control-center
+`cosmicbar toggle <member>`, opens that member's own popup, if it has one; the control-center
 cell, or `cosmicbar toggle group:<name>`, opens the control center. It has
 tiles for Wi-Fi, Bluetooth, do not disturb and stay awake; a sound section with
 output and input sliders; a display section with a slider per display and the

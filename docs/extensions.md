@@ -11,20 +11,23 @@ native Rust example that streams the local ML job queue.
 
 ## Protocol versions
 
-There are two. **Protocol 1** is what a program speaks unless it says
+There are three. **Protocol 1** is what a program speaks unless it says
 otherwise: a cell, text, rows with a meter and one button each. **Protocol 2**
 adds sliders, switches, sparklines, several buttons per row, buttons the bar
 confirms before sending, cell right-click and wheel verbs, and the `blue`,
-`mauve` and `teal` roles.
+`mauve` and `teal` roles. **Protocol 3** adds a progress line under the cell,
+which can run on the bar's own clock.
 
-To speak protocol 2, make your first line
+To speak protocol 3, make your first line
 
 ```json
-{"hello": {"protocol": 2}}
+{"hello": {"protocol": 3}}
 ```
 
 The bar answers on your stdin with the version it will hold your frames to:
-`{"hello": {"protocol": 2}}`, or a lower number from an older bar. Asking for a
+`{"hello": {"protocol": 3}}`, or a lower number from an older bar. Frames you
+send before the answer arrives are held to what was agreed, so leave out
+anything newer than the oldest bar you support until it does. Asking for a
 later version than the bar knows gets its newest. The hello is only read as the
 first line; anywhere else it is a malformed frame.
 
@@ -60,7 +63,7 @@ One object per line on your stdin:
 
 | Line | Meaning |
 |---|---|
-| `{"hello": {"protocol": 2}}` | The answer to your hello. |
+| `{"hello": {"protocol": 3}}` | The answer to your hello. |
 | `{"popup": true}` / `{"popup": false}` | Your popup opened / closed. |
 | `{"action": "<id>"}` | A button was pressed (and confirmed, if it asks for that), or the cell right-clicked (v2). |
 | `{"slider": {"id": "<id>", "value": 0.7}}` | v2: a slider settled on a value. |
@@ -100,6 +103,7 @@ one:
 | `cell.sparkline` | sparkline | v2: a small trend between the glyph and the text. |
 | `cell.right_click` | string | v2: the action id a right-click on the cell sends. Replaces the default of opening the popup. Sent at once, never confirmed. |
 | `cell.wheel` | string | v2: the id the wheel over the cell sends as `{"wheel": …}`. |
+| `cell.progress` | cell progress | v3: a line filling in under the cell. |
 | `header` | row or `null` | The popup's header, pinned above the list. Its first line is the card's title. |
 | `popup` | array | The list under the header. Empty (or absent) means the cell is not clickable unless a `header` is sent. |
 
@@ -127,6 +131,18 @@ secondary text size.
 A `<progress>` is `{"value": 0.5, "color": <role>}`, a thin meter under the
 row's lines: a run against its time limit, a transfer. `value` runs from 0 to 1
 and is clamped; `color` defaults to `accent`.
+
+A cell's progress (v3) is a hairline under the cell, filling from its left
+edge, as under the player's track. It is either `{"value": 0.5}`, a fill that
+stands where it is put, or `{"start": <ms>, "end": <ms>}`, in Unix milliseconds
+(integer or not), a fill the bar advances itself: empty at `start`, full at
+`end`. Use the span for anything that moves with time (a run against its time
+limit, a timer): the bar redraws the cell only when the fill crosses a device
+pixel, and you send nothing until the span or colour changes. Exactly one of
+`value` or both `start` and `end`, with `start` before `end`. The line is the
+accent; an optional `"color": <role>` tints it, for a state worth noticing (a
+run near its limit). Leave it out otherwise: the cell's `color` already says
+how things are, and a line in the text's own colour reads as part of the text.
 
 An action is `{"id": …, "label": …, "glyph": …, "danger": false, "enabled":
 true}`. Pressing it sends `{"action": "<id>"}`; `enabled: false` keeps a
@@ -217,7 +233,8 @@ Install it alongside the bar it came with: frames use the protocol items of
 their version, and a bar rejects a frame with items it does not know.
 
 The complete implementation is
-[`src/bin/cosmicbar-mlq/`](../src/bin/cosmicbar-mlq/), and speaks protocol 2. It subscribes to mlqd's
+[`src/bin/cosmicbar-mlq/`](../src/bin/cosmicbar-mlq/), and speaks protocol 3
+(2 against a bar that answers 2). It subscribes to mlqd's
 version-8 length-prefixed JSON socket protocol, accepting frames up to 1 MiB.
 It looks for `$XDG_RUNTIME_DIR/mlqueue/mlqd.sock`, falling back to
 `$XDG_STATE_HOME/mlqueue/runtime/mlqd.sock` (or
@@ -225,7 +242,8 @@ It looks for `$XDG_RUNTIME_DIR/mlqueue/mlqd.sock`, falling back to
 No queue polling or external interpreter is involved.
 
 The cell shows the longest-running job and its elapsed time, with `+N` for
-the other jobs running or queued behind it (`ppo +3 · 12m`), or with nothing
+the other jobs running or queued behind it (`ppo +3 · 12m`) and, when that job
+has a time limit, a line filling in under the cell across it that turns peach at 80%. With nothing
 running what is left (`2 queued`, `1 held`, `1 lost`); an empty queue hides
 it. The popup's header counts running, queued and held jobs over the slot use
 or the reason nothing starts (paused, admission blocked), beside a pinned

@@ -11,8 +11,8 @@
 //! draws exactly what it was last sent.
 //!
 //! ```text
-//! ext  -> {"hello":{"protocol":2}}          optional, first line only
-//! bar  -> {"hello":{"protocol":2}}          the version the bar will read
+//! ext  -> {"hello":{"protocol":3}}          optional, first line only
+//! bar  -> {"hello":{"protocol":3}}          the version the bar will read
 //! bar  -> {"popup":true}                    the popup just opened
 //! ext  -> {"cell":{"glyph":"","text":"2 running"},"popup":[...]}
 //! bar  -> {"action":"cancel:2910"}          a popup button was pressed
@@ -34,9 +34,10 @@
 //! with a meter, one button per row. Protocol 2 is opted into with a
 //! `{"hello":{"protocol":2}}` first line and adds sliders, toggles, sparklines,
 //! several buttons per row, buttons the bar confirms before sending, cell
-//! right-click and wheel verbs, and three more palette roles.
+//! right-click and wheel verbs, and three more palette roles. Protocol 3 adds a
+//! progress line under the cell, which can run on the bar's clock.
 //!
-//! One set of types parses both. A frame is then [`Frame::check`]ed against the
+//! One set of types parses all three. A frame is then [`Frame::check`]ed against the
 //! version the extension asked for, so a protocol 1 program still has every
 //! field it did not know about rejected — a typo is a malformed frame, not a
 //! silently missing control — and a protocol 2 field in a protocol 1 frame says
@@ -55,7 +56,7 @@ use tokio::sync::mpsc;
 
 /// The newest protocol this bar reads. An extension asking for a later one is
 /// answered with this, and can fall back or exit.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 /// Ladder for an extension that exits: a program that cannot start must not be
 /// respawned in a loop, but one that crashed should come back.
@@ -114,6 +115,55 @@ pub struct Cell {
     /// v2: the id the wheel over the cell sends, with whole notches.
     #[serde(default)]
     pub wheel: Option<String>,
+    /// v3: a line filling in under the cell.
+    #[serde(default)]
+    pub progress: Option<CellProgress>,
+}
+
+/// v3: how far along the cell's subject is: a fixed `value`, or a span of wall
+/// clock from `start` to `end` that the bar advances on its own, so a timed
+/// run moves without the extension sending a frame per pixel.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CellProgress {
+    /// From 0 to 1; anything outside is clamped.
+    #[serde(default)]
+    pub value: Option<f32>,
+    /// Unix milliseconds at which the line is empty. A JSON number of either
+    /// kind: `Date.now()` is an integer, `time.time() * 1000` is not.
+    #[serde(default)]
+    pub start: Option<f64>,
+    /// Unix milliseconds at which the line is full.
+    #[serde(default)]
+    pub end: Option<f64>,
+    /// Tints the line toward a role, for a state worth noticing (a run near
+    /// its limit). Absent, it is the accent: a cell's colour is its text's,
+    /// and a line in that colour under that text reads as part of it.
+    #[serde(default)]
+    pub color: Option<Role>,
+}
+
+impl CellProgress {
+    /// As the player's [`crate::progress::Playhead`]: a span runs at real time
+    /// from its start, a fixed value stands still. Only for a checked frame.
+    pub fn playhead(&self) -> crate::progress::Playhead {
+        use crate::progress::Playhead;
+        match (self.start, self.end, self.value) {
+            // Float to integer casts saturate, so no span overflows here.
+            (Some(start), Some(end), _) => Playhead {
+                position_us: 0,
+                sampled_ms: start as i64,
+                rate: 1.0,
+                length_us: (((end - start) * 1000.0) as i64).max(1),
+            },
+            (_, _, value) => Playhead {
+                position_us: (f64::from(value.unwrap_or(0.0).clamp(0.0, 1.0)) * 1e6) as i64,
+                sampled_ms: 0,
+                rate: 0.0,
+                length_us: 1_000_000,
+            },
+        }
+    }
 }
 
 /// One entry in a popup, in the order the extension listed them.
@@ -518,6 +568,23 @@ impl Check {
         if let Some(id) = &cell.wheel {
             self.since("wheel", 2)?;
             Self::id(id, "wheel")?;
+        }
+        if let Some(progress) = &cell.progress {
+            self.since("progress", 3)?;
+            if let Some(color) = progress.color {
+                self.role(color)?;
+            }
+            match (progress.value, progress.start, progress.end) {
+                (Some(value), None, None) if value.is_finite() => {}
+                (None, Some(start), Some(end))
+                    if start.is_finite() && end.is_finite() && start < end => {}
+                _ => {
+                    return Err(Invalid::Value(
+                        "a cell's `progress` has a finite `value`, or a `start` before its `end`"
+                            .into(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -977,6 +1044,55 @@ mod tests {
         for frame in frames {
             let error = malformed(&session(&[frame])[0]).to_owned();
             assert!(error.contains("needs protocol 2"), "{frame}: {error}");
+        }
+    }
+
+    #[test]
+    fn cell_progress_needs_protocol_3_and_one_way_to_say_where_it_is() {
+        let span = r#"{"cell": {"text": "a", "progress": {"start": 1000, "end": 61000.0, "color": "green"}}}"#;
+        let decoded = session(&[r#"{"hello":{"protocol":2}}"#, span]);
+        assert!(malformed(&decoded[1]).contains("needs protocol 3"));
+
+        let decoded = session(&[r#"{"hello":{"protocol":3}}"#, span]);
+        assert_eq!(decoded[0], Decoded::Hello(3));
+        let Decoded::Frame(frame) = &decoded[1] else {
+            panic!("{:?}", decoded[1]);
+        };
+        let playhead = frame.cell.as_ref().unwrap().progress.unwrap().playhead();
+        assert!((playhead.fraction(31_000) - 0.5).abs() < 1e-9);
+        assert_eq!(playhead.fraction(0), 0.0);
+        assert_eq!(playhead.fraction(120_000), 1.0);
+
+        let fixed = session(&[
+            r#"{"hello":{"protocol":3}}"#,
+            r#"{"cell": {"progress": {"value": 0.25}}}"#,
+        ]);
+        let Decoded::Frame(frame) = &fixed[1] else {
+            panic!("{:?}", fixed[1]);
+        };
+        let progress = frame.cell.as_ref().unwrap().progress.unwrap();
+        assert_eq!(progress.color, None);
+        assert!((progress.playhead().fraction(i64::MAX / 2) - 0.25).abs() < 1e-9);
+
+        // A span too wide to measure in microseconds is still a line.
+        let huge = session(&[
+            r#"{"hello":{"protocol":3}}"#,
+            r#"{"cell": {"progress": {"start": -9.2e18, "end": 9.2e18}}}"#,
+        ]);
+        let Decoded::Frame(frame) = &huge[1] else {
+            panic!("{:?}", huge[1]);
+        };
+        let playhead = frame.cell.as_ref().unwrap().progress.unwrap().playhead();
+        assert!((0.0..=1.0).contains(&playhead.fraction(0)));
+
+        for bad in [
+            r#"{"cell": {"progress": {}}}"#,
+            r#"{"cell": {"progress": {"start": 5, "end": 5}}}"#,
+            r#"{"cell": {"progress": {"start": 5}}}"#,
+            r#"{"cell": {"progress": {"value": 0.5, "start": 1, "end": 2}}}"#,
+        ] {
+            let decoded = session(&[r#"{"hello":{"protocol":3}}"#, bad]);
+            assert!(malformed(&decoded[1]).contains("`progress`"), "{bad}");
         }
     }
 

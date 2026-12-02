@@ -472,6 +472,24 @@ impl State {
                     .into()
             }
         };
+        let content = match cell.progress {
+            Some(progress) => crate::progress::underline(
+                content,
+                progress.playhead(),
+                ctx.palette.surface0,
+                // The accent, not the cell's own colour: a line in the text's
+                // colour under that text reads as part of it (a green run over
+                // a green line), not as how far along it is. A role tints it
+                // for a state worth noticing, a run near its limit.
+                match (connected, progress.color) {
+                    (true, Some(role)) => role.color(&ctx.palette),
+                    _ => ctx.palette.accent(),
+                },
+                ctx.height as f32,
+                ctx.scale,
+            ),
+            None => content,
+        };
         if cell.wheel.is_none() || !connected {
             return Some(content);
         }

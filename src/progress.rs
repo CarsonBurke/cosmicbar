@@ -58,10 +58,15 @@ impl Playhead {
         if pixels < 1.0 || self.rate <= 0.0 || self.length_us <= 0 {
             return None;
         }
-        let filled = (self.fraction(now_ms) * pixels).floor();
-        if filled >= pixels {
+        // Full is decided on the fraction, not the floored pixels: at a
+        // fractional scale a line measures a hair under a whole number of
+        // pixels, a full fill floors below it, and the line would ask for a
+        // frame every second forever after its end.
+        let fraction = self.fraction(now_ms);
+        if fraction >= 1.0 {
             return None;
         }
+        let filled = (fraction * pixels).floor();
         // Wall-clock microseconds of track per device pixel.
         let per_pixel_us = self.length_us as f64 / pixels / self.rate;
         let into_pixel_us =
@@ -342,6 +347,12 @@ mod tests {
             ..head(0, 100)
         };
         assert_eq!(far.fraction(i64::MAX), 1.0);
+    }
+
+    #[test]
+    fn a_finished_line_a_hair_off_a_whole_pixel_asks_for_nothing() {
+        assert_eq!(head(0, 100).next_pixel(200_000, 99.999_99), None);
+        assert_eq!(head(0, 100).next_pixel(200_000, 100.000_01), None);
     }
 
     #[test]

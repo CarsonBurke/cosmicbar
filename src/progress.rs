@@ -1,13 +1,14 @@
-//! A playback hairline under a bar cell: how far through the track it is.
+//! A hairline under a bar cell: how far through the track it is, or how far
+//! along an extension's subject is (a timed run toward its limit).
 //!
 //! The line moves without the bar doing anything. A message would rebuild every
 //! surface's view to move a few pixels on one of them, so instead the widget
 //! works out, on each frame it draws, when the fill will next cross a device
 //! pixel and asks for a redraw of its own surface at that instant. A long track
 //! on a narrow cell redraws every few seconds, a short one at most once a
-//! second ([`MIN_STEP`]), and nothing else on the bar is touched. When the
-//! track is not playing the cell does not draw the line at all, so nothing is
-//! scheduled.
+//! second ([`MIN_STEP`]), and nothing else on the bar is touched. A line that
+//! does not move (a paused track is not drawn at all; an extension's fixed
+//! value has no rate) schedules nothing.
 
 use std::time::Duration;
 
@@ -46,7 +47,7 @@ impl Playhead {
         if self.length_us <= 0 {
             return 0.0;
         }
-        let since_ms = (now_ms - self.sampled_ms).max(0) as f64;
+        let since_ms = now_ms.saturating_sub(self.sampled_ms).max(0) as f64;
         let position = self.position_us.max(0) as f64 + since_ms * 1000.0 * self.rate.max(0.0);
         (position / self.length_us as f64).clamp(0.0, 1.0)
     }
@@ -65,7 +66,9 @@ impl Playhead {
         let per_pixel_us = self.length_us as f64 / pixels / self.rate;
         let into_pixel_us =
             self.fraction(now_ms) * self.length_us as f64 / self.rate - filled * per_pixel_us;
-        let wait_us = (per_pixel_us - into_pixel_us).max(0.0);
+        // A line that has not started yet first waits for its start.
+        let until_start_us = self.sampled_ms.saturating_sub(now_ms).max(0) as f64 * 1000.0;
+        let wait_us = (per_pixel_us - into_pixel_us).max(0.0) + until_start_us;
         Some(Duration::from_micros(wait_us.ceil() as u64).max(MIN_STEP))
     }
 }
@@ -322,6 +325,23 @@ mod tests {
         // gets one.
         let short = head(0, 10);
         assert_eq!(short.next_pixel(0, 1000.0), Some(MIN_STEP));
+    }
+
+    #[test]
+    fn a_line_that_has_not_started_sleeps_until_it_does() {
+        // Starts an hour from now; 100 s over 100 pixels.
+        let later = Playhead {
+            sampled_ms: 3_600_000,
+            ..head(0, 100)
+        };
+        assert_eq!(later.fraction(0), 0.0);
+        assert_eq!(later.next_pixel(0, 100.0), Some(Duration::from_secs(3_601)));
+        // Extreme samples saturate rather than overflow.
+        let far = Playhead {
+            sampled_ms: i64::MIN,
+            ..head(0, 100)
+        };
+        assert_eq!(far.fraction(i64::MAX), 1.0);
     }
 
     #[test]

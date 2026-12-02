@@ -33,7 +33,9 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::futures::stream::{AbortHandle, Abortable, SelectAll, abortable};
 use cosmic::iced::futures::{SinkExt, Stream, StreamExt, channel::mpsc::Sender};
-use cosmic::iced::{Alignment, Length, Subscription};
+use cosmic::iced::advanced::widget::{Operation, Tree, tree};
+use cosmic::iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
+use cosmic::iced::{Alignment, Length, Rectangle, Size, Subscription, Vector};
 use cosmic::widget;
 use zbus::message::{Message as BusMessage, Type as MessageType};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -104,7 +106,13 @@ const BATTERY_WARNING: u8 = 35;
 pub enum Event {
     Snapshot(Arc<Snapshot>),
     /// BlueZ is gone or unreachable; the subscriber is retrying.
-    Unavailable,
+    Unavailable {
+        /// BlueZ's discovery sessions went with it: the daemon left the bus
+        /// or restarted, or the bar's connection to the bus closed. A session
+        /// that failed for any other reason - a tree read or a match rule
+        /// refused - leaves the bar's connection, and its scan, running.
+        scan_ended: bool,
+    },
     SetPowered(bool),
     /// Flip the adapter's power, whichever way it is set right now.
     TogglePowered,
@@ -253,11 +261,15 @@ impl State {
                     Task::none()
                 }
             }
-            Event::Unavailable => {
+            Event::Unavailable { scan_ended } => {
                 self.available = false;
                 self.busy = None;
                 // BlueZ ends a session with the client or daemon behind it.
-                self.ended();
+                // Otherwise the scan is still the bar's, and still the popup's
+                // to stop when it closes.
+                if scan_ended {
+                    self.ended();
+                }
                 Task::none()
             }
             Event::SetPowered(powered) => match self.adapter_path() {
@@ -608,11 +620,12 @@ impl State {
         if adapter.powered {
             let known = snapshot.known();
             if !known.is_empty() {
-                let mut block = popup::column().push(popup::section("devices", ctx));
-                for device in known {
-                    block = block.push(self.device_row(device, ctx));
-                }
-                card = card.block(block);
+                let rows = known
+                    .into_iter()
+                    .map(|device| (row_key(&device.path), self.device_row(device, ctx)));
+                card = card.block(keyed(
+                    std::iter::once((row_key(""), popup::section("devices", ctx).into())).chain(rows),
+                ));
             }
             // How much is in range is the neighbourhood's business, not the
             // bar's, so this is the block that scrolls.
@@ -642,8 +655,10 @@ impl State {
             (false, false) => Some((ICON_SEARCH, "search", Event::SetDiscovering(true))),
             (false, true) => None,
         };
+        // Present but empty while nothing searches, so the chip beside it
+        // keeps its index in this row, and with it its widget state.
         let status = widget::Row::new()
-            .push_maybe(searching.then(|| popup::detail("searching…", ctx)))
+            .push(popup::detail(if searching { "searching…" } else { "" }, ctx))
             .push_maybe(chip.map(|(glyph, verb, event)| {
                 popup::glyph_chip(glyph, verb, Chip::Plain, ctx, Some(event_message(event)))
             }))
@@ -651,21 +666,26 @@ impl State {
             .align_y(Alignment::Center)
             .into();
         let (named, unnamed) = snapshot.nearby();
-        let mut block = popup::column().push(popup::split(popup::section("nearby", ctx), [status]));
+        let mut block: Vec<(u64, Element<'a, Message>)> = vec![(
+            row_key(""),
+            popup::split(popup::section("nearby", ctx), [status]).into(),
+        )];
         for device in named {
-            block = block.push(self.device_row(device, ctx));
+            block.push((row_key(&device.path), self.device_row(device, ctx)));
         }
         // A device that advertises no name is a beacon, a tag or somebody
         // else's appliance far more often than it is something to pair, and
         // a row for each would be a list of addresses. Their count still
         // says the scan is hearing things.
         if unnamed > 0 {
-            block = block.push(
+            block.push((
+                row_key("unnamed"),
                 popup::detail(format!("+{unnamed} unnamed"), ctx)
-                    .class(cosmic::theme::Text::Color(ctx.palette.faint())),
-            );
+                    .class(cosmic::theme::Text::Color(ctx.palette.faint()))
+                    .into(),
+            ));
         }
-        block.into()
+        keyed(block)
     }
 
     /// One device: what kind of thing it is, its name, where its last call
@@ -1018,6 +1038,195 @@ fn explain(error: &str) -> String {
         .to_owned()
 }
 
+// ------------------------------------------------------------------ keyed rows
+
+/// The key a block's child keeps its widget state under: a device's object
+/// path, or a fixed name for the label and the lines around the rows.
+fn row_key(id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// A block of rows whose widget state - above all the keyboard focus - is
+/// kept by key rather than by position.
+///
+/// Rows move: a device that connects jumps to the top of the known devices,
+/// one that pairs leaves the nearby list, a scan inserts strangers anywhere
+/// in it. iced matches widget state to children by index, so the focus a
+/// pressed row held would land on whichever device took its place, and the
+/// next Enter would disconnect the wrong headset or pair a stranger's
+/// speaker. iced's own `keyed::Column` does not help here: it only
+/// recognises one run of insertions or removals, and a row moving within an
+/// unchanged list is diffed by index all the same.
+///
+/// So the column's child states are reordered by key before a plain column
+/// diffs them: a row that moved takes its own state along, a new one starts
+/// fresh, and a row that left the block takes its focus with it rather than
+/// passing it on.
+fn keyed<'a>(children: impl IntoIterator<Item = (u64, Element<'a, Message>)>) -> Element<'a, Message> {
+    let (keys, children): (Vec<u64>, Vec<Element<'a, Message>>) = children.into_iter().unzip();
+    Element::new(Keyed {
+        keys,
+        column: popup::column().extend(children).into(),
+    })
+}
+
+struct Keyed<'a> {
+    keys: Vec<u64>,
+    column: Element<'a, Message>,
+}
+
+/// What a child state of the column was last drawn for.
+struct KeyedState(Vec<u64>);
+
+/// `states`, last drawn for `old`, rearranged to line up with `new`: a key
+/// in both keeps its state, a new key gets an empty one that its widget's
+/// own diff fills in.
+fn rekey(states: Vec<Tree>, old: &[u64], new: &[u64]) -> Vec<Tree> {
+    let mut states: Vec<Option<Tree>> = states.into_iter().map(Some).collect();
+    new.iter()
+        .map(|key| {
+            old.iter()
+                .position(|old| old == key)
+                .and_then(|index| states.get_mut(index)?.take())
+                .unwrap_or_else(Tree::empty)
+        })
+        .collect()
+}
+
+impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Keyed<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<KeyedState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(KeyedState(self.keys.clone()))
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.column)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        let state = tree.state.downcast_mut::<KeyedState>();
+        if state.0 != self.keys
+            && let Some(column) = tree.children.first_mut()
+        {
+            let states = std::mem::take(&mut column.children);
+            column.children = rekey(states, &state.0, &self.keys);
+        }
+        state.0.clone_from(&self.keys);
+        tree.diff_children(std::slice::from_mut(&mut self.column));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.column.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.column.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &cosmic::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.column
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.column
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.column.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        self.column
+            .as_widget()
+            .mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.column.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>> {
+        self.column.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
 // ---------------------------------------------------------------- subscription
 
 /// One connection either way; `open` is part of the subscription's identity, so
@@ -1029,10 +1238,19 @@ fn events(open: &bool) -> impl Stream<Item = Message> + use<> {
         let mut attempt = 0usize;
         loop {
             let started = Instant::now();
-            if let Err(error) = session(&mut sender, detailed).await {
-                log::debug!("bluetooth: session ended: {error:#}");
-            }
-            let _ = sender.send(event_message(Event::Unavailable)).await;
+            // A session returns cleanly only when BlueZ's bus name changed
+            // owner; an error ends the bar's scan only if it took the bus
+            // connection the scan was started on with it.
+            let scan_ended = match session(&mut sender, detailed).await {
+                Ok(()) => true,
+                Err(error) => {
+                    log::debug!("bluetooth: session ended: {error:#}");
+                    connection_lost().await
+                }
+            };
+            let _ = sender
+                .send(event_message(Event::Unavailable { scan_ended }))
+                .await;
             if started.elapsed() >= STABLE_SESSION {
                 attempt = 0;
             }
@@ -1069,7 +1287,9 @@ async fn session_on(
     )
     .await?;
     if !has_owner(&conn, BLUEZ).await? {
-        let _ = sender.send(event_message(Event::Unavailable)).await;
+        let _ = sender
+            .send(event_message(Event::Unavailable { scan_ended: true }))
+            .await;
         log::debug!("bluetooth: waiting for {BLUEZ} on the bus");
         loop {
             let message = owner.next().await.context("bus stream ended")??;
@@ -1691,9 +1911,20 @@ fn new_owner(message: &BusMessage) -> Option<String> {
 /// session when the client that started it disconnects, so the connection that
 /// calls `StartDiscovery` has to outlive the click.
 async fn connection() -> anyhow::Result<Connection> {
-    static CONNECTION: tokio::sync::Mutex<Option<Connection>> = tokio::sync::Mutex::const_new(None);
     let mut slot = CONNECTION.lock().await;
     reuse_or_connect(&mut slot, Connection::system()).await
+}
+
+static CONNECTION: tokio::sync::Mutex<Option<Connection>> = tokio::sync::Mutex::const_new(None);
+
+/// Whether the connection the bar's calls go out on is gone, and every
+/// discovery session BlueZ held for it with it.
+async fn connection_lost() -> bool {
+    CONNECTION
+        .lock()
+        .await
+        .as_ref()
+        .is_none_or(Connection::is_closed)
 }
 
 async fn reuse_or_connect(
@@ -2053,6 +2284,45 @@ mod regression_tests {
         assert!(settled(refused("AlreadyConnected"), "AlreadyConnected").is_ok());
         assert!(settled(refused("Failed"), "AlreadyConnected").is_err());
         assert!(settled(Ok(()), "AlreadyConnected").is_ok());
+    }
+
+    #[test]
+    fn row_state_follows_its_device_through_a_reorder() {
+        use cosmic::iced::advanced::widget::Tree as WidgetTree;
+        let state = |key: u64| WidgetTree {
+            state: tree::State::new(key),
+            ..WidgetTree::empty()
+        };
+        let held = |tree: &WidgetTree| match &tree.state {
+            tree::State::Some(_) => Some(*tree.state.downcast_ref::<u64>()),
+            tree::State::None => None,
+        };
+        // [label, a, b, c]: c connects and moves to the top, b leaves, d
+        // arrives. Each keeps its own state, d starts without one, and
+        // nothing inherits b's.
+        let old = [0, 1, 2, 3];
+        let new = [0, 3, 1, 4];
+        let states = rekey(old.iter().map(|&key| state(key)).collect(), &old, &new);
+        let held: Vec<Option<u64>> = states.iter().map(held).collect();
+        assert_eq!(held, [Some(0), Some(3), Some(1), None]);
+    }
+
+    #[test]
+    fn a_failed_session_that_kept_the_bus_leaves_the_scan_to_stop() {
+        let mut state = state_with(Vec::new());
+        let _ = state.update(Event::Opened);
+        let _ = state.update(Event::Started(Ok(())));
+        // A tree read failed, but the connection the scan runs on is fine:
+        // BlueZ is still scanning for the bar, and closing has to stop it.
+        let _ = state.update(Event::Unavailable { scan_ended: false });
+        assert_eq!(state.update(Event::Closed).units(), 1);
+
+        let mut state = state_with(Vec::new());
+        let _ = state.update(Event::Opened);
+        let _ = state.update(Event::Started(Ok(())));
+        // BlueZ restarted: the session went with it.
+        let _ = state.update(Event::Unavailable { scan_ended: true });
+        assert_eq!(state.update(Event::Closed).units(), 0);
     }
 
     #[tokio::test]

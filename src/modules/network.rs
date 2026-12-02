@@ -32,7 +32,8 @@ use anyhow::Context as _;
 use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::futures::{SinkExt, Stream, StreamExt, channel::mpsc::Sender};
-use cosmic::iced::Subscription;
+use cosmic::iced::widget::keyed;
+use cosmic::iced::{Length, Subscription};
 use cosmic::widget;
 use zbus::message::{Message as BusMessage, Type as MessageType};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
@@ -249,6 +250,10 @@ pub struct State {
     details: bool,
     /// The list's overflow and the out-of-reach saved profiles are shown.
     more: bool,
+    /// The popup is on screen. A rate sample already queued when it closed
+    /// arrives after `Closed` cleared the chart, and is dropped rather than
+    /// starting the next opening's chart with a stale slot.
+    open: bool,
     /// The last join or disconnect started from a popup row, and how far it
     /// has got. Shown in that row; see [`Attempt`].
     attempt: Option<Attempt>,
@@ -267,10 +272,10 @@ struct Attempt {
     /// dropped instead of landing on the newer row.
     id: u64,
     row: Row,
-    /// The saved profile it acts on, if there is one yet. Every row showing
-    /// that profile (its saved row, and the nearby network it joins) is inert
-    /// while this is pending: a second press on either would be the same
-    /// request again.
+    /// The saved profile it acts on, if there is one yet. While this is
+    /// pending, the same change pressed again from any row showing that
+    /// profile (its saved row, or the nearby network it joins) is dropped as
+    /// a repeat; see [`State::repeats`].
     profile: Option<String>,
     /// What the row says once it worked.
     done: &'static str,
@@ -484,10 +489,12 @@ impl State {
                 self.attempt = None;
                 Task::none()
             }
+            Event::Rates { .. } if !self.open => Task::none(),
             Event::Rates { rx, tx } => {
                 let now = Instant::now();
                 let missed = self.sampled.replace(now).map_or(0, |then| {
-                    let slots = now.duration_since(then).as_secs_f64() / RATE_INTERVAL.as_secs_f64();
+                    let slots =
+                        now.duration_since(then).as_secs_f64() / RATE_INTERVAL.as_secs_f64();
                     (slots.round() as usize).saturating_sub(1).min(RATE_SLOTS)
                 });
                 self.rates = Some((rx, tx));
@@ -518,11 +525,13 @@ impl State {
                     activate(profile, device, specific).await
                 })
             }
-            Event::Join { device, ap, ssid } => {
-                self.start(Row::Nearby(ssid), None, "connecting…", CONNECTED, async move {
-                    add_and_activate(device, ap).await
-                })
-            }
+            Event::Join { device, ap, ssid } => self.start(
+                Row::Nearby(ssid),
+                None,
+                "connecting…",
+                CONNECTED,
+                async move { add_and_activate(device, ap).await },
+            ),
             Event::Deactivate { active, profile } => {
                 let row = Row::Saved(profile.clone());
                 let target = Some(profile);
@@ -530,7 +539,10 @@ impl State {
                     deactivate(active).await
                 })
             }
-            Event::Settled { attempt: id, result } => {
+            Event::Settled {
+                attempt: id,
+                result,
+            } => {
                 let Some(attempt) = self.attempt.as_mut().filter(|attempt| attempt.id == id) else {
                     return Task::none();
                 };
@@ -545,12 +557,14 @@ impl State {
                 Task::none()
             }
             Event::Opened => {
+                self.open = true;
                 if let Some(attempt) = self.attempt.as_mut() {
                     attempt.unseen = false;
                 }
                 Task::none()
             }
             Event::Closed => {
+                self.open = false;
                 self.details = false;
                 self.more = false;
                 // A scan that failed an hour ago is not news on the next
@@ -610,6 +624,13 @@ impl State {
         done: &'static str,
         call: impl Future<Output = anyhow::Result<()>> + Send + 'static,
     ) -> Task<Message> {
+        // Rows stay pressable while their call is out, so the keyboard focus
+        // that pressed one stays on it; the same request again is dropped
+        // here instead. The other direction is not a repeat: a disconnect
+        // pressed while the join is still out is how a hung join is undone.
+        if self.repeats(row.as_deref(), profile.as_deref(), done) {
+            return Task::none();
+        }
         self.error = None;
         self.attempts = self.attempts.wrapping_add(1);
         let id = self.attempts;
@@ -742,7 +763,9 @@ impl State {
         let link = snapshot.wifi_link();
         let glyph = match link {
             _ if snapshot.wifi.is_some() && !snapshot.wireless_enabled => ICON_WIFI_OFF,
-            Some(link) if link.path != snapshot.primary.as_ref().map_or("", |p| p.path.as_str()) => {
+            Some(link)
+                if link.path != snapshot.primary.as_ref().map_or("", |p| p.path.as_str()) =>
+            {
                 wifi_icon(link.ap.as_ref().map_or(0, |ap| ap.strength))
             }
             _ => bar,
@@ -824,21 +847,16 @@ impl State {
             .push_maybe(outcome);
         // A connection something else brought up is that thing's to end.
         // One still coming up can be: a join that hangs is exactly when the
-        // way out matters, so only a disconnect already out makes it inert.
+        // way out matters.
         let disconnect = (!active.external).then(|| {
-            let leaving = self.attempt_from(&rows).is_some_and(|attempt| {
-                attempt.outcome.is_pending() && attempt.done == DISCONNECTED
-            });
             popup::chip(
                 "disconnect",
                 Chip::Plain,
                 ctx,
-                (!leaving).then(|| {
-                    event_message(Event::Deactivate {
-                        active: active.path.clone(),
-                        profile: active.profile.clone(),
-                    })
-                }),
+                Some(event_message(Event::Deactivate {
+                    active: active.path.clone(),
+                    profile: active.profile.clone(),
+                })),
             )
         });
 
@@ -881,8 +899,16 @@ impl State {
             )
         };
         let legend = widget::Row::new()
-            .push(reading(ICON_DOWN, self.rates.map(|(rx, _)| rx), palette.blue))
-            .push(reading(ICON_UP, self.rates.map(|(_, tx)| tx), palette.mauve))
+            .push(reading(
+                ICON_DOWN,
+                self.rates.map(|(rx, _)| rx),
+                palette.blue,
+            ))
+            .push(reading(
+                ICON_UP,
+                self.rates.map(|(_, tx)| tx),
+                palette.mauve,
+            ))
             .spacing(popup::ROW_GAP)
             .align_y(cosmic::iced::Alignment::Center);
         let fold = popup::glyph_chip(
@@ -916,12 +942,16 @@ impl State {
         if wifi.is_none() && lists.saved.is_empty() {
             return None;
         }
-        let mut column = popup::column();
+        // Everything the fold shows or hides goes in `rows`, and the fold's
+        // chip after it in a column of its own: a widget's state follows its
+        // index in its column, and a chip whose index moved with every row
+        // it unfolded would hand its keyboard focus to one of them.
+        let mut rows = popup::column();
         let mut hidden = Vec::new();
         if let Some(wifi) = wifi {
-            column = column.push(popup::section("networks", ctx));
+            rows = rows.push(popup::section("networks", ctx));
             if lists.networks.is_empty() {
-                column = column.push(popup::detail(
+                rows = rows.push(popup::detail(
                     match snapshot.aps.is_empty() {
                         true => "scanning…",
                         false => "no other networks",
@@ -933,9 +963,13 @@ impl State {
                 true => usize::MAX,
                 false => NETWORK_LIMIT,
             };
-            for &ap in lists.networks.iter().take(shown) {
-                column = column.push(self.network(ap, wifi, snapshot, ctx));
-            }
+            let networks = lists.networks.iter().take(shown).fold(
+                keyed::Column::new().spacing(popup::GAP).width(Length::Fill),
+                |networks, &ap| {
+                    networks.push(row_key(&ap.ssid), self.network(ap, wifi, snapshot, ctx))
+                },
+            );
+            rows = rows.push(networks);
             let over = lists.networks.len().saturating_sub(NETWORK_LIMIT);
             if over > 0 {
                 hidden.push(format!("{over} more"));
@@ -943,27 +977,27 @@ impl State {
         }
         if !lists.saved.is_empty() {
             if self.more {
-                column = column.push(popup::section("saved", ctx));
+                rows = rows.push(popup::section("saved", ctx));
                 for &profile in &lists.saved {
-                    column = column.push(self.saved(profile, ctx));
+                    rows = rows.push(self.saved(profile, ctx));
                 }
             }
             hidden.push(format!("{} saved", lists.saved.len()));
         }
-        if !hidden.is_empty() {
+        let fold = (!hidden.is_empty()).then(|| {
             let (glyph, label) = match self.more {
                 true => (ICON_FOLD, "show less".to_string()),
                 false => (ICON_UNFOLD, hidden.join(" · ")),
             };
-            column = column.push(popup::glyph_chip(
+            popup::glyph_chip(
                 glyph,
                 label,
                 Chip::Plain,
                 ctx,
                 Some(event_message(Event::More)),
-            ));
-        }
-        Some(column.into())
+            )
+        });
+        Some(popup::column().push(rows).push_maybe(fold).into())
     }
 
     /// One network in range. The row is the action: a saved network joins,
@@ -982,7 +1016,7 @@ impl State {
             .chain(ap.profile.as_deref().map(Row::Saved))
             .collect();
         let press = match (&ap.profile, ap.security) {
-            _ if ap.active || self.busy(row, ap.profile.as_deref()) => None,
+            _ if ap.active => None,
             (Some(profile), _) => Some(Event::Activate {
                 profile: profile.clone(),
                 device: wifi.path.clone(),
@@ -1024,15 +1058,14 @@ impl State {
             .find(|active| active.ap.as_ref().is_some_and(|link| link.ssid == ap.ssid))
             .filter(|_| ap.active);
         if let Some(link) = link {
-            facts.push(self.action(
-                ctx,
+            facts.push(popup::chip(
                 "disconnect",
-                Some(&link.profile),
-                Row::Saved(&link.profile),
-                Event::Deactivate {
+                Chip::Plain,
+                ctx,
+                Some(event_message(Event::Deactivate {
                     active: link.path.clone(),
                     profile: link.profile.clone(),
-                },
+                })),
             ));
         }
         if ap.active {
@@ -1113,8 +1146,7 @@ impl State {
         // off here would be undone by its daemon, or break it. So it has no
         // switch, only the word that it is up; a dimmed switch read as off.
         let external = active.is_some_and(|active| active.external);
-        let press = (!external && !self.busy(row, Some(&profile.path)))
-            .then(|| event_message(event));
+        let press = (!external).then(|| event_message(event));
         let mut facts = vec![kind_name(&profile.kind).to_string()];
         if let Some(rate) = active.and_then(link_rate) {
             facts.push(rate);
@@ -1160,7 +1192,7 @@ impl State {
             _ => (ICON_OTHER, kind_name(&profile.kind), true),
         };
         let on = profile.active.is_some();
-        let press = (pressable && !on && !self.busy(row, Some(&profile.path))).then(|| {
+        let press = (pressable && !on).then(|| {
             event_message(Event::Activate {
                 profile: profile.path.clone(),
                 device: "/".into(),
@@ -1169,36 +1201,28 @@ impl State {
             })
         });
         popup::row(
-            identity(glyph, profile, why.into(), on, self.outcome(&[row], ctx), ctx),
+            identity(
+                glyph,
+                profile,
+                why.into(),
+                on,
+                self.outcome(&[row], ctx),
+                ctx,
+            ),
             ctx.palette,
             press,
         )
     }
 
-    /// Whether a call on `profile`, or one started from `row`, is still out.
-    /// Its rows are inert meanwhile: a second press would be the same request
-    /// again, and the affordance stays where it was rather than vanishing.
-    fn busy(&self, row: Row<&str>, profile: Option<&str>) -> bool {
+    /// Whether a change toward `done`, on `profile` or started from `row`,
+    /// is still out: pressing for it again would only send it twice.
+    fn repeats(&self, row: Row<&str>, profile: Option<&str>, done: &str) -> bool {
         self.attempt.as_ref().is_some_and(|attempt| {
             attempt.outcome.is_pending()
+                && attempt.done == done
                 && (attempt.row.as_deref() == row
                     || profile.is_some_and(|profile| attempt.profile.as_deref() == Some(profile)))
         })
-    }
-
-    /// A chip that acts on `profile` from `row`, inert while a call on either
-    /// is in flight: the affordance stays where it was instead of the row
-    /// reflowing around a button that vanished.
-    fn action<'a>(
-        &self,
-        ctx: &Ctx,
-        label: &'a str,
-        profile: Option<&str>,
-        row: Row<&str>,
-        event: Event,
-    ) -> Element<'a, Message> {
-        let busy = self.busy(row, profile);
-        popup::chip(label, Chip::Plain, ctx, (!busy).then(|| event_message(event)))
     }
 }
 
@@ -1346,10 +1370,18 @@ impl Snapshot {
             ctx,
         ));
         if !active.device.iface.is_empty() {
-            rows = rows.push(popup::detail_row("interface", active.device.iface.as_str(), ctx));
+            rows = rows.push(popup::detail_row(
+                "interface",
+                active.device.iface.as_str(),
+                ctx,
+            ));
         }
         if !active.ip4.addresses.is_empty() {
-            rows = rows.push(popup::detail_row("ipv4", active.ip4.addresses.join(", "), ctx));
+            rows = rows.push(popup::detail_row(
+                "ipv4",
+                active.ip4.addresses.join(", "),
+                ctx,
+            ));
         }
         if let Some(gateway) = &active.ip4.gateway {
             rows = rows.push(popup::detail_row("gateway", gateway.as_str(), ctx));
@@ -1455,9 +1487,15 @@ impl Snapshot {
     }
 
     /// One row per SSID: the connected one first, then the ones a press
-    /// joins outright (saved), then the rest, each by strength. A weak saved
-    /// network outranks a strong stranger, because it is the one that is
-    /// actually a press away.
+    /// joins outright (saved), then the rest. A weak saved network outranks a
+    /// strong stranger, because it is the one that is actually a press away.
+    ///
+    /// Within each, by the signal glyph's level and then by name, not by raw
+    /// strength. Every row is a one-press join, and strength wobbles with
+    /// every scan: sorted by it, the row under the pointer or the keyboard
+    /// focus would turn into another network between aiming and pressing.
+    /// A level only changes when the glyph drawn beside it does, so a row
+    /// moves only when it visibly has a reason to.
     fn sort_aps(&mut self) {
         self.aps.sort_by(|a, b| {
             a.ssid
@@ -1470,7 +1508,7 @@ impl Snapshot {
             b.active
                 .cmp(&a.active)
                 .then(b.profile.is_some().cmp(&a.profile.is_some()))
-                .then(b.strength.cmp(&a.strength))
+                .then(level(b.strength).cmp(&level(a.strength)))
                 .then(a.ssid.cmp(&b.ssid))
         });
     }
@@ -1506,8 +1544,24 @@ fn mutate(call: impl Future<Output = anyhow::Result<()>> + Send + 'static) -> Ta
 }
 
 fn wifi_icon(strength: u8) -> &'static str {
-    // waybar picked one of four icons by `strength / 25`.
-    ICON_WIFI[((strength as usize) / 25).min(ICON_WIFI.len() - 1)]
+    ICON_WIFI[level(strength)]
+}
+
+/// Which of the four signal glyphs `strength` draws: waybar picked one by
+/// `strength / 25`.
+fn level(strength: u8) -> usize {
+    (strength as usize / 25).min(ICON_WIFI.len() - 1)
+}
+
+/// A key that follows one network's row through the list, whatever index it
+/// lands at: keyed by name, a network that appears above it in a scan
+/// inserts a row rather than handing its widget state (the keyboard focus
+/// among it) to the network that used to be below.
+fn row_key(ssid: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    ssid.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Wifi band from an access point's channel frequency.
@@ -1571,11 +1625,12 @@ fn identity<'a>(
     let palette = ctx.palette;
     widget::Row::new()
         .push(
-            crate::theme::glyph_text(glyph, ctx.body())
-                .class(cosmic::theme::Text::Color(match on {
+            crate::theme::glyph_text(glyph, ctx.body()).class(cosmic::theme::Text::Color(
+                match on {
                     true => palette.green,
                     false => palette.muted(),
-                })),
+                },
+            )),
         )
         .push(
             popup::lines()
@@ -2100,7 +2155,8 @@ async fn read_active(bus: &Bus, path: &str, devices: &HashMap<String, Device>) -
         id: string_of(&props, "Id").unwrap_or_default(),
         kind: string_of(&props, "Type").unwrap_or_default(),
         state: u32_of(&props, "State").unwrap_or(0),
-        external: u32_of(&props, "StateFlags").is_some_and(|flags| flags & ACTIVATION_EXTERNAL != 0),
+        external: u32_of(&props, "StateFlags")
+            .is_some_and(|flags| flags & ACTIVATION_EXTERNAL != 0),
         device,
         ..Active::default()
     };
@@ -2365,8 +2421,7 @@ async fn add_and_activate(device: String, ap: String) -> anyhow::Result<()> {
         )
         .await
         .context("joining the network")?;
-    let result = match tokio::time::timeout(ACTIVATION_LIMIT, settle(&bus, active.as_str())).await
-    {
+    let result = match tokio::time::timeout(ACTIVATION_LIMIT, settle(&bus, active.as_str())).await {
         Ok(result) => result,
         Err(_) => Err(anyhow::anyhow!(
             "no answer after {}s",
@@ -2425,7 +2480,6 @@ async fn set_wireless(enabled: bool) -> anyhow::Result<()> {
         .context("setting WirelessEnabled")?;
     Ok(())
 }
-
 
 fn objpath(path: &str) -> anyhow::Result<ObjectPath<'static>> {
     ObjectPath::try_from(path.to_owned()).with_context(|| format!("bad object path {path}"))
@@ -2578,7 +2632,9 @@ mod tests {
         assert!(matches!(verdict(ACTIVE_ACTIVATED, None), Some(Ok(()))));
         let failure = verdict(ACTIVE_DEACTIVATED, Some(9)).unwrap().unwrap_err();
         assert_eq!(failure.to_string(), "no password or secrets");
-        let unknown = verdict(ACTIVE_DEACTIVATING, Some(999)).unwrap().unwrap_err();
+        let unknown = verdict(ACTIVE_DEACTIVATING, Some(999))
+            .unwrap()
+            .unwrap_err();
         assert_eq!(unknown.to_string(), "the connection failed");
     }
 
@@ -2622,7 +2678,10 @@ mod tests {
             Outcome::Failed("no password or secrets".into())
         );
         let _ = state.update(Event::Closed);
-        assert!(state.attempt.is_none(), "a settled answer goes with the popup");
+        assert!(
+            state.attempt.is_none(),
+            "a settled answer goes with the popup"
+        );
     }
 
     #[test]
@@ -2897,7 +2956,10 @@ mod tests {
     }
 
     fn paths<'a>(profiles: &[&'a Profile]) -> Vec<&'a str> {
-        profiles.iter().map(|profile| profile.path.as_str()).collect()
+        profiles
+            .iter()
+            .map(|profile| profile.path.as_str())
+            .collect()
     }
 
     #[test]
@@ -2938,37 +3000,94 @@ mod tests {
     }
 
     #[test]
-    fn a_press_makes_every_row_for_the_same_profile_inert_until_it_answers() {
+    fn a_repeated_press_is_dropped_while_the_first_is_out() {
         let mut state = State::default();
-        let _ = state.update(Event::Activate {
+        let join = || Event::Activate {
             profile: "/cafe".into(),
             device: "/device/1".into(),
             specific: "/ap/3".into(),
             row: Row::Nearby("cafe".into()),
+        };
+        let _ = state.update(join());
+        let first = state.attempt.as_ref().unwrap().id;
+        // The row stays pressable for the keyboard's sake; a second press,
+        // from it or from the profile's saved row, is the same request.
+        let _ = state.update(join());
+        let _ = state.update(Event::Activate {
+            profile: "/cafe".into(),
+            device: "/".into(),
+            specific: "/".into(),
+            row: Row::Saved("/cafe".into()),
         });
-        assert!(state.busy(Row::Nearby("cafe"), Some("/cafe")));
-        assert!(state.busy(Row::Saved("/cafe"), Some("/cafe")));
-        assert!(!state.busy(Row::Nearby("stranger"), None));
+        assert_eq!(state.attempt.as_ref().unwrap().id, first);
+
+        // Leaving is not a repeat of joining: it is how a hung join ends.
+        let _ = state.update(Event::Deactivate {
+            active: "/active/1".into(),
+            profile: "/cafe".into(),
+        });
+        let leaving = state.attempt.as_ref().unwrap().id;
+        assert_ne!(leaving, first);
+        let _ = state.update(Event::Deactivate {
+            active: "/active/1".into(),
+            profile: "/cafe".into(),
+        });
+        assert_eq!(state.attempt.as_ref().unwrap().id, leaving);
 
         // A network nothing is saved for has only its row to go by.
-        let _ = state.update(Event::Join {
+        let open = || Event::Join {
             device: "/device/1".into(),
             ap: "/ap/9".into(),
             ssid: "library".into(),
-        });
-        assert!(state.busy(Row::Nearby("library"), None));
-        assert!(!state.busy(Row::Nearby("cafe"), Some("/cafe")));
-        let id = state.attempt.as_ref().unwrap().id;
+        };
+        let _ = state.update(open());
+        let library = state.attempt.as_ref().unwrap().id;
+        let _ = state.update(open());
+        assert_eq!(state.attempt.as_ref().unwrap().id, library);
         let _ = state.update(Event::Settled {
-            attempt: id,
-            result: Ok(()),
+            attempt: library,
+            result: Err("the connection failed".into()),
         });
-        assert!(!state.busy(Row::Nearby("library"), None));
+        // Answered: pressing again is a retry, not a repeat.
+        let _ = state.update(open());
+        assert_ne!(state.attempt.as_ref().unwrap().id, library);
+    }
+
+    #[test]
+    fn a_sample_queued_before_the_close_does_not_land_after_it() {
+        let mut state = State::default();
+        let _ = state.update(Event::Opened);
+        let _ = state.update(Event::Rates { rx: 5.0, tx: 1.0 });
+        let _ = state.update(Event::Closed);
+        let _ = state.update(Event::Rates { rx: 7.0, tx: 2.0 });
+        assert!(state.rates.is_none() && state.rx.all().is_empty());
+    }
+
+    #[test]
+    fn rows_hold_their_place_while_strength_wobbles_inside_a_glyph_level() {
+        let mut snapshot = Snapshot {
+            aps: vec![named("beta", 74, None), named("alpha", 51, None)],
+            ..Snapshot::default()
+        };
+        snapshot.sort_aps();
+        let order = |snapshot: &Snapshot| -> Vec<String> {
+            snapshot.aps.iter().map(|ap| ap.ssid.clone()).collect()
+        };
+        assert_eq!(order(&snapshot), ["alpha", "beta"]);
+        snapshot.aps[0].strength = 60;
+        snapshot.aps[1].strength = 52;
+        snapshot.sort_aps();
+        assert_eq!(order(&snapshot), ["alpha", "beta"]);
+        // Crossing into another glyph is a visible reason to move.
+        snapshot.aps[1].strength = 80;
+        snapshot.sort_aps();
+        assert_eq!(order(&snapshot), ["beta", "alpha"]);
     }
 
     #[test]
     fn the_folds_and_the_traffic_start_over_with_each_opening() {
         let mut state = State::default();
+        let _ = state.update(Event::Opened);
         let _ = state.update(Event::Details);
         let _ = state.update(Event::More);
         let _ = state.update(Event::Rates {
@@ -3028,6 +3147,7 @@ mod tests {
     #[test]
     fn the_chart_starts_over_when_the_sampled_link_changes() {
         let mut state = State::default();
+        let _ = state.update(Event::Opened);
         let _ = state.update(Event::Snapshot(on("wlan0")));
         let _ = state.update(Event::Rates { rx: 5.0, tx: 1.0 });
         // A snapshot of the same link keeps the chart going.

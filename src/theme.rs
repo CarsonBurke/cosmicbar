@@ -562,25 +562,42 @@ fn cell_ringed(text_color: Color, ring_color: Color, radius: [f32; 4]) -> cosmic
 
 /// Font used for normal bar text.
 ///
-/// COSMIC resolves this from the desktop's interface-font setting. Keeping the
-/// family intact here means the bar follows the system instead of replacing it
-/// with a bar-specific face; only the configured weight is adjusted.
-pub fn font(bold: bool) -> Font {
+/// Unless the config names a family, COSMIC resolves this from the desktop's
+/// interface-font setting, so the bar follows the system instead of replacing
+/// it with a bar-specific face; only the configured weight is adjusted.
+pub fn font(family: Option<&str>, bold: bool) -> Font {
     let mut font = cosmic::font::default();
+    if let Some(family) = family {
+        font.family = Family::Name(intern(family));
+    }
     font.weight = if bold { Weight::Bold } else { Weight::Normal };
     font
 }
 
-/// Nerd-font family used for glyph icons.
+/// A family name as the `'static` str a [`Font`] holds. Each distinct name is
+/// leaked once, however often the config is reloaded with it.
+fn intern(name: &str) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut names = NAMES.lock().expect("font name table poisoned");
+    if let Some(&known) = names.iter().find(|&&known| known == name) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(name.into());
+    names.push(leaked);
+    leaked
+}
+
+/// Nerd-font family used for glyph icons, `CommitMono Nerd Font Mono` unless
+/// the config names another.
 ///
 /// The *Mono* variant matters. In the plain `CommitMono Nerd Font`, every icon
 /// advances one cell (0.6em) but its ink is drawn at its natural width - 0.5em
 /// for a thermometer, a full 1.0em for the wifi fan, which overflows the cell by
 /// 0.4em and crowds whatever follows it. The Mono variant squeezes every icon to
 /// the cell (ink 0.599em of a 0.600em advance, side bearings 0.001em).
-pub fn icon_font(bold: bool) -> Font {
+pub fn icon_font(family: &str, bold: bool) -> Font {
     Font {
-        family: Family::Name("CommitMono Nerd Font Mono"),
+        family: Family::Name(intern(family)),
         weight: if bold { Weight::Bold } else { Weight::Normal },
         ..Font::DEFAULT
     }
@@ -588,24 +605,24 @@ pub fn icon_font(bold: bool) -> Font {
 
 /// Fonts follow both startup configuration and live configuration reloads.
 static SYSTEM_FONT: std::sync::LazyLock<std::sync::RwLock<Font>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(font(true)));
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(font(None, true)));
 
-pub fn set_font(font: Font) {
-    *SYSTEM_FONT.write().expect("system font lock poisoned") = font;
+/// Apply the config's text and icon fonts, at startup and on every reload.
+pub fn set_fonts(config: &crate::config::Config) {
+    let bold = config.font_weight_bold;
+    *SYSTEM_FONT.write().expect("system font lock poisoned") = font(config.font.as_deref(), bold);
+    *ICON_FONT.write().expect("icon font lock poisoned") = icon_font(&config.icon_font, bold);
 }
 
-fn bar_font() -> Font {
+pub fn bar_font() -> Font {
     *SYSTEM_FONT.read().expect("system font lock poisoned")
 }
 
 /// The icon font, updated so icon-only widgets use the configured
 /// weight without changing the system font used by normal text.
-static ICON_FONT: std::sync::LazyLock<std::sync::RwLock<Font>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(icon_font(true)));
-
-pub fn set_icon_font(font: Font) {
-    *ICON_FONT.write().expect("icon font lock poisoned") = font;
-}
+static ICON_FONT: std::sync::LazyLock<std::sync::RwLock<Font>> = std::sync::LazyLock::new(|| {
+    std::sync::RwLock::new(icon_font("CommitMono Nerd Font Mono", true))
+});
 
 fn bar_icon_font() -> Font {
     *ICON_FONT.read().expect("icon font lock poisoned")

@@ -542,7 +542,9 @@ impl cosmic::Application for Bar {
         let open = self.open();
         let mut subscriptions = self.modules.subscriptions(&self.config, open);
 
-        subscriptions.push(tick(self.modules.fast_tick(&self.config, open)));
+        subscriptions.push(tick(
+            self.config.clock_shows_seconds() || self.modules.fast_tick(&self.config, open),
+        ));
 
         subscriptions.push(crate::control::subscription());
         subscriptions.push(Config::watch());
@@ -670,6 +672,9 @@ impl Bar {
             now_ms: self.now.timestamp().as_millisecond(),
             font_size: self.config.font_size,
             terminal: self.config.terminal.clone(),
+            launcher: self.config.launcher.clone(),
+            launcher_icon: self.config.launcher_icon.clone(),
+            time_format: self.config.time_format.clone(),
             taskbar_scope: self.config.taskbar_scope,
             width: bar.and_then(|bar| bar.width),
             scale: bar.map_or(1.0, |bar| bar.scale),
@@ -745,8 +750,7 @@ impl Bar {
     /// changed, and a popup for a module that is no longer placed is dropped.
     fn reload(&mut self) -> Task<Message> {
         let previous = std::mem::replace(&mut self.config, Config::load());
-        crate::theme::set_font(crate::theme::font(self.config.font_weight_bold));
-        crate::theme::set_icon_font(crate::theme::icon_font(self.config.font_weight_bold));
+        crate::theme::set_fonts(&self.config);
         self.modules.sync_extensions(&self.config);
         self.modules.configure(&self.config);
         // The brightness modes file is edited by hand as well as by the popup.

@@ -1,4 +1,5 @@
-//! Pending package updates on Arch/CachyOS.
+//! Pending package updates on Arch and its derivatives. Without pacman the
+//! module never checks and its cell stays hidden.
 //!
 //! `checkupdates` (pacman-contrib) is the only correct way to ask this without
 //! root: it syncs a *private* copy of the repository databases into
@@ -22,8 +23,7 @@
 //! Neither ever runs on the UI thread: both live in the subscription task, and
 //! the popup's "check now" goes through a `Task::future`.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use cosmic::Element;
@@ -34,6 +34,7 @@ use cosmic::iced::{Alignment, Subscription};
 use crate::bar::Message;
 use crate::modules::{Ctx, ModuleEvent};
 use crate::popup::{self, Card, Chip};
+use crate::programs::installed;
 use crate::theme::Island;
 
 /// waybar painted `#custom-system_update` `@tray`, which is `@mantle`.
@@ -107,7 +108,7 @@ pub enum Event {
     /// Popup: open the upgrade in a terminal. The terminal comes from `Ctx`,
     /// which only the view side has, so the event carries it.
     Upgrade {
-        terminal: String,
+        terminal: crate::programs::Terminal,
     },
     /// The upgrade terminal could not be started.
     SpawnFailed(String),
@@ -123,8 +124,13 @@ pub struct State {
 impl State {
     /// The timers live here rather than in the bar's tick so a slow mirror can
     /// never stall a frame. Popup state changes nothing about what has to be
-    /// checked, so `open` is unused.
+    /// checked, so `open` is unused. Off pacman there is nothing to ask, and
+    /// no report leaves the cell hidden rather than failing every half hour.
     pub fn subscription(&self, _open: bool) -> Subscription<Message> {
+        static PACMAN: LazyLock<bool> = LazyLock::new(|| installed("pacman"));
+        if !*PACMAN {
+            return Subscription::none();
+        }
         Subscription::run(stream).map(event_message)
     }
 
@@ -161,20 +167,17 @@ impl State {
 
     /// Open the upgrade in a terminal, the way `system-update.sh` did when
     /// waybar ran it under kitty.
-    fn upgrade_task(terminal: String, helper: Option<&'static str>) -> Task<Message> {
+    fn upgrade_task(
+        terminal: crate::programs::Terminal,
+        helper: Option<&'static str>,
+    ) -> Task<Message> {
         // `system-update.sh` ran `sudo pacman -Syu`, then the helper, then a
         // notification and a keypress so the log stays readable. Reproducing
         // that needs one command line for the terminal to run; it is a launch,
         // not a data source.
         let script = upgrade_script(helper);
         Task::future(async move {
-            let spawned = tokio::process::Command::new(&terminal)
-                .arg("-e")
-                .arg("sh")
-                .arg("-c")
-                .arg(&script)
-                .status()
-                .await;
+            let spawned = terminal.command(["sh", "-c", &script]).status().await;
             cosmic::Action::App(event_message(match spawned {
                 // The terminal closed, so the upgrade is over either way:
                 // re-check instead of leaving the old count on the bar.
@@ -417,7 +420,7 @@ fn local_db_mtime() -> Option<SystemTime> {
 /// One full check: repository updates, plus AUR updates when a helper exists.
 async fn check() -> Report {
     let checked_ms = jiff::Timestamp::now().as_millisecond();
-    let helper = HELPERS.into_iter().find(|helper| which(helper).is_some());
+    let helper = HELPERS.into_iter().find(|helper| installed(helper));
 
     let repo = match repo_updates().await {
         Ok(repo) => repo,
@@ -449,7 +452,7 @@ async fn check() -> Report {
 }
 
 async fn repo_updates() -> Result<Vec<Update>, String> {
-    if which("checkupdates").is_some() {
+    if installed("checkupdates") {
         return run("checkupdates", &[]).await.map(|output| parse(&output));
     }
     // No pacman-contrib: fall back to the plain query, which reports against
@@ -535,13 +538,6 @@ fn parse(output: &str) -> Vec<Update> {
 }
 
 /// `PATH` lookup, so an absent helper costs nothing but a few `stat` calls.
-fn which(program: &str) -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(program))
-        .find(|candidate| Path::new(candidate).is_file())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

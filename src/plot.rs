@@ -379,7 +379,11 @@ impl<const N: usize> Graph<'_, N> {
                 ),
                 color: mark.color,
                 size: MARK_LABEL_SIZE.into(),
-                font: crate::theme::font(false),
+                // The bar's family at regular weight: a mark's label is small print.
+                font: cosmic::iced::Font {
+                    weight: cosmic::iced::font::Weight::Normal,
+                    ..crate::theme::bar_font()
+                },
                 align_x: match right {
                     true => cosmic::iced::advanced::text::Alignment::Right,
                     false => cosmic::iced::advanced::text::Alignment::Left,

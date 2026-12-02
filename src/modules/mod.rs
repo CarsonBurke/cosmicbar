@@ -65,7 +65,13 @@ pub struct Ctx {
     pub now_ms: i64,
     pub font_size: f32,
     /// Terminal to use for modules that open a TUI.
-    pub terminal: String,
+    pub terminal: crate::programs::Terminal,
+    /// The application launcher, when there is one.
+    pub launcher: Option<std::sync::Arc<[String]>>,
+    /// The launcher cell's glyph, when the config sets one.
+    pub launcher_icon: Option<std::sync::Arc<str>>,
+    /// strftime format of the `time` cell.
+    pub time_format: std::sync::Arc<str>,
     /// Which windows the taskbar strip lists.
     pub taskbar_scope: crate::config::TaskbarScope,
     /// Logical width of the bar this frame is drawn for, once the compositor
@@ -611,6 +617,8 @@ impl Modules {
         );
         self.taskbar.configure(needs, taskbar);
         self.group.configure(config);
+        self.date
+            .configure(config.date_format.clone(), &jiff::Zoned::now());
     }
 
     /// One niri event, for both modules drawn from it. Both keep their own

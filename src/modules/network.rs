@@ -177,7 +177,7 @@ pub enum Event {
     /// bar cell has no room to say which way it meant.
     ToggleWireless,
     /// A brand-new SSID needs a passphrase prompt, which belongs in a TUI.
-    Nmtui(String),
+    Nmtui(crate::programs::Terminal),
     /// Result of a mutation, so a failure is visible instead of silent.
     Done(Result<(), String>),
     /// How the activation or deactivation numbered `attempt` ended.
@@ -484,7 +484,7 @@ impl State {
                 None => Task::none(),
             },
             Event::Nmtui(terminal) => Task::batch([
-                mutate(async move { spawn(&terminal, "nmtui").await }),
+                mutate(async move { terminal.run("nmtui").await }),
                 close_popup(),
             ]),
             Event::Done(result) => {
@@ -1844,19 +1844,6 @@ async fn set_wireless(enabled: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Waybar opened its TUI helpers the same way: `<terminal> -e <program>`.
-async fn spawn(terminal: &str, program: &str) -> anyhow::Result<()> {
-    let status = tokio::process::Command::new(terminal)
-        .arg("-e")
-        .arg(program)
-        .status()
-        .await
-        .with_context(|| format!("spawning {terminal} -e {program}"))?;
-    if !status.success() {
-        anyhow::bail!("{terminal} -e {program}: {status}");
-    }
-    Ok(())
-}
 
 fn objpath(path: &str) -> anyhow::Result<ObjectPath<'static>> {
     ObjectPath::try_from(path.to_owned()).with_context(|| format!("bad object path {path}"))

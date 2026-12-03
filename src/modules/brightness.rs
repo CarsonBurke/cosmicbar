@@ -100,17 +100,47 @@ pub struct Found {
     /// DRM connector (`DP-1`), when the backend reports it: lets each bar show
     /// and scroll the display it is actually drawn on.
     connector: Option<String>,
+    /// The monitor's EDID identity, `MFG:MODEL:SERIAL`, when it names this
+    /// monitor alone. Connector names are not stable — a reboot, a kernel or a
+    /// GPU driver can turn `DP-1` into `DP-4` — but the EDID travels with the
+    /// monitor, so modes are keyed by it.
+    identity: Option<String>,
     percent: u32,
 }
 
 impl Found {
-    /// Keep existing panel mode keys (the backlight device name), while
-    /// external monitors use their connector when available.
+    /// What a mode stores this display's level under: the backlight device
+    /// name for a panel, and for a monitor its EDID identity, else its
+    /// connector, else its model.
     fn key(&self) -> &str {
         match self.sink {
             Sink::Backlight { .. } => &self.label,
-            Sink::Ddc { .. } => self.connector.as_deref().unwrap_or(&self.label),
+            Sink::Ddc { .. } => self
+                .identity
+                .as_deref()
+                .or(self.connector.as_deref())
+                .unwrap_or(&self.label),
         }
+    }
+
+    /// This display's level in `levels`. Modes saved before monitors were keyed
+    /// by identity name their connector instead, so that is the fallback.
+    fn level_in(&self, levels: &BTreeMap<String, u32>) -> Option<u32> {
+        levels
+            .get(self.key())
+            .or_else(|| self.connector.as_deref().and_then(|key| levels.get(key)))
+            .copied()
+    }
+
+    /// Whether `key` is what a mode would name this display by.
+    fn answers_to(&self, key: &str) -> bool {
+        self.key() == key || self.connector.as_deref() == Some(key)
+    }
+
+    /// The short name the popup shows: the connector the compositor uses, else
+    /// the model or device name.
+    fn name(&self) -> &str {
+        self.connector.as_deref().unwrap_or(&self.label)
     }
 }
 
@@ -437,10 +467,17 @@ impl State {
                 let levels = self.levels();
                 match editor.target.filter(|index| *index < self.modes.len()) {
                     Some(index) => {
+                        let displays = &self.displays;
                         let mode = &mut self.modes[index];
                         mode.name = name;
                         // A display that is unplugged right now keeps the
-                        // level the mode already had for it.
+                        // level the mode already had for it. One that is here
+                        // drops whatever it was stored under before (a mode
+                        // from when monitors were keyed by connector), or it
+                        // would be listed twice and its old level linger.
+                        mode.levels.retain(|key, _| {
+                            !displays.iter().any(|display| display.found.answers_to(key))
+                        });
                         mode.levels.extend(levels);
                         self.last_mode = Some(index);
                     }
@@ -631,7 +668,7 @@ impl State {
                 let tail = match display.writing || display.pending.is_some() {
                     true => popup::detail("applying…", ctx)
                         .class(cosmic::theme::Text::Color(palette.peach)),
-                    false => popup::detail(display.found.key(), ctx),
+                    false => popup::detail(display.found.name(), ctx),
                 };
                 widget::Row::new()
                     .push(
@@ -788,7 +825,7 @@ impl State {
                             popup::item(mode.name.as_str(), ctx)
                                 .class(cosmic::theme::Text::Color(color)),
                         )
-                        .push(popup::detail(mode.summary(), ctx)),
+                        .push(popup::detail(self.summary(&mode.levels), ctx)),
                 )
                 .spacing(popup::ROW_GAP)
                 .align_y(cosmic::iced::Alignment::Center);
@@ -838,20 +875,30 @@ impl State {
             ctx,
             Some(event_message(Event::CancelEdit)),
         ));
-        let levels = self.levels();
         popup::lines()
             .push(popup::split(
                 popup::field(editor.name.as_str(), "mode name", ctx),
                 actions,
             ))
             .push(popup::detail(
-                format!(
-                    "saves {}",
-                    modes::summary(levels.iter().map(|(key, level)| (key.as_str(), *level)))
-                ),
+                format!("saves {}", self.summary(&self.levels())),
                 ctx,
             ))
             .into()
+    }
+
+    /// `DP-1 80% · DP-2 70%`: each key under the name of the display it
+    /// belongs to, since an EDID identity is no name to read. A key no present
+    /// display answers to is shown as stored.
+    fn summary(&self, levels: &BTreeMap<String, u32>) -> String {
+        modes::summary(levels.iter().map(|(key, level)| {
+            let name = self
+                .displays
+                .iter()
+                .find(|display| display.found.answers_to(key))
+                .map_or(key.as_str(), |display| display.found.name());
+            (name, *level)
+        }))
     }
 
     /// Every display's level right now, as a mode stores it.
@@ -881,9 +928,10 @@ impl State {
             .displays
             .iter()
             .filter_map(|display| {
-                mode.levels
-                    .get(display.found.key())
-                    .map(|level| (&display.found, *level))
+                display
+                    .found
+                    .level_in(&mode.levels)
+                    .map(|level| (&display.found, level))
             })
             .peekable();
         named.peek().is_some()
@@ -910,11 +958,20 @@ impl State {
             .displays
             .iter()
             .filter_map(|display| {
-                mode.levels
-                    .get(display.found.key())
-                    .map(|level| (display.found.sink.clone(), (*level).min(100)))
+                display
+                    .found
+                    .level_in(&mode.levels)
+                    .map(|level| (display.found.sink.clone(), level.min(100)))
             })
             .collect();
+        if targets.is_empty() {
+            log::warn!(
+                "brightness mode `{}` names none of the displays present ({}); \
+                 re-save it from the popup",
+                mode.name,
+                mode.levels.keys().cloned().collect::<Vec<_>>().join(", "),
+            );
+        }
         Task::batch(
             targets
                 .into_iter()
@@ -1218,6 +1275,7 @@ async fn backlights() -> Vec<Found> {
                 .ok()
                 .as_deref()
                 .and_then(backlight_connector),
+            identity: None,
         });
     }
     found
@@ -1255,64 +1313,107 @@ async fn set_backlight(name: &str, raw: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `ddcutil detect --brief`, parsed into one display per usable monitor.
+/// `ddcutil detect --brief`, read into one display per usable monitor.
 async fn ddc_detect() -> anyhow::Result<(Vec<Found>, Vec<u32>)> {
     let output = ddcutil(&["detect", "--brief"]).await?;
-    let mut found = Vec::new();
-    let mut bus = None;
-    let mut connector = None;
-    let mut label = None;
+    Ok(read_ddc_displays(parse_detect(&output), ddc_get).await)
+}
 
-    let mut flush =
-        |bus: &mut Option<u32>, connector: &mut Option<String>, label: &mut Option<String>| {
-            if let Some(bus) = bus.take() {
-                found.push((bus, connector.take(), label.take()));
-            } else {
-                connector.take();
-                label.take();
-            }
-        };
+/// One monitor `ddcutil detect` reported on an i2c bus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Enumerated {
+    bus: u32,
+    connector: Option<String>,
+    /// The model from the EDID.
+    label: Option<String>,
+    /// `MFG:MODEL:SERIAL`, see [`Found::identity`].
+    identity: Option<String>,
+}
+
+fn parse_detect(output: &str) -> Vec<Enumerated> {
+    #[derive(Default)]
+    struct Block {
+        bus: Option<u32>,
+        connector: Option<String>,
+        monitor: Option<String>,
+    }
+
+    let mut found = Vec::new();
+    let mut block = Block::default();
+    let mut flush = |block: Block| {
+        let Some(bus) = block.bus else { return };
+        // `MFG:MODEL:SERIAL`. Without a model the string identifies nothing,
+        // though it is still the best label there is.
+        let model = block
+            .monitor
+            .as_deref()
+            .and_then(|monitor| monitor.split(':').nth(1))
+            .filter(|model| !model.trim().is_empty())
+            .map(str::to_string);
+        let identity = model.is_some().then(|| block.monitor.clone()).flatten();
+        let model = model.or(block.monitor);
+        found.push(Enumerated {
+            bus,
+            connector: block.connector,
+            label: model,
+            identity,
+        });
+    };
 
     for line in output.lines() {
         let line = line.trim();
         if line.starts_with("Display ") || line.starts_with("Invalid display") {
-            flush(&mut bus, &mut connector, &mut label);
+            flush(std::mem::take(&mut block));
         } else if let Some(value) = line.strip_prefix("I2C bus:") {
-            bus = value.trim().rsplit('-').next().and_then(|n| n.parse().ok());
+            block.bus = value.trim().rsplit('-').next().and_then(|n| n.parse().ok());
         } else if let Some(value) = line.strip_prefix("DRM connector:") {
             // `card1-DP-2` is the same connector niri calls `DP-2`.
-            let value = value.trim();
-            connector = value
+            block.connector = value
+                .trim()
                 .split_once('-')
                 .map(|(_, rest)| rest.to_string())
                 .filter(|rest| !rest.is_empty());
         } else if let Some(value) = line.strip_prefix("Monitor:") {
-            // `MFG:MODEL:SERIAL`
-            let value = value.trim();
-            label = value
-                .split(':')
-                .nth(1)
-                .filter(|model| !model.is_empty())
-                .map(str::to_string)
-                .or_else(|| Some(value.to_string()));
+            block.monitor = Some(value.trim().to_string()).filter(|value| !value.is_empty());
         }
     }
-    flush(&mut bus, &mut connector, &mut label);
+    flush(block);
 
-    Ok(read_ddc_displays(found, ddc_get).await)
+    // Two of the same model with a blank or shared serial (common for cheap
+    // panels) cannot be told apart by EDID; their connectors have to do.
+    let shared: Vec<String> = found
+        .iter()
+        .filter_map(|display| display.identity.clone())
+        .filter(|identity| {
+            found
+                .iter()
+                .filter(|display| display.identity.as_ref() == Some(identity))
+                .count()
+                > 1
+        })
+        .collect();
+    for display in &mut found {
+        if display.identity.as_ref().is_some_and(|identity| shared.contains(identity)) {
+            display.identity = None;
+        }
+    }
+    found
 }
 
-async fn read_ddc_displays<F, Fut>(
-    found: Vec<(u32, Option<String>, Option<String>)>,
-    mut read: F,
-) -> (Vec<Found>, Vec<u32>)
+async fn read_ddc_displays<F, Fut>(found: Vec<Enumerated>, mut read: F) -> (Vec<Found>, Vec<u32>)
 where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = anyhow::Result<(u32, u32)>>,
 {
     let mut displays = Vec::with_capacity(found.len());
     let mut failed_buses = Vec::new();
-    for (bus, connector, label) in found {
+    for Enumerated {
+        bus,
+        connector,
+        label,
+        identity,
+    } in found
+    {
         // A bus that will not answer VCP 0x10 has no brightness to offer.
         match read(bus).await {
             Ok((current, max)) => displays.push(Found {
@@ -1320,6 +1421,7 @@ where
                 sink: Sink::Ddc { bus, max },
                 label: label.unwrap_or_else(|| format!("i2c-{bus}")),
                 connector,
+                identity,
             }),
             Err(error) => {
                 failed_buses.push(bus);
@@ -1574,6 +1676,7 @@ mod tests {
                 },
                 label: format!("{connector} monitor"),
                 connector: Some(connector.to_string()),
+                identity: None,
                 percent,
             },
             pending: None,
@@ -1793,6 +1896,26 @@ mod tests {
     }
 
     #[test]
+    fn resaving_a_connector_keyed_mode_moves_it_to_identities() {
+        let mut state = state();
+        for display in &mut state.displays {
+            display.found.identity = Some(format!("X:{}:1", display.found.label));
+        }
+        let _ = state.update(loaded(vec![mode(
+            "day",
+            &[("DP-1", 80), ("DP-2", 70), ("HDMI-A-9", 50)],
+        )]));
+        let _ = state.update(Event::EditMode(0));
+        let _ = state.update(Event::SaveMode);
+        assert_eq!(
+            state.modes[0].levels.keys().collect::<Vec<_>>(),
+            ["HDMI-A-9", "X:DP-1 monitor:1", "X:DP-2 monitor:1"],
+            "present displays lose their old keys; an absent one keeps its"
+        );
+        assert_eq!(state.summary(&state.modes[0].levels), "HDMI-A-9 50% · DP-1 80% · DP-2 70%");
+    }
+
+    #[test]
     fn deleting_removes_only_the_mode_being_edited() {
         let mut state = state();
         let _ = state.update(Event::EditMode(0));
@@ -1891,6 +2014,7 @@ mod tests {
             },
             label: "panel".into(),
             connector: None,
+            identity: None,
             percent: 50,
         };
         drop(state.update(detected(&state, vec![panel.clone()], false)));
@@ -2010,11 +2134,12 @@ mod tests {
                 let Sink::Ddc { bus, .. } = display.found.sink else {
                     unreachable!()
                 };
-                (
+                Enumerated {
                     bus,
-                    display.found.connector.clone(),
-                    Some(display.found.label.clone()),
-                )
+                    connector: display.found.connector.clone(),
+                    label: Some(display.found.label.clone()),
+                    identity: None,
+                }
             })
             .collect();
         let Sink::Ddc {
@@ -2060,12 +2185,18 @@ mod tests {
         // DP-2 is absent from a successful enumeration; the new display on
         // another bus is present but does not implement brightness VCP.
         let enumerated = vec![
-            (supported_bus, Some("DP-1".into()), Some("supported".into())),
-            (
-                unsupported_bus,
-                Some("HDMI-A-1".into()),
-                Some("unsupported".into()),
-            ),
+            Enumerated {
+                bus: supported_bus,
+                connector: Some("DP-1".into()),
+                label: Some("supported".into()),
+                identity: None,
+            },
+            Enumerated {
+                bus: unsupported_bus,
+                connector: Some("HDMI-A-1".into()),
+                label: Some("unsupported".into()),
+                identity: None,
+            },
         ];
         let (found, failed_buses) = read_ddc_displays(enumerated, |bus| async move {
             if bus == unsupported_bus {
@@ -2084,5 +2215,116 @@ mod tests {
         assert_eq!(state.displays.len(), 1);
         assert_eq!(state.displays[0].found.connector.as_deref(), Some("DP-1"));
         assert_eq!(percents(&state), [50]);
+    }
+
+    /// Two monitors that were `DP-1`/`DP-2` when their modes were saved, now
+    /// renumbered to `DP-4`/`HDMI-A-2` (and their buses with them).
+    fn renumbered(state: &mut State) {
+        let identities = ["SAM:U32R59x:HNAX101834", "HKC:S2741LM:0000000000001"];
+        for ((display, connector), identity) in state
+            .displays
+            .iter_mut()
+            .zip(["DP-4", "HDMI-A-2"])
+            .zip(identities)
+        {
+            display.found.connector = Some(connector.into());
+            display.found.identity = Some(identity.into());
+        }
+    }
+
+    #[test]
+    fn detect_output_yields_connector_model_and_edid_identity() {
+        let output = "\
+Display 1
+   I2C bus:          /dev/i2c-11
+   DRM connector:    card2-HDMI-A-2
+   drm_connector_id: 402
+   Monitor:          SAM:U32R59x:HNAX101834
+
+Invalid display
+   I2C bus:          /dev/i2c-3
+   DRM connector:    card2-eDP-1
+   Monitor:          ::
+
+Display 2
+   I2C bus:          /dev/i2c-15
+   DRM connector:    card2-DP-4
+   drm_connector_id: 414
+   Monitor:          HKC:S2741LM:0000000000001
+";
+        assert_eq!(
+            parse_detect(output),
+            [
+                Enumerated {
+                    bus: 11,
+                    connector: Some("HDMI-A-2".into()),
+                    label: Some("U32R59x".into()),
+                    identity: Some("SAM:U32R59x:HNAX101834".into()),
+                },
+                Enumerated {
+                    bus: 3,
+                    connector: Some("eDP-1".into()),
+                    label: Some("::".into()),
+                    identity: None,
+                },
+                Enumerated {
+                    bus: 15,
+                    connector: Some("DP-4".into()),
+                    label: Some("S2741LM".into()),
+                    identity: Some("HKC:S2741LM:0000000000001".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn identical_monitors_fall_back_to_their_connectors() {
+        let output = "\
+Display 1
+   I2C bus:          /dev/i2c-4
+   DRM connector:    card1-DP-1
+   Monitor:          DEL:U2720Q:
+Display 2
+   I2C bus:          /dev/i2c-5
+   DRM connector:    card1-DP-2
+   Monitor:          DEL:U2720Q:
+";
+        let found = parse_detect(output);
+        assert!(found.iter().all(|display| display.identity.is_none()));
+        assert_eq!(found[0].connector.as_deref(), Some("DP-1"));
+    }
+
+    #[test]
+    fn identity_keyed_modes_survive_connector_renumbering() {
+        let mut state = state();
+        renumbered(&mut state);
+        state.modes = vec![mode(
+            "dim",
+            &[("SAM:U32R59x:HNAX101834", 30), ("HKC:S2741LM:0000000000001", 40)],
+        )];
+        drop(state.update(Event::ApplyMode(0)));
+        assert_eq!(percents(&state), [30, 40]);
+        assert_eq!(state.active_mode(), Some(0));
+        assert_eq!(state.summary(&state.modes[0].levels), "HDMI-A-2 40% · DP-4 30%");
+    }
+
+    #[test]
+    fn new_modes_are_saved_under_the_edid_identity() {
+        let mut state = state();
+        renumbered(&mut state);
+        assert_eq!(
+            state.levels().into_keys().collect::<Vec<_>>(),
+            ["HKC:S2741LM:0000000000001", "SAM:U32R59x:HNAX101834"]
+        );
+    }
+
+    #[test]
+    fn connector_keyed_modes_still_apply_while_the_connector_matches() {
+        let mut state = state();
+        for display in &mut state.displays {
+            display.found.identity = Some(format!("X:{}:1", display.found.label));
+        }
+        drop(state.update(Event::ApplyMode(1)));
+        assert_eq!(percents(&state), [20, 15]);
     }
 }

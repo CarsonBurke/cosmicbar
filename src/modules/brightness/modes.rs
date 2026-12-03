@@ -22,13 +22,7 @@ pub struct Mode {
     pub levels: BTreeMap<String, u32>,
 }
 
-impl Mode {
-    /// `DP-1 80% · DP-2 70%`
-    pub fn summary(&self) -> String {
-        summary(self.levels.iter().map(|(key, level)| (key.as_str(), *level)))
-    }
-}
-
+/// `DP-1 80% · DP-2 70%`
 pub fn summary<'a>(levels: impl Iterator<Item = (&'a str, u32)>) -> String {
     levels
         .map(|(key, level)| format!("{key} {level}%"))
@@ -45,8 +39,8 @@ struct File {
 
 const HEADER: &str = "\
 # Brightness modes, edited from cosmicbar's brightness popup. Hand edits are
-# picked up by `cosmicbar reload`. Levels are percent per display, keyed by
-# connector (or backlight device).
+# picked up by `cosmicbar reload`. Levels are percent per display, keyed by the
+# monitor's EDID `MFG:MODEL:SERIAL` (or connector, or backlight device).
 
 ";
 
@@ -149,10 +143,9 @@ mod tests {
 
     #[test]
     fn summaries_list_every_level() {
-        let mode = Mode {
-            name: "night".into(),
-            levels: [("DP-1".into(), 20), ("DP-2".into(), 15)].into(),
-        };
-        assert_eq!(mode.summary(), "DP-1 20% · DP-2 15%");
+        assert_eq!(
+            summary([("DP-1", 20), ("DP-2", 15)].into_iter()),
+            "DP-1 20% · DP-2 15%"
+        );
     }
 }

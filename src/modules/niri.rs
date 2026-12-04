@@ -919,6 +919,41 @@ async fn request(action: Action) -> Result<(), String> {
     .map_err(|error| format!("{error:#}"))
 }
 
+/// Focus the window of an app that was focused last, the one its user was
+/// most recently in, matching any of `app_ids` without regard to case.
+/// `Ok(false)` when the app has no window open.
+pub async fn focus_app(app_ids: Vec<String>) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let mut socket = Socket::connect().context("connecting to $NIRI_SOCKET")?;
+        let windows = match socket.send(Request::Windows).context("listing windows")? {
+            Ok(niri_ipc::Response::Windows(windows)) => windows,
+            Ok(other) => anyhow::bail!("niri answered a window list with {other:?}"),
+            Err(message) => anyhow::bail!("niri refused to list windows: {message}"),
+        };
+        let Some(window) = windows
+            .into_iter()
+            .filter(|window| {
+                window.app_id.as_deref().is_some_and(|app_id| {
+                    app_ids.iter().any(|want| want.eq_ignore_ascii_case(app_id))
+                })
+            })
+            .max_by_key(|window| window.focus_timestamp.map(|at| (at.secs, at.nanos)))
+        else {
+            return Ok(false);
+        };
+        // One request per connection, as `request` makes them.
+        Socket::connect()
+            .context("connecting to $NIRI_SOCKET")?
+            .send(Request::Action(Action::FocusWindow { id: window.id }))
+            .context("sending action")?
+            .map_err(|message| anyhow!("niri refused the action: {message}"))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| format!("{error:#}"))
+}
+
 /// `+N`, for the windows a strip had no room for. Shared and built once,
 /// because a frame happens on every message and these never change.
 pub fn more(hidden: usize) -> std::borrow::Cow<'static, str> {
@@ -1018,79 +1053,19 @@ fn themed_icon(name: &str) -> Option<PathBuf> {
 /// `StartupWMClass`, which is how an app declares a window class that does not
 /// match its file name.
 fn desktop_entry_icon(app_id: &str, names: &[String]) -> Option<PathBuf> {
-    let icon = desktop_dirs().find_map(|dir| {
+    let icon = crate::desktop::application_dirs().find_map(|dir| {
         names
             .iter()
-            .find_map(|name| entry_icon(&dir.join(format!("{name}.desktop"))))
-            .or_else(|| scan_for_wm_class(&dir, app_id))
+            .find_map(|name| crate::desktop::value(&dir.join(format!("{name}.desktop")), "Icon"))
+            .or_else(|| {
+                crate::desktop::claiming(&dir, app_id)
+                    .find_map(|entry| crate::desktop::value(&entry, "Icon"))
+            })
     })?;
     match icon.starts_with('/') {
         true => icon_file(Path::new(&icon)),
         false => themed_icon(&icon),
     }
-}
-
-/// `applications/` under every XDG data directory, in precedence order.
-fn desktop_dirs() -> impl Iterator<Item = PathBuf> {
-    let home = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".local/share")));
-    let system = std::env::var("XDG_DATA_DIRS")
-        .unwrap_or_else(|_| "/usr/local/share:/usr/share".to_string());
-    home.into_iter()
-        .chain(
-            system
-                .split(':')
-                .filter(|dir| !dir.is_empty())
-                .map(PathBuf::from)
-                .collect::<Vec<_>>(),
-        )
-        .map(|dir| dir.join("applications"))
-}
-
-/// `Icon=` of one desktop entry, from its first (`[Desktop Entry]`) group: a
-/// per-action `Icon=` further down belongs to that action, not the app.
-fn entry_icon(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut in_entry = false;
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') {
-            if in_entry {
-                return None;
-            }
-            in_entry = line == "[Desktop Entry]";
-        } else if in_entry && let Some(icon) = line.strip_prefix("Icon=") {
-            let icon = icon.trim();
-            if !icon.is_empty() {
-                return Some(icon.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// One directory scan, only for an app_id no file name matched. The result is
-/// cached per app_id by the caller, so this runs once per app.
-fn scan_for_wm_class(dir: &Path, app_id: &str) -> Option<String> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "desktop") {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let claims = text
-            .lines()
-            .map(str::trim)
-            .filter_map(|line| line.strip_prefix("StartupWMClass="))
-            .any(|class| class.trim().eq_ignore_ascii_case(app_id));
-        if claims && let Some(icon) = entry_icon(&path) {
-            return Some(icon);
-        }
-    }
-    None
 }
 
 /// An absolute `Icon=` may omit the extension, in which case the file next to

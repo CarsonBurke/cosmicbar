@@ -8,6 +8,7 @@ mod bar;
 mod config;
 mod confirm;
 mod control;
+mod desktop;
 mod extension;
 mod fill;
 mod focus;

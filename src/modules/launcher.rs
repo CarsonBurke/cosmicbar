@@ -140,7 +140,7 @@ impl State {
                     // the executor's runtime, which `update` does not run on.
                     Task::future(async move {
                         cosmic::Action::App(event_message(Event::Launched(
-                            spawn_detached(&argv).map_err(|error| format!("{error:#}")),
+                            crate::programs::spawn_detached(&argv).map_err(|error| format!("{error:#}")),
                         )))
                     }),
                 ])
@@ -290,10 +290,10 @@ impl Target {
     /// field codes, `TryExec`, `Terminal=true` and startup notification.
     fn desktop(id: &str) -> Option<Self> {
         let id = id.strip_suffix(".desktop").unwrap_or(id);
-        let file = data_dirs()
-            .map(|dir| dir.join("applications").join(format!("{id}.desktop")))
-            .find(|candidate| candidate.is_file())?;
-        let name = desktop_name(&file).unwrap_or_else(|| id.to_string());
+        let file = crate::desktop::find(id)?;
+        // The entry's `Name`, which is the app's own name (`Helium`,
+        // `Resources`) and reads better than the binary in its `Exec` line.
+        let name = crate::desktop::value(&file, "Name").unwrap_or_else(|| id.to_string());
         let argv = if present("gio") {
             vec![
                 "gio".to_string(),
@@ -307,38 +307,6 @@ impl Target {
         };
         Some(Self { hint: name, argv })
     }
-}
-
-/// `$XDG_DATA_HOME` then `$XDG_DATA_DIRS`, with the spec's defaults. On this
-/// session the list is where flatpak exports its entries, which is how a
-/// flatpak app is found at all.
-fn data_dirs() -> impl Iterator<Item = PathBuf> {
-    let home = xdg_var("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
-    let dirs = xdg_var("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    home.into_iter()
-        .chain(std::env::split_paths(&dirs).collect::<Vec<_>>())
-}
-
-/// An XDG base-directory variable. The spec is explicit that an empty value
-/// means "unset", and treating `XDG_CONFIG_HOME=` as a directory would silently
-/// resolve every lookup against the process's working directory.
-fn xdg_var(name: &str) -> Option<std::ffi::OsString> {
-    std::env::var_os(name).filter(|value| !value.is_empty())
-}
-
-/// The entry's `Name`, which is the app's own name (`Helium`, `Resources`) and
-/// reads better than the binary buried in its `Exec` line. Localised
-/// `Name[xx]` keys and later groups (the desktop actions) are not it.
-fn desktop_name(file: &std::path::Path) -> Option<String> {
-    let text = std::fs::read_to_string(file).ok()?;
-    text.lines()
-        .skip_while(|line| line.trim() != "[Desktop Entry]")
-        .skip(1)
-        .take_while(|line| !line.trim_start().starts_with('['))
-        .find_map(|line| line.strip_prefix("Name="))
-        .map(|name| name.trim().to_string())
 }
 
 /// The quick-launch card: launcher first, then one entry per role that is
@@ -430,15 +398,15 @@ fn browser() -> Option<Target> {
 /// `[Added Associations]`. The first id whose desktop file is installed wins,
 /// because a default left behind by an uninstalled app is not an application.
 fn default_handler(mime: &str) -> Option<Target> {
-    let config_home = xdg_var("XDG_CONFIG_HOME")
+    let config_home = crate::desktop::xdg_var("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-    let config_dirs = xdg_var("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into());
+    let config_dirs = crate::desktop::xdg_var("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into());
     let lists = config_home
         .into_iter()
         .chain(std::env::split_paths(&config_dirs).collect::<Vec<_>>())
         .map(|dir| dir.join("mimeapps.list"))
-        .chain(data_dirs().map(|dir| dir.join("applications").join("mimeapps.list")));
+        .chain(crate::desktop::data_dirs().map(|dir| dir.join("applications").join("mimeapps.list")));
 
     for list in lists {
         let Ok(text) = std::fs::read_to_string(&list) else {
@@ -511,28 +479,6 @@ fn resolve(program: &str) -> Option<PathBuf> {
             .map(|directory| directory.join(program))
             .find(|candidate| candidate.is_file())
     })
-}
-
-/// Start `argv` detached: own process group, no stdio, reaped in the background
-/// so the bar neither blocks on it nor leaves a zombie behind.
-fn spawn_detached(argv: &[String]) -> anyhow::Result<()> {
-    let (program, args) = argv
-        .split_first()
-        .ok_or_else(|| anyhow::anyhow!("empty command"))?;
-    let child = tokio::process::Command::new(program)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .process_group(0)
-        .kill_on_drop(false)
-        .spawn()
-        .map_err(|error| anyhow::anyhow!("{program}: {error}"))?;
-    tokio::spawn(async move {
-        let mut child = child;
-        let _ = child.wait().await;
-    });
-    Ok(())
 }
 
 #[cfg(test)]

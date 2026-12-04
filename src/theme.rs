@@ -121,6 +121,13 @@ impl Palette {
         }
     }
 
+    /// A chosen row's tint: the accent, an eighth of the way in from the card.
+    /// Strong enough to find at a glance, quiet enough that the text on it
+    /// keeps its contrast.
+    pub fn chosen(&self) -> Color {
+        mix(self.base, self.accent(), 0.12)
+    }
+
     /// Bar background.
     pub fn bar_bg(&self) -> Color {
         self.crust
@@ -185,13 +192,7 @@ impl Palette {
 
     /// `base` mixed `amount` of the way toward the text colour.
     fn lift(&self, base: Color, amount: f32) -> Color {
-        let mix = |from: f32, to: f32| from + (to - from) * amount;
-        Color {
-            r: mix(base.r, self.text.r),
-            g: mix(base.g, self.text.g),
-            b: mix(base.b, self.text.b),
-            a: 1.0,
-        }
+        mix(base, self.text, amount)
     }
 }
 
@@ -271,6 +272,12 @@ pub fn island(palette: Palette, island: Island) -> cosmic::theme::Container<'sta
     })
 }
 
+/// Corner of a popup card: the desktop's medium radius, so a popup matches
+/// COSMIC's own.
+pub fn popup_radius() -> f32 {
+    cosmic::theme::active().cosmic().corner_radii.radius_m[0]
+}
+
 /// Popup surface style: a raised card with an accent-free 1px border.
 pub fn popup(palette: Palette) -> cosmic::theme::Container<'static> {
     cosmic::theme::Container::custom(move |theme| container::Style {
@@ -301,7 +308,7 @@ pub fn bar(palette: Palette) -> cosmic::theme::Container<'static> {
 
 /// Popup radii: rows fill the card's width, chips sit inline in a header.
 const ROW_RADIUS: f32 = 8.0;
-const CHIP_RADIUS: f32 = 6.0;
+pub const CHIP_RADIUS: f32 = 6.0;
 
 /// A full-width row in a popup: a list entry, a device, a launcher target. It is
 /// transparent on the card until hovered, the way a menu item is - COSMIC's own
@@ -312,11 +319,15 @@ const CHIP_RADIUS: f32 = 6.0;
 /// as wide as the card, so a snap between two greys is the most visible thing
 /// the bar could do. The button on top paints nothing (`cell`), exactly as a
 /// bar cell does.
-pub fn row_fill(palette: Palette) -> crate::fill::Fill {
+///
+/// The lift is taken from `surface`, whatever is under the row - the card,
+/// or a chosen row's tint, which then lifts from itself under the pointer
+/// instead of turning the card's hover grey.
+pub fn row_fill(palette: Palette, surface: Color) -> crate::fill::Fill {
     crate::fill::Fill {
         base: None,
-        over: Some(palette.hover_over(palette.base)),
-        pressed: Some(palette.press_over(palette.base)),
+        over: Some(palette.hover_over(surface)),
+        pressed: Some(palette.press_over(surface)),
     }
 }
 
@@ -359,6 +370,19 @@ pub fn chip_danger(palette: Palette) -> cosmic::theme::Button {
         palette.hover_over(palette.red),
         palette.press_over(palette.red),
         palette.fg(),
+        [CHIP_RADIUS; 4],
+    )
+}
+
+/// Removing one entry of a list ([`crate::popup::Chip::Remove`]): red ink,
+/// no fill until the pointer is on it, then a red-tinted one.
+pub fn chip_remove(palette: Palette) -> cosmic::theme::Button {
+    button(
+        palette.red,
+        None,
+        mix(palette.base, palette.red, 0.18),
+        mix(palette.base, palette.red, 0.30),
+        palette.red,
         [CHIP_RADIUS; 4],
     )
 }
@@ -413,13 +437,7 @@ const CONFIRM_RADIUS: f32 = 10.0;
 /// with a tenth of red in it. Enough to say "this one is different" around the
 /// red confirm chip, not so much that the text on it loses contrast.
 pub fn confirm(palette: Palette) -> cosmic::theme::Container<'static> {
-    let mix = |from: f32, to: f32| from + (to - from) * 0.10;
-    let tint = Color {
-        r: mix(palette.base.r, palette.red.r),
-        g: mix(palette.base.g, palette.red.g),
-        b: mix(palette.base.b, palette.red.b),
-        a: 1.0,
-    };
+    let tint = mix(palette.base, palette.red, 0.10);
     cosmic::theme::Container::custom(move |_theme| container::Style {
         text_color: Some(palette.fg()),
         background: Some(Background::Color(tint)),
@@ -451,20 +469,76 @@ pub fn caret(palette: Palette) -> cosmic::theme::Container<'static> {
     })
 }
 
-/// A text field in a popup. It sits on the chip's fill, so a field and the
-/// chips beside it read as one set of controls, and it is ringed in the accent:
-/// a popup field only exists while it is taking keys.
-pub fn field(palette: Palette) -> cosmic::theme::Container<'static> {
-    let base = palette.hover_over(palette.base);
+/// Corner of a search field: a row's, so the field and the rows it filters
+/// share one shape.
+pub const FIELD_RADIUS: f32 = ROW_RADIUS;
+
+/// A text field in a popup: sunk into the card rather than raised off it, so
+/// it reads as somewhere to type and not as one more button, and ringed in a
+/// softened accent, since a popup field only exists while it is taking keys
+/// and a full-strength ring would be the loudest thing on the card.
+pub fn field(palette: Palette, radius: f32) -> cosmic::theme::Container<'static> {
+    let well = mix(palette.base, palette.crust, 0.5);
+    let ring = Color {
+        a: 0.6,
+        ..palette.accent()
+    };
     cosmic::theme::Container::custom(move |_theme| container::Style {
-        background: Some(Background::Color(base)),
+        background: Some(Background::Color(well)),
         border: Border {
-            radius: CHIP_RADIUS.into(),
+            radius: radius.into(),
             width: 1.0,
-            color: palette.accent(),
+            color: ring,
         },
         ..Default::default()
     })
+}
+
+/// The one thing a list has chosen - the output sound is going to - drawn
+/// as a row that stays lit: [`Palette::chosen`].
+/// Strong enough to find at a glance, quiet enough that the text on it keeps
+/// its contrast. Unlit while not `on`, and then nothing at all: no fill and
+/// no text colour of its own, unlike COSMIC's `Transparent`, which imposes
+/// the desktop theme's.
+pub fn selected(palette: Palette, on: bool) -> cosmic::theme::Container<'static> {
+    let tint = on.then(|| palette.chosen());
+    cosmic::theme::Container::custom(move |_theme| container::Style {
+        background: tint.map(Background::Color),
+        border: Border {
+            radius: ROW_RADIUS.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+/// The square an icon sits in at the head of a card or a menu row: the
+/// chip's fill, so the glyph has a shape to read against instead of floating
+/// at text size beside its label, or `tint` mixed into the card's colour.
+pub fn badge(palette: Palette, tint: Option<Color>) -> cosmic::theme::Container<'static> {
+    let fill = match tint {
+        Some(tint) => mix(palette.base, tint, 0.2),
+        None => palette.hover_over(palette.base),
+    };
+    cosmic::theme::Container::custom(move |_theme| container::Style {
+        background: Some(Background::Color(fill)),
+        border: Border {
+            radius: CHIP_RADIUS.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+/// `from` moved `amount` of the way to `to`, opaque.
+pub fn mix(from: Color, to: Color, amount: f32) -> Color {
+    let channel = |from: f32, to: f32| from + (to - from) * amount;
+    Color {
+        r: channel(from.r, to.r),
+        g: channel(from.g, to.g),
+        b: channel(from.b, to.b),
+        a: 1.0,
+    }
 }
 
 /// Width of the keyboard focus ring, drawn inside the control's own edge so it
@@ -626,6 +700,38 @@ static ICON_FONT: std::sync::LazyLock<std::sync::RwLock<Font>> = std::sync::Lazy
 
 fn bar_icon_font() -> Font {
     *ICON_FONT.read().expect("icon font lock poisoned")
+}
+
+/// How much a line of popup text weighs. A popup is all one size range, so
+/// weight is most of what tells its title from its rows and its rows from
+/// their detail; with every line in the bar's own weight (bold by default) a
+/// section label, a device name and the detail beside it read as one thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Emphasis {
+    /// The card's title: bold when the config asks for bold text, and
+    /// otherwise a step above regular, so a card still has a title.
+    Title,
+    /// A row's own name, a value, a section label: a step under the title.
+    Strong,
+    /// Detail, labels beside values, notes: the face's regular weight.
+    Quiet,
+}
+
+/// Text in the system interface font at `emphasis`, a ladder that keeps its
+/// shape whether the config asks for bold or regular text.
+pub fn text_as<'a>(
+    content: impl Into<std::borrow::Cow<'a, str>> + 'a,
+    emphasis: Emphasis,
+) -> cosmic::widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
+    let font = bar_font();
+    let bold = font.weight == Weight::Bold;
+    let weight = match (emphasis, bold) {
+        (Emphasis::Title, true) => Weight::Bold,
+        (Emphasis::Title, false) | (Emphasis::Strong, true) => Weight::Semibold,
+        (Emphasis::Strong, false) => Weight::Medium,
+        (Emphasis::Quiet, _) => Weight::Normal,
+    };
+    cosmic::widget::text(content).font(Font { weight, ..font })
 }
 
 /// Text in the system interface font.

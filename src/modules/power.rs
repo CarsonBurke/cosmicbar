@@ -35,8 +35,8 @@ pub(crate) mod mlq;
 
 use std::time::Duration;
 
-use cosmic::Element;
 use cosmic::app::Task;
+use cosmic::{Element, widget};
 use cosmic::iced::futures::{SinkExt, Stream};
 use cosmic::iced::{Alignment, Subscription};
 
@@ -68,14 +68,14 @@ pub enum Action {
 }
 
 impl Action {
-    /// Menu order, mirroring the waybar script's list with lock first.
-    const MENU: [Self; 6] = [
-        Self::Lock,
-        Self::LogOut,
-        Self::Suspend,
-        Self::Hibernate,
-        Self::Reboot,
-        Self::PowerOff,
+    /// Menu order, mirroring the waybar script's list with lock first, in
+    /// the three groups the card draws as blocks: leaving the session,
+    /// putting the machine to sleep, and turning it off. How far an action
+    /// reaches is what a menu of six otherwise identical rows hides.
+    const MENU: [&[Self]; 3] = [
+        &[Self::Lock, Self::LogOut],
+        &[Self::Suspend, Self::Hibernate],
+        &[Self::Reboot, Self::PowerOff],
     ];
 
     fn needs_confirmation(self) -> bool {
@@ -508,12 +508,30 @@ impl State {
         }
     }
 
+    /// The power menu: who and what it acts on, then the actions in their
+    /// three groups, each row its glyph on a badge and its name.
     pub fn popup(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
+        let host = &*HOST;
+        let mut about = host.name.clone();
+        if let Some(up_ms) = up_ms() {
+            about.push_str(" · up ");
+            about.push_str(&uptime(up_ms));
+        }
+        let header = popup::status_header(ICON, host.user.as_str(), about, true, [], ctx);
+        let card = Action::MENU
+            .iter()
+            .fold(Card::new().block(header), |card, group| {
+                card.block(self.menu_group(group, ctx))
+            });
+        Some(card.build())
+    }
+
+    fn menu_group<'a>(&'a self, group: &[Action], ctx: &Ctx) -> Element<'a, Message> {
         let palette = ctx.palette;
         let pending = self.pending();
-        let mut menu = popup::column();
+        let mut menu = popup::column().spacing(ROW_SPACING);
 
-        for action in Action::MENU {
+        for &action in group {
             // The armed row is replaced in place, so the confirmation sits
             // exactly where the press that armed it was.
             if self.confirm.is_armed(&action) {
@@ -544,18 +562,32 @@ impl State {
             let note: Option<Element<'_, Message>> = capability
                 .note()
                 .map(|note| popup::detail(note, ctx).into());
-            let label = crate::theme::label(
-                action.glyph(),
-                action.label(),
-                ctx.body(),
-                // An action the system cannot do reads as dimmed, which the
-                // label has to carry itself: the row's own text colour never
-                // reaches it.
-                cosmic::theme::Text::Color(match usable {
-                    true => palette.fg(),
-                    false => palette.muted(),
-                }),
-            );
+            // An action the system cannot do reads as dimmed, which the
+            // label has to carry itself: the row's own text colour never
+            // reaches it.
+            // Disabled, so the disabled role (`overlay0`) rather than
+            // `faint`, which is held to readable contrast and in a light
+            // palette is the text colour itself.
+            let ink = match usable {
+                true => palette.fg(),
+                false => palette.overlay0,
+            };
+            // Powering off is the one row with no way back to the desktop,
+            // so it is the one that says so before it is pressed; a row the
+            // system cannot do fades badge and all.
+            let tint = match (usable, action) {
+                (false, _) => Some(palette.overlay0),
+                (true, Action::PowerOff) => Some(palette.red),
+                (true, _) => None,
+            };
+            let label: Element<'_, Message> = widget::Row::new()
+                .push(popup::badge(action.glyph(), tint, badge_side(ctx), ctx))
+                .push(
+                    popup::item(action.label(), ctx).class(cosmic::theme::Text::Color(ink)),
+                )
+                .spacing(popup::ROW_GAP + 2.0)
+                .align_y(Alignment::Center)
+                .into();
             let outcome = self
                 .outcome
                 .as_ref()
@@ -589,7 +621,7 @@ impl State {
             ));
         }
 
-        Some(Card::new().block(menu).build())
+        menu.into()
     }
 
     pub fn fast_tick(&self, _open: bool) -> bool {
@@ -632,13 +664,13 @@ fn victim_list<'a>(victims: &[mlq::Job], ctx: &Ctx) -> Element<'a, Message> {
         names.push(format!("+{} more", victims.len() - VICTIMS_SHOWN));
     }
     let faint = |text: String| {
-        crate::theme::text(text)
+        crate::theme::text_as(text, crate::theme::Emphasis::Quiet)
             .size(ctx.small())
             .class(cosmic::theme::Text::Color(palette.faint()))
     };
     popup::lines()
         .push(
-            crate::theme::text(count)
+            crate::theme::text_as(count, crate::theme::Emphasis::Strong)
                 .size(ctx.small())
                 .class(cosmic::theme::Text::Color(palette.peach)),
         )
@@ -661,6 +693,62 @@ fn describe(job: &mlq::Job, now_ms: i64) -> String {
         }
     }
     text
+}
+
+/// Between two rows of one group: their own inset already parts them.
+const ROW_SPACING: f32 = 2.0;
+
+/// A menu row's badge: smaller than a header's, about the height of a row.
+fn badge_side(ctx: &Ctx) -> f32 {
+    (ctx.body() * 2.0).round()
+}
+
+/// Who the menu acts for and on: read once, since neither changes while the
+/// bar runs.
+struct Host {
+    user: String,
+    name: String,
+}
+
+static HOST: std::sync::LazyLock<Host> = std::sync::LazyLock::new(|| {
+    let read = |path| std::fs::read_to_string(path).ok();
+    Host {
+        user: std::env::var("USER")
+            .ok()
+            .filter(|user| !user.is_empty())
+            .unwrap_or_else(|| "session".to_owned()),
+        name: read("/proc/sys/kernel/hostname")
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "this machine".to_owned()),
+    }
+});
+
+/// How long the machine has been up, suspend included: `CLOCK_BOOTTIME`, a
+/// vDSO read with no file behind it. Not the wall clock minus `/proc/stat`'s
+/// `btime`: the kernel derives `btime` from the wall clock, so a clock step
+/// after the bar read it (an NTP correction just after login) would skew the
+/// uptime until the bar restarted.
+fn up_ms() -> Option<i64> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid, writable timespec for the call's duration.
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) };
+    (read == 0).then(|| now.tv_sec * 1000 + now.tv_nsec / 1_000_000)
+}
+
+/// `12 min`, `4 h 12 min`, `3 d 4 h`: two units at most, the larger first.
+fn uptime(ms: i64) -> String {
+    let minutes = ms.max(0) / 60_000;
+    match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
+        (0, 0, minutes) => format!("{minutes} min"),
+        (0, hours, 0) => format!("{hours} h"),
+        (0, hours, minutes) => format!("{hours} h {minutes} min"),
+        (days, 0, _) => format!("{days} d"),
+        (days, hours, _) => format!("{days} d {hours} h"),
+    }
 }
 
 /// `45s`, `6m`, `1h`, `2h05m`.
@@ -1105,6 +1193,41 @@ mod regression_tests {
             state.outcome,
             Some((Action::Reboot, Outcome::Pending(_)))
         ));
+    }
+
+    #[test]
+    fn the_menu_offers_every_action_once() {
+        let listed: Vec<Action> = Action::MENU.iter().flat_map(|group| group.iter().copied()).collect();
+        for action in [
+            Action::Lock,
+            Action::LogOut,
+            Action::Suspend,
+            Action::Hibernate,
+            Action::Reboot,
+            Action::PowerOff,
+        ] {
+            assert_eq!(listed.iter().filter(|&&listed| listed == action).count(), 1, "{action:?}");
+        }
+        assert_eq!(listed.len(), 6);
+    }
+
+    #[test]
+    fn uptime_keeps_the_two_largest_units() {
+        let minute = 60_000;
+        assert_eq!(uptime(0), "0 min");
+        assert_eq!(uptime(12 * minute), "12 min");
+        assert_eq!(uptime(60 * minute), "1 h");
+        assert_eq!(uptime(252 * minute), "4 h 12 min");
+        assert_eq!(uptime(1440 * minute + 59 * minute), "1 d");
+        assert_eq!(uptime(3 * 1440 * minute + 4 * 60 * minute + 5 * minute), "3 d 4 h");
+        assert_eq!(uptime(-5), "0 min");
+    }
+
+    #[test]
+    fn uptime_is_read_from_the_boot_clock() {
+        let up = up_ms().expect("CLOCK_BOOTTIME is readable");
+        assert!(up > 0);
+        assert!(up_ms().unwrap() >= up);
     }
 
     #[test]

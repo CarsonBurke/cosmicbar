@@ -699,7 +699,7 @@ impl Model {
                     popup::row(entry, palette, Some(on(Verb::FocusWindow(win.id)))),
                     [popup::icon_chip(
                         CLOSE_ICON,
-                        Chip::Danger,
+                        Chip::Remove,
                         ctx,
                         Some(on(Verb::CloseWindow(win.id))),
                     )],
@@ -717,7 +717,9 @@ impl Model {
         let mut card = Card::new()
             .block(popup::split(popup::title(count, ctx), []))
             // Typing goes here whatever has focus; the field says so.
-            .maybe((total > 0).then(|| popup::field(filter.query(), "type to filter", ctx)));
+            .maybe(
+                (total > 0).then(|| popup::search(filter.query(), "filter by title or app", ctx)),
+            );
         if shown > 0 {
             card = card.list(list);
         }

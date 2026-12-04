@@ -1053,6 +1053,7 @@ impl Bar {
         let content = crate::popup::scroll_card(
             crate::hover::guard(crate::focus::scope(content, popup.module)),
             POPUP_MAX_HEIGHT,
+            crate::theme::popup_radius(),
         );
         autosize::autosize(
             crate::popup::transition(

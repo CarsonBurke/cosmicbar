@@ -32,6 +32,15 @@ use crate::popup;
 pub fn column<'a, K: Hash>(
     children: impl IntoIterator<Item = (K, Element<'a, Message>)>,
 ) -> Element<'a, Message> {
+    spaced(popup::GAP, children)
+}
+
+/// A [`column`] whose children sit `spacing` apart: rows whose own inset
+/// already parts their highlights.
+pub fn spaced<'a, K: Hash>(
+    spacing: f32,
+    children: impl IntoIterator<Item = (K, Element<'a, Message>)>,
+) -> Element<'a, Message> {
     // Fixed seeds: a key has to hash the same from one view to the next.
     let hasher = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default();
     let (keys, children): (Vec<u64>, Vec<Element<'a, Message>>) = children
@@ -40,7 +49,7 @@ pub fn column<'a, K: Hash>(
         .unzip();
     Element::new(Keyed {
         keys,
-        column: popup::column().extend(children).into(),
+        column: popup::column().spacing(spacing).extend(children).into(),
     })
 }
 

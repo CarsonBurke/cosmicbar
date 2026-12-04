@@ -723,7 +723,12 @@ impl State {
             (false, true) => ctx.small(),
             (false, false) => ctx.body(),
         };
-        crate::theme::text(line.text.as_str())
+        let emphasis = match (title, line.small) {
+            (true, _) => crate::theme::Emphasis::Title,
+            (false, true) => crate::theme::Emphasis::Quiet,
+            (false, false) => crate::theme::Emphasis::Strong,
+        };
+        crate::theme::text_as(line.text.as_str(), emphasis)
             .size(size)
             .class(cosmic::theme::Text::Color(line.color.color(&ctx.palette)))
             .into()

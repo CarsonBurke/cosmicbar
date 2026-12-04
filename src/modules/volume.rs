@@ -838,8 +838,8 @@ impl State {
         Some(card.build())
     }
 
-    /// One kind's devices under its heading, as a radio list: the one in use
-    /// marked, every row pressable. With `level`, the device in use's level
+    /// One kind's devices under its heading, as a [`popup::choice`] list:
+    /// the one in use first and lit, every row pressable. With `level`, the device in use's level
     /// leads the block, so the slider sits with the list it belongs to; the
     /// quick settings carry their own. `None` when the server reports none.
     fn device_list(&self, ctx: &Ctx, kind: Kind, level: bool) -> Option<Element<'_, Message>> {
@@ -866,11 +866,16 @@ impl State {
         }
         let unfolded = self.unfolded.contains(&kind);
         let (shown, unplugged) = fold(all, current.map(|device| device.index), unfolded);
-        let mut rows = widget::Column::new().spacing(ROW_SPACING);
-        for device in shown {
-            let used = current.is_some_and(|current| current.index == device.index);
-            rows = rows.push(device_row(ctx, kind, device, used));
-        }
+        // Keyed by device: picking one lifts it to the top, and the keyboard
+        // focus that picked it has to go along rather than stay on the row
+        // that slid into its old place.
+        let rows = crate::keyed::spaced(
+            ROW_SPACING,
+            shown.into_iter().map(|device| {
+                let used = current.is_some_and(|current| current.index == device.index);
+                (device.name.as_str(), device_row(ctx, kind, device, used))
+            }),
+        );
         // Beside the rows rather than among them: a widget's state follows
         // its index in its column, and a fold row whose index moved with
         // every row it unfolded would hand its keyboard focus to a device.
@@ -1218,10 +1223,10 @@ fn stream_at(streams: &[AppStream], index: u32) -> Option<&AppStream> {
 /// row's own inset already parts one highlight from the next.
 const ROW_SPACING: f32 = 2.0;
 
-/// One device in a radio list: what it is, its name, how it is attached and
-/// anything that would make choosing it a surprise, and the radio mark. The
-/// one in use is in the accent; an unplugged one is faint, since choosing it
-/// plays to nothing.
+/// One device in a list: what it is, its name, how it is attached and
+/// anything that would make choosing it a surprise. The one in use heads the
+/// list on a row that stays lit, in the accent and checked; an unplugged one
+/// is faint, since choosing it plays to nothing.
 fn device_row<'a>(ctx: &Ctx, kind: Kind, device: &'a Device, used: bool) -> Element<'a, Message> {
     let palette = ctx.palette;
     let ink = match (used, device.plugged) {
@@ -1241,10 +1246,9 @@ fn device_row<'a>(ctx: &Ctx, kind: Kind, device: &'a Device, used: bool) -> Elem
         .join(" · ");
     let name = widget::Row::new()
         .push(
-            crate::theme::glyph_text(device.icon(), ctx.body())
+            popup::lead_glyph(device.icon(), ctx.body())
                 .class(cosmic::theme::Text::Color(ink))
-                .width(Length::Fixed(GLYPH_BOX))
-                .align_x(Alignment::Center),
+                .width(Length::Fixed(GLYPH_BOX)),
         )
         .push(popup::one_line(
             popup::item(popup::elide(&device.label, DEVICE_ROW), ctx)
@@ -1252,18 +1256,14 @@ fn device_row<'a>(ctx: &Ctx, kind: Kind, device: &'a Device, used: bool) -> Elem
         ))
         .spacing(ROW_NAME_GAP)
         .align_y(Alignment::Center);
-    let mark = crate::theme::icon_text(match used {
-        true => popup::RADIO_ON,
-        false => popup::RADIO_OFF,
-    })
-    .size(ctx.small())
-    .class(cosmic::theme::Text::Color(match used {
-        true => palette.accent(),
+    let about = popup::detail(about, ctx).class(cosmic::theme::Text::Color(match used {
+        true => palette.muted(),
         false => palette.faint(),
     }));
-    popup::row(
-        popup::split(name, [popup::detail(about, ctx).into(), mark.into()]),
-        palette,
+    popup::choice(
+        popup::split(name, [about.into()]),
+        used,
+        ctx,
         // The default too, though choosing it again changes nothing: a row
         // that turned inert as the pick landed would take the keyboard focus
         // that picked it down with it.
@@ -1281,11 +1281,9 @@ fn fold_row<'a>(ctx: &Ctx, kind: Kind, unplugged: usize, unfolded: bool) -> Elem
     popup::row(
         widget::Row::new()
             .push(
-                crate::theme::icon_text(chevron)
-                    .size(ctx.small())
+                popup::lead_glyph(chevron, ctx.small())
                     .class(faint)
-                    .width(Length::Fixed(GLYPH_BOX))
-                    .align_x(Alignment::Center),
+                    .width(Length::Fixed(GLYPH_BOX)),
             )
             .push(popup::detail(label, ctx).class(faint))
             .spacing(ROW_NAME_GAP)
@@ -1295,18 +1293,25 @@ fn fold_row<'a>(ctx: &Ctx, kind: Kind, unplugged: usize, unfolded: bool) -> Elem
     )
 }
 
-/// A device list's rows, in the server's order so a row never moves under
-/// the pointer when the default changes, and how many unplugged devices it
-/// can fold away. Those are shown only while `unfolded`, except the one in
-/// use: whatever its jack says, it is where sound is going, and it is the
-/// answer to why nothing can be heard.
+/// A device list's rows and how many unplugged devices it can fold away.
+///
+/// The one in use leads: it is what the level above the list is the level
+/// of, and the first thing anyone opening the list is checking. The rest keep
+/// the server's order, plugged before unplugged, so picking another lifts it
+/// to the top and puts the one it replaced back where the server lists it,
+/// and nothing else moves relative to anything else. Unplugged ones are shown only while
+/// `unfolded`, except the one in use: whatever its jack says, it is where
+/// sound is going, and it is the answer to why nothing can be heard.
 fn fold(all: &[Device], current: Option<u32>, unfolded: bool) -> (Vec<&Device>, usize) {
-    let foldable = |device: &Device| !device.plugged && Some(device.index) != current;
+    let used = |device: &Device| Some(device.index) == current;
+    let foldable = |device: &Device| !device.plugged && !used(device);
     let unplugged = all.iter().filter(|device| foldable(device)).count();
-    let shown = all
+    let mut shown: Vec<&Device> = all
         .iter()
         .filter(|device| unfolded || !foldable(device))
         .collect();
+    // Stable, so each tier keeps the server's order.
+    shown.sort_by_key(|device| (!used(device), !device.plugged));
     (shown, unplugged)
 }
 
@@ -2342,12 +2347,15 @@ mod device_tests {
     fn unplugged_devices_fold_away_but_the_one_in_use_never_does() {
         let all = [device(1, true), device(2, false), device(3, false)];
         let (shown, unplugged) = fold(&all, Some(3), false);
-        assert_eq!(indices(&shown), [1, 3]);
+        assert_eq!(indices(&shown), [3, 1]);
         assert_eq!(unplugged, 1);
-        // Unfolded, in the server's order.
+        // Unfolded: the one in use, then the plugged, then the unplugged.
         let (shown, unplugged) = fold(&all, Some(3), true);
-        assert_eq!(indices(&shown), [1, 2, 3]);
+        assert_eq!(indices(&shown), [3, 1, 2]);
         assert_eq!(unplugged, 1);
+        let mixed = [device(1, false), device(2, true), device(3, true)];
+        let (shown, _) = fold(&mixed, Some(3), true);
+        assert_eq!(indices(&shown), [3, 2, 1]);
         // Nothing unplugged: nothing to fold, and no row to fold it with.
         let (shown, unplugged) = fold(&all[..1], Some(1), false);
         assert_eq!(indices(&shown), [1]);

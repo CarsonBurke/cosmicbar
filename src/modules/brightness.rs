@@ -772,28 +772,24 @@ impl State {
                 block = block.push(self.editor_row(ctx));
                 continue;
             }
-            let (radio, color) = match active == Some(index) {
-                true => (popup::RADIO_ON, palette.accent()),
-                false => (popup::RADIO_OFF, palette.muted()),
-            };
-            let label = widget::Row::new()
+            let applied = active == Some(index);
+            let label = popup::lines()
                 .push(
-                    crate::theme::icon_text(radio)
-                        .size(ctx.small())
-                        .class(cosmic::theme::Text::Color(color)),
+                    popup::item(mode.name.as_str(), ctx).class(cosmic::theme::Text::Color(
+                        match applied {
+                            true => palette.accent(),
+                            false => palette.fg(),
+                        },
+                    )),
                 )
-                .push(
-                    popup::lines()
-                        .push(
-                            popup::item(mode.name.as_str(), ctx)
-                                .class(cosmic::theme::Text::Color(color)),
-                        )
-                        .push(popup::detail(mode.summary(), ctx)),
-                )
-                .spacing(popup::ROW_GAP)
-                .align_y(cosmic::iced::Alignment::Center);
+                .push(popup::detail(mode.summary(), ctx));
             block = block.push(popup::split(
-                popup::row(label, palette, Some(event_message(Event::ApplyMode(index)))),
+                popup::choice(
+                    label,
+                    applied,
+                    ctx,
+                    Some(event_message(Event::ApplyMode(index))),
+                ),
                 [popup::icon_chip(
                     ICON_EDIT,
                     Chip::Plain,

@@ -48,7 +48,7 @@ use cosmic::{Apply, Element, Renderer, Theme};
 
 use crate::bar::Message;
 use crate::modules::{Ctx, ModuleId};
-use crate::theme::Palette;
+use crate::theme::{Emphasis, Palette};
 
 /// Text, rows and columns in the popup's own message type: `cosmic::widget`'s
 /// aliases default their theme parameter to iced's, not COSMIC's.
@@ -220,7 +220,7 @@ pub fn scroll<'a>(content: Element<'a, Message>, max_height: f32) -> Element<'a,
             left: PAD_X,
         })
         .width(Length::Fill)
-        .apply(|content| scroll_bare(content.into(), max_height, Length::Fill))
+        .apply(|content| scroll_bare(content.into(), max_height, Length::Fill, THUMB_MARGIN))
 }
 
 /// A whole card that scrolls once it is taller than `max_height`, and is
@@ -232,19 +232,31 @@ pub fn scroll<'a>(content: Element<'a, Message>, max_height: f32) -> Element<'a,
 /// is `Shrink`, and a `Fill` region around it would stretch the popup surface
 /// to the widest the bar allows and leave the card's background running on
 /// past its last block.
-pub fn scroll_card<'a>(card: Element<'a, Message>, max_height: f32) -> Element<'a, Message> {
+///
+/// The card's corners are rounded and its scroll region is not, so a rail
+/// running the region's full height would carry the thumb out past where the
+/// card's edge starts to curve, drawn over its border. `corner` is that
+/// radius, and the rail stops short of it at both ends.
+pub fn scroll_card<'a>(
+    card: Element<'a, Message>,
+    max_height: f32,
+    corner: f32,
+) -> Element<'a, Message> {
     let width = card.as_widget().size().width;
-    scroll_bare(card, max_height, width)
+    scroll_bare(card, max_height, width, corner.max(THUMB_MARGIN))
 }
 
+/// `inset` keeps the rail that far from the region's top and bottom edges,
+/// as the margin keeps it from the right one.
 fn scroll_bare<'a>(
     content: Element<'a, Message>,
     max_height: f32,
     width: Length,
+    inset: f32,
 ) -> Element<'a, Message> {
     content
         .apply(widget::scrollable)
-        .direction(scrollbar())
+        .direction(scrollbar(inset))
         // `Minimal` paints the thumb and nothing else. The default,
         // `Permanent`, also paints a rail - from the COSMIC desktop theme
         // rather than from this bar's palette, which is a grey slab down the
@@ -258,7 +270,7 @@ fn scroll_bare<'a>(
         .into()
 }
 
-fn scrollbar() -> Direction {
+fn scrollbar(inset: f32) -> Direction {
     Direction::Vertical(
         Scrollbar::new()
             .width(THUMB)
@@ -266,7 +278,8 @@ fn scrollbar() -> Direction {
             // Floats over the content's right inset instead of taking layout
             // space: `spacing` is what would embed it, and an embedded bar only
             // reserves its width while the list actually overflows.
-            .margin(THUMB_MARGIN),
+            .margin(THUMB_MARGIN)
+            .padding(inset),
     )
 }
 
@@ -312,7 +325,7 @@ pub fn lines<'a>() -> Column<'a> {
 /// What this popup is about, at the top of the card: the adapter, the device,
 /// the queue. The largest text in the card, and the only text at this size.
 pub fn title<'a>(text: impl Into<Cow<'a, str>> + 'a, ctx: &Ctx) -> Text<'a> {
-    crate::theme::text(text)
+    crate::theme::text_as(text, Emphasis::Title)
         .size(ctx.font_size)
         .class(cosmic::theme::Text::Color(ctx.palette.fg()))
 }
@@ -346,8 +359,8 @@ pub fn switch_header<'a>(
     )
 }
 
-/// A [`switch_header`] with no switch: the glyph in the accent while `on`,
-/// muted while off, and `actions` on the right.
+/// A [`switch_header`] with no switch: the glyph's badge in the accent while
+/// `on`, muted while off, and `actions` on the right.
 pub fn status_header<'a>(
     glyph: &'a str,
     name: impl Into<Cow<'a, str>> + 'a,
@@ -356,16 +369,26 @@ pub fn status_header<'a>(
     actions: impl IntoIterator<Item = Element<'a, Message>>,
     ctx: &Ctx,
 ) -> Row<'a> {
-    let ink = match on {
+    let tint = match on {
         true => ctx.palette.accent(),
         false => ctx.palette.muted(),
     };
+    header(glyph, Some(tint), name, state, actions, ctx)
+}
+
+/// The header every card about one thing opens with: `glyph` on a badge
+/// tinted `tint` (plain when `None`), the name over what it is doing now,
+/// and `actions` on the right.
+pub fn header<'a>(
+    glyph: &'a str,
+    tint: Option<Color>,
+    name: impl Into<Cow<'a, str>> + 'a,
+    state: impl Into<Cow<'a, str>> + 'a,
+    actions: impl IntoIterator<Item = Element<'a, Message>>,
+    ctx: &Ctx,
+) -> Row<'a> {
     let identity = widget::Row::new()
-        .push(
-            crate::theme::icon_text(glyph)
-                .size(ctx.font_size + 4.0)
-                .class(cosmic::theme::Text::Color(ink)),
-        )
+        .push(badge(glyph, tint, badge_side(ctx), ctx))
         .push(
             lines()
                 .push(one_line(title(name, ctx)))
@@ -376,22 +399,49 @@ pub fn status_header<'a>(
     split(identity, actions)
 }
 
+/// Side of a header's [`badge`]: the height of a title over its detail
+/// line, so the badge and its two lines are one band.
+pub fn badge_side(ctx: &Ctx) -> f32 {
+    (ctx.font_size * 2.25).round()
+}
+
+/// A glyph in a rounded square, heading a card or a menu row: the glyph at a
+/// size it reads at, on a fill that gives it a shape. `tint` colours both -
+/// the accent while what a header is about is on, red on a row that ends
+/// something; untinted, the glyph is the text colour on the chip's fill.
+pub fn badge<'a>(
+    glyph: &'a str,
+    tint: Option<Color>,
+    side: f32,
+    ctx: &Ctx,
+) -> Element<'a, Message> {
+    crate::theme::icon_text(glyph)
+        .size(side * 0.72)
+        .class(cosmic::theme::Text::Color(tint.unwrap_or(ctx.palette.fg())))
+        .apply(widget::container)
+        .center(Length::Fixed(side))
+        .class(crate::theme::badge(ctx.palette, tint))
+        .into()
+}
+
 /// The label over a group of rows: `connected`, `nearby`, `history`. Small and
-/// faint, because it is a signpost and not content.
+/// faint, because it is a signpost and not content, and a step heavier than
+/// the detail it shares a size with, so it still heads its rows rather than
+/// reading as one of them.
 pub fn section<'a>(text: impl Into<Cow<'a, str>> + 'a, ctx: &Ctx) -> Text<'a> {
-    crate::theme::text(text)
+    crate::theme::text_as(text, Emphasis::Strong)
         .size(ctx.small())
         .class(cosmic::theme::Text::Color(ctx.palette.faint()))
 }
 
 /// A row's own text: the name of the thing the row is about.
 pub fn item<'a>(text: impl Into<Cow<'a, str>> + 'a, ctx: &Ctx) -> Text<'a> {
-    crate::theme::text(text).size(ctx.body())
+    crate::theme::text_as(text, Emphasis::Strong).size(ctx.body())
 }
 
 /// The detail under a row's name, or the state a footer reports.
 pub fn detail<'a>(text: impl Into<Cow<'a, str>> + 'a, ctx: &Ctx) -> Text<'a> {
-    crate::theme::text(text)
+    crate::theme::text_as(text, Emphasis::Quiet)
         .size(ctx.small())
         .class(cosmic::theme::Text::Color(ctx.palette.muted()))
 }
@@ -400,10 +450,17 @@ pub fn detail<'a>(text: impl Into<Cow<'a, str>> + 'a, ctx: &Ctx) -> Text<'a> {
 /// shrink-to-fit: it is what puts the values of one block - load, clock and
 /// temperature; address, gateway and dns - in one column instead of each at
 /// the indent its own label happened to need.
-pub const LABEL_WIDTH: f32 = 76.0;
+/// In body-size characters, so the column grows with the configured font.
+const LABEL_EMS: f32 = 6.6;
 
 /// One labelled reading in a popup block: an optional glyph, its label in the
 /// column every other row of the card shares, and its value.
+///
+/// A reading is content, so it is set at the body size under the small
+/// section label that heads its block: label quiet and muted, value a step
+/// heavier and in its own colour. The glyph is drawn at the size a bar glyph
+/// is, in a fixed slot so the labels of the rows that have one start on one
+/// edge - a nerd-font icon at the detail size is a smudge.
 ///
 /// Built with [`detail_row`], then turned into an element wherever an element
 /// is expected.
@@ -413,8 +470,9 @@ pub struct DetailRow<'a> {
     value: Cow<'a, str>,
     color: Option<Color>,
     size: f32,
-    faint: Color,
-    muted: Color,
+    /// The label's ink, and the value's when no `color` is given.
+    label_ink: Color,
+    value_ink: Color,
 }
 
 /// A row whose value is text: `ipv4  192.168.1.4/24`.
@@ -433,9 +491,9 @@ impl<'a> DetailRow<'a> {
             label,
             value,
             color: None,
-            size: ctx.small(),
-            faint: ctx.palette.faint(),
-            muted: ctx.palette.muted(),
+            size: ctx.body(),
+            label_ink: ctx.palette.muted(),
+            value_ink: ctx.palette.fg(),
         }
     }
 
@@ -447,7 +505,7 @@ impl<'a> DetailRow<'a> {
     }
 
     /// The colour of the reading - a temperature's tier, a pool's share -
-    /// instead of the quiet default. Applies to the glyph and to the value.
+    /// instead of the text colour. Applies to the glyph and to the value.
     pub fn color(mut self, color: Color) -> Self {
         self.color = Some(color);
         self
@@ -456,28 +514,56 @@ impl<'a> DetailRow<'a> {
 
 impl<'a> From<DetailRow<'a>> for Element<'a, Message> {
     fn from(row: DetailRow<'a>) -> Self {
-        let color = row.color.unwrap_or(row.muted);
-        let value = crate::theme::text(row.value)
+        let color = row.color.unwrap_or(row.value_ink);
+        let value = crate::theme::text_as(row.value, Emphasis::Strong)
             .size(row.size)
             .class(cosmic::theme::Text::Color(color))
             .width(Length::Fill);
         widget::Row::new()
-            .push_maybe(row.glyph.map(|glyph| {
-                crate::theme::icon_text(glyph)
-                    .size(row.size)
-                    .class(cosmic::theme::Text::Color(color))
-            }))
+            .push_maybe(
+                row.glyph.map(|glyph| {
+                    lead_glyph(glyph, row.size).class(cosmic::theme::Text::Color(color))
+                }),
+            )
             .push(
-                crate::theme::text(row.label)
+                crate::theme::text_as(row.label, Emphasis::Quiet)
                     .size(row.size)
-                    .class(cosmic::theme::Text::Color(row.faint))
-                    .width(Length::Fixed(LABEL_WIDTH)),
+                    .class(cosmic::theme::Text::Color(row.label_ink))
+                    .width(Length::Fixed((row.size * LABEL_EMS).ceil())),
             )
             .push(value)
             .align_y(Alignment::Center)
             .spacing(ROW_GAP)
             .into()
     }
+}
+
+/// How much larger than its row's text a leading glyph is drawn. The Mono
+/// nerd font squeezes every icon into a 0.6em cell, so at the text's own size
+/// an icon is about half the height of the capitals beside it: legible on the
+/// bar, where [`crate::theme::glyph_text`] lifts it a fifth, and still too
+/// small in a popup row, where it is the first thing the eye reads.
+const LEAD_GLYPH_SCALE: f32 = 1.45;
+
+/// A glyph leading a row of `size` text: drawn at [`LEAD_GLYPH_SCALE`],
+/// centred in a fixed column so the text of every row starts on one edge, and
+/// with the text's own line height so the larger icon does not make its row
+/// taller than one without.
+pub fn lead_glyph<'a>(glyph: impl Into<Cow<'a, str>> + 'a, size: f32) -> Text<'a> {
+    use cosmic::iced::widget::text::LineHeight;
+
+    let glyph_size = size * LEAD_GLYPH_SCALE;
+    crate::theme::icon_text(glyph)
+        .size(glyph_size)
+        .line_height(LineHeight::Absolute(cosmic::iced::Pixels(size * 1.3)))
+        .width(Length::Fixed(lead_slot(size)))
+        .align_x(Alignment::Center)
+}
+
+/// Width of the column [`lead_glyph`] centres its glyph in: the glyph's mono
+/// cell and a little air.
+pub fn lead_slot(size: f32) -> f32 {
+    (size * LEAD_GLYPH_SCALE * 0.6).ceil() + 4.0
 }
 
 /// `text` cut to at most `limit` characters on one line, ending in `…` when
@@ -553,6 +639,11 @@ pub enum Chip {
     Accent,
     /// Destructive: `cancel`, `disconnect`, `log out`.
     Danger,
+    /// Taking one entry off a list - closing a window, dismissing a
+    /// notification - on every row of it. Red ink with no fill until
+    /// hovered: a column of solid red chips is the loudest thing a card
+    /// could hold, for the most routine thing it offers.
+    Remove,
 }
 
 impl Chip {
@@ -561,6 +652,7 @@ impl Chip {
             Self::Plain => crate::theme::chip(palette),
             Self::Accent => crate::theme::chip_accent(palette),
             Self::Danger => crate::theme::chip_danger(palette),
+            Self::Remove => crate::theme::chip_remove(palette),
         }
     }
 }
@@ -584,7 +676,9 @@ pub fn chip<'a>(
     on_press: Option<Message>,
 ) -> Element<'a, Message> {
     button(
-        crate::theme::text(label).size(ctx.small()).into(),
+        crate::theme::text_as(label, Emphasis::Strong)
+            .size(ctx.small())
+            .into(),
         style,
         ctx,
         on_press,
@@ -619,7 +713,7 @@ pub fn glyph_chip<'a>(
     button(
         widget::Row::new()
             .push(crate::theme::icon_text(glyph).size(ctx.small()))
-            .push(crate::theme::text(label).size(ctx.small()))
+            .push(crate::theme::text_as(label, Emphasis::Strong).size(ctx.small()))
             .spacing(4.0)
             .align_y(Alignment::Center)
             .into(),
@@ -636,7 +730,11 @@ pub const CHEVRON_CLOSED: &str = "\u{f0141}";
 /// puts away again.
 pub const CHEVRON_BACK: &str = "\u{f0142}";
 
-/// nf-md-radiobox_marked / nf-md-radiobox_blank: the one of a set in effect.
+/// nf-md-check: the one of a [`choice`] list in effect.
+pub const CHECK: &str = "\u{f012c}";
+
+/// nf-md-radiobox_marked / nf-md-radiobox_blank: the one of a set in effect,
+/// where a menu someone else describes (a tray item's) asks for radios.
 pub const RADIO_ON: &str = "\u{f043e}";
 pub const RADIO_OFF: &str = "\u{f043d}";
 
@@ -651,7 +749,7 @@ pub fn disclosure<'a>(
 ) -> Element<'a, Message> {
     widget::button::custom(
         widget::Row::new()
-            .push(crate::theme::text(label).size(ctx.small()))
+            .push(crate::theme::text_as(label, Emphasis::Strong).size(ctx.small()))
             .push(
                 crate::theme::icon_text(match open {
                     true => CHEVRON_BACK,
@@ -693,6 +791,9 @@ fn button<'a>(
     }
 }
 
+/// nf-md-magnify: what a search field leads with.
+pub const SEARCH: &str = "\u{f0349}";
+
 /// A one-line text field, the height of the chips beside it: same text size,
 /// same vertical padding, same corner.
 ///
@@ -702,29 +803,73 @@ fn button<'a>(
 /// see a key. The module that owns the field reads the keys arriving at the
 /// bar instead (see `brightness::keys`) and passes the text back in here.
 pub fn field<'a>(value: &'a str, placeholder: &'a str, ctx: &Ctx) -> Element<'a, Message> {
+    entry(
+        value,
+        placeholder,
+        None,
+        ctx.small(),
+        CHIP_PAD,
+        crate::theme::CHIP_RADIUS,
+        ctx,
+    )
+}
+
+/// A field that narrows the list under it: led by a magnifier, at the body
+/// size of the rows it filters and as tall as one of them, with a row's
+/// corner. It stands alone in its block, so it can be the size a search box
+/// is expected to be rather than the size of a chip.
+pub fn search<'a>(value: &'a str, placeholder: &'a str, ctx: &Ctx) -> Element<'a, Message> {
+    entry(
+        value,
+        placeholder,
+        Some(SEARCH),
+        ctx.body(),
+        GAP,
+        crate::theme::FIELD_RADIUS,
+        ctx,
+    )
+}
+
+fn entry<'a>(
+    value: &'a str,
+    placeholder: &'a str,
+    glyph: Option<&'a str>,
+    size: f32,
+    pad_y: f32,
+    radius: f32,
+    ctx: &Ctx,
+) -> Element<'a, Message> {
+    let palette = ctx.palette;
     let text = match value.is_empty() {
-        true => crate::theme::text(placeholder)
-            .size(ctx.small())
-            .class(cosmic::theme::Text::Color(ctx.palette.faint())),
-        false => crate::theme::text(value).size(ctx.small()),
-    };
+        true => crate::theme::text_as(placeholder, Emphasis::Quiet)
+            .class(cosmic::theme::Text::Color(palette.faint())),
+        false => crate::theme::text_as(value, Emphasis::Strong),
+    }
+    .size(size);
     let caret = widget::space::horizontal()
         .width(Length::Fixed(1.5))
-        .height(Length::Fixed(ctx.small()))
+        .height(Length::Fixed(size + 2.0))
         .apply(widget::container)
-        .class(crate::theme::caret(ctx.palette));
+        .class(crate::theme::caret(palette));
     // The caret sits at the end, where typing goes; over a placeholder it
     // leads, the way a real field's does.
-    let row = match value.is_empty() {
+    let typed = match value.is_empty() {
         true => widget::Row::new().push(caret).push(text),
         false => widget::Row::new().push(text).push(caret),
-    };
-    row.spacing(1.0)
+    }
+    .spacing(1.0)
+    .align_y(Alignment::Center);
+    widget::Row::new()
+        .push_maybe(glyph.map(|glyph| {
+            lead_glyph(glyph, size).class(cosmic::theme::Text::Color(palette.muted()))
+        }))
+        .push(typed)
+        .spacing(ROW_GAP)
         .align_y(Alignment::Center)
         .apply(widget::container)
-        .padding([CHIP_PAD, ROW_GAP])
+        .padding([pad_y, ROW_GAP])
         .width(Length::Fill)
-        .class(crate::theme::field(ctx.palette))
+        .class(crate::theme::field(palette, radius))
         .into()
 }
 
@@ -948,7 +1093,7 @@ impl<'a> Confirmation<'a> {
             widget::button::custom(
                 // Centred by the text itself: a container in between would
                 // reset the colour the chip's style gives its label.
-                crate::theme::text(label)
+                crate::theme::text_as(label, Emphasis::Strong)
                     .size(ctx.small())
                     .width(Length::Fill)
                     .align_x(Alignment::Center),
@@ -970,7 +1115,7 @@ impl<'a> Confirmation<'a> {
             .spacing(GAP)
             .push(head)
             .push_maybe(self.detail.map(|text| {
-                crate::theme::text(text)
+                crate::theme::text_as(text, Emphasis::Quiet)
                     .size(ctx.small())
                     .class(cosmic::theme::Text::Color(palette.faint()))
             }))
@@ -1011,7 +1156,7 @@ impl Outcome {
             Self::Succeeded(text) => (*text, ctx.palette.green),
             Self::Failed(error) => (error.as_str(), ctx.palette.red),
         };
-        crate::theme::text(text)
+        crate::theme::text_as(text, Emphasis::Quiet)
             .size(ctx.small())
             .class(cosmic::theme::Text::Color(color))
     }
@@ -1037,6 +1182,16 @@ pub fn row<'a>(
     palette: Palette,
     on_press: Option<Message>,
 ) -> Element<'a, Message> {
+    row_on(content, palette, palette.base, on_press)
+}
+
+/// A [`row`] lit from `surface`, the colour already under it.
+fn row_on<'a>(
+    content: impl Into<Element<'a, Message>>,
+    palette: Palette,
+    surface: Color,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
     let pressable = on_press.is_some();
     let button = widget::button::custom(content.into())
         .width(Length::Fill)
@@ -1050,11 +1205,39 @@ pub fn row<'a>(
     match pressable {
         true => crate::fill::fill(
             button,
-            crate::theme::row_fill(palette),
+            crate::theme::row_fill(palette, surface),
             crate::theme::ROW_CORNERS,
         ),
         false => crate::focus::inert(button),
     }
+}
+
+/// A row of a list where one entry is in effect - the output sound goes
+/// to, the brightness mode applied. The chosen one stays lit and carries a
+/// check on its right; the rest are plain rows with the check's room kept
+/// empty, so whatever sits at their right edge lines up with the chosen
+/// one's. A radio circle on every row says the same thing at the size of a
+/// full stop, and says it least clearly on the row that matters.
+pub fn choice<'a>(
+    content: impl Into<Element<'a, Message>>,
+    chosen: bool,
+    ctx: &Ctx,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    let palette = ctx.palette;
+    let check = lead_glyph(if chosen { CHECK } else { "" }, ctx.body())
+        .class(cosmic::theme::Text::Color(palette.accent()));
+    // Every row is wrapped, lit or not, so choosing one changes its style
+    // and not its widget tree: a row that gained a container as it was
+    // picked would drop the keyboard focus that picked it.
+    let surface = match chosen {
+        true => palette.chosen(),
+        false => palette.base,
+    };
+    row_on(split(content, [check.into()]), palette, surface, on_press)
+        .apply(widget::container)
+        .class(crate::theme::selected(palette, chosen))
+        .into()
 }
 
 /// Opening and content-switch motion. The child keeps its final layout for the

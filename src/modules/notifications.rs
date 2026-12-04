@@ -613,11 +613,8 @@ impl State {
                 for notification in &history {
                     list = list.push(popup::split(
                         popup::one_line(popup::detail(notification.recap(), ctx)),
-                        self.ago(notification.id, ctx).map(|ago| {
-                            popup::detail(ago, ctx)
-                                .class(cosmic::theme::Text::Color(palette.faint()))
-                                .into()
-                        }),
+                        self.ago(notification.id, ctx)
+                            .map(|ago| popup::detail(ago, ctx).into()),
                     ));
                 }
             }

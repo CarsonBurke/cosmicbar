@@ -513,9 +513,9 @@ impl State {
     pub fn popup(&self, ctx: &Ctx) -> Option<Element<'_, Message>> {
         let host = &*HOST;
         let mut about = host.name.clone();
-        if let Some(boot_ms) = host.boot_ms {
+        if let Some(up_ms) = up_ms() {
             about.push_str(" · up ");
-            about.push_str(&uptime(ctx.now_ms - boot_ms));
+            about.push_str(&uptime(up_ms));
         }
         let header = popup::status_header(ICON, host.user.as_str(), about, true, [], ctx);
         let card = Action::MENU
@@ -559,23 +559,24 @@ impl State {
             }
             let capability = self.capability(action);
             let usable = capability.usable();
-            let note: Option<Element<'_, Message>> = capability.note().map(|note| {
-                popup::detail(note, ctx)
-                    .class(cosmic::theme::Text::Color(palette.faint()))
-                    .into()
-            });
+            let note: Option<Element<'_, Message>> = capability
+                .note()
+                .map(|note| popup::detail(note, ctx).into());
             // An action the system cannot do reads as dimmed, which the
             // label has to carry itself: the row's own text colour never
             // reaches it.
+            // Disabled, so the disabled role (`overlay0`) rather than
+            // `faint`, which is held to readable contrast and in a light
+            // palette is the text colour itself.
             let ink = match usable {
                 true => palette.fg(),
-                false => palette.faint(),
+                false => palette.overlay0,
             };
             // Powering off is the one row with no way back to the desktop,
             // so it is the one that says so before it is pressed; a row the
             // system cannot do fades badge and all.
             let tint = match (usable, action) {
-                (false, _) => Some(palette.faint()),
+                (false, _) => Some(palette.overlay0),
                 (true, Action::PowerOff) => Some(palette.red),
                 (true, _) => None,
             };
@@ -707,9 +708,6 @@ fn badge_side(ctx: &Ctx) -> f32 {
 struct Host {
     user: String,
     name: String,
-    /// When the machine booted, from `/proc/stat`'s `btime`: uptime is then
-    /// the frame's own clock minus this, with nothing to poll.
-    boot_ms: Option<i64>,
 }
 
 static HOST: std::sync::LazyLock<Host> = std::sync::LazyLock::new(|| {
@@ -723,16 +721,22 @@ static HOST: std::sync::LazyLock<Host> = std::sync::LazyLock::new(|| {
             .map(|name| name.trim().to_owned())
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "this machine".to_owned()),
-        boot_ms: read("/proc/stat").as_deref().and_then(boot_ms),
     }
 });
 
-/// `btime` from `/proc/stat`, in milliseconds.
-fn boot_ms(stat: &str) -> Option<i64> {
-    stat.lines()
-        .find_map(|line| line.strip_prefix("btime "))
-        .and_then(|seconds| seconds.trim().parse::<i64>().ok())
-        .map(|seconds| seconds * 1000)
+/// How long the machine has been up, suspend included: `CLOCK_BOOTTIME`, a
+/// vDSO read with no file behind it. Not the wall clock minus `/proc/stat`'s
+/// `btime`: the kernel derives `btime` from the wall clock, so a clock step
+/// after the bar read it (an NTP correction just after login) would skew the
+/// uptime until the bar restarted.
+fn up_ms() -> Option<i64> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid, writable timespec for the call's duration.
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) };
+    (read == 0).then(|| now.tv_sec * 1000 + now.tv_nsec / 1_000_000)
 }
 
 /// `12 min`, `4 h 12 min`, `3 d 4 h`: two units at most, the larger first.
@@ -1220,9 +1224,10 @@ mod regression_tests {
     }
 
     #[test]
-    fn boot_time_is_read_from_proc_stat() {
-        assert_eq!(boot_ms("cpu 1 2 3\nbtime 1700000000\nprocesses 9\n"), Some(1_700_000_000_000));
-        assert_eq!(boot_ms("cpu 1 2 3\n"), None);
+    fn uptime_is_read_from_the_boot_clock() {
+        let up = up_ms().expect("CLOCK_BOOTTIME is readable");
+        assert!(up > 0);
+        assert!(up_ms().unwrap() >= up);
     }
 
     #[test]

@@ -708,7 +708,8 @@ fn bar_icon_font() -> Font {
 /// section label, a device name and the detail beside it read as one thing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Emphasis {
-    /// The card's title: the configured weight.
+    /// The card's title: bold when the config asks for bold text, and
+    /// otherwise a step above regular, so a card still has a title.
     Title,
     /// A row's own name, a value, a section label: a step under the title.
     Strong,

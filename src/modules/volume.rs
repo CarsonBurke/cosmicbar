@@ -1256,10 +1256,7 @@ fn device_row<'a>(ctx: &Ctx, kind: Kind, device: &'a Device, used: bool) -> Elem
         ))
         .spacing(ROW_NAME_GAP)
         .align_y(Alignment::Center);
-    let about = popup::detail(about, ctx).class(cosmic::theme::Text::Color(match used {
-        true => palette.muted(),
-        false => palette.faint(),
-    }));
+    let about = popup::detail(about, ctx);
     popup::choice(
         popup::split(name, [about.into()]),
         used,

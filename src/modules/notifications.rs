@@ -561,6 +561,8 @@ impl State {
                     self.spared.swap_remove(index);
                     return Task::none();
                 }
+                // Off mako's screen already: nothing for `remove` to dismiss.
+                self.live.retain(|live| *live != id);
                 match self.feed.iter().find(|entry| entry.mako == Some(id)) {
                     Some(entry) => {
                         let seq = entry.seq;
@@ -1101,6 +1103,15 @@ impl State {
         self.restored = None;
         let first_look = !std::mem::replace(&mut self.looked, true);
         self.live = snapshot.waiting.iter().map(|note| note.id).collect();
+        // A close report that never came is not coming for one mako dropped.
+        let listed_now = |id: &u32| {
+            snapshot
+                .waiting
+                .iter()
+                .chain(&snapshot.history)
+                .any(|note| note.id == *id)
+        };
+        self.spared.retain(listed_now);
 
         // Oldest first, so the bar's numbering follows mako's.
         let mut listed: Vec<&Notification> =
@@ -1836,8 +1847,11 @@ async fn session(
             // restarted; one refresh answers all three.
             signal = owner_changed.next() => signal.is_some(),
             message = closed.next() => {
-                let Some(Ok(message)) = message else {
+                let Some(message) = message else {
                     return Ok(());
+                };
+                let Ok(message) = message else {
+                    continue;
                 };
                 if let Some(id) = dealt_with(&message)
                     && sender.send(Event::Handled(id)).await.is_err()

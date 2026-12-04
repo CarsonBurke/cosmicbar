@@ -19,9 +19,12 @@
 //! The cell leads with VRAM, a meter and the GiB in use, because running out
 //! of it is what kills a job; utilization is pinned at 100% for the length of
 //! a training run and says nothing then, so it only appears once it drops
-//! below 90%. The temperature is always there, the one the popup charts,
-//! yellow once any sensor is within ten degrees of the limit the device
-//! publishes for it (NVML's slowdown point, amdgpu's `_crit`) and red at it.
+//! below 90%. The temperature is always there, the one the popup charts:
+//! the hotter of the junction (hotspot) and memory sensors where the driver
+//! publishes them, since those are what throttle, else the GPU's main
+//! reading. It turns yellow once any sensor is within ten degrees of the
+//! limit the device publishes for it (NVML's slowdown point, amdgpu's
+//! `_crit`) and red at it.
 //! The popup charts utilization, VRAM and temperature over three minutes.
 //!
 //! A backend holds handles and resolved paths, so it is created inside the
@@ -207,6 +210,8 @@ impl Backend {
 #[derive(Debug)]
 pub struct Sample {
     device: DeviceInfo,
+    /// The main reading (amdgpu's edge sensor, NVML's GPU temperature), whose
+    /// limit is [`DeviceInfo::slowdown_c`].
     temp_c: u32,
     /// The hottest point on the die, where the driver publishes it (amdgpu's
     /// junction sensor). It runs well above `temp_c` and has its own limit, so
@@ -299,6 +304,36 @@ enum Level {
 }
 
 impl Sample {
+    /// The temperature the bar shows, charts and titles the popup with: the
+    /// hotter of the hotspot and the memory, with that sensor's limit, or the
+    /// main reading on a device that publishes neither. The hotspot wins a
+    /// tie.
+    fn headline(&self) -> Temp {
+        [self.mem_temp, self.hotspot]
+            .into_iter()
+            .flatten()
+            .max_by_key(|temp| temp.temp_c)
+            .unwrap_or_else(|| self.main())
+    }
+
+    /// The top of the temperature chart: 100°C, or the highest limit the
+    /// device publishes if that is above it, so a junction running past 100
+    /// is not drawn flat against the top.
+    fn chart_top(&self) -> f32 {
+        [self.device.slowdown_c, self.hotspot.and_then(|t| t.limit_c), self.mem_temp.and_then(|t| t.limit_c)]
+            .into_iter()
+            .flatten()
+            .fold(100, u32::max) as f32
+    }
+
+    /// The main reading against the device's slowdown point.
+    fn main(&self) -> Temp {
+        Temp {
+            temp_c: self.temp_c,
+            limit_c: self.device.slowdown_c,
+        }
+    }
+
     /// The worst of the reported temperature, the hotspot and the memory,
     /// each against its own limit.
     fn level(&self) -> Level {
@@ -424,7 +459,7 @@ async fn session(
         let (key, event) = match sampled {
             Ok(Reading::Active(sample)) => (
                 Drawn::Active(
-                    sample.temp_c,
+                    sample.headline().temp_c,
                     sample.gpu_percent,
                     sample.vram_used / (BYTES_PER_GIB as u64 / 10),
                     sample.level(),
@@ -494,7 +529,7 @@ impl State {
                     [
                         sample.gpu_percent as f32,
                         sample.vram_percent(),
-                        sample.temp_c as f32,
+                        sample.headline().temp_c as f32,
                     ],
                 );
                 let total = sample.vram_total as f64 / BYTES_PER_GIB;
@@ -571,11 +606,10 @@ impl State {
         // Always there: a reading that comes and goes moves every cell after
         // it, and its absence says nothing a glance can trust. The number is
         // the one the popup titles and charts, and its colour the sensor
-        // nearest its limit, so a hotspot running hot shows without the
-        // number jumping between sensors.
+        // nearest its own limit, which need not be the hotter one.
         let temp = {
             let (hottest, limit) = sample.hottest();
-            let temp = sample.temp_c;
+            let temp = sample.headline().temp_c;
             let color = match level(hottest, limit) {
                 Level::Normal => palette.fg(),
                 Level::Warning => palette.yellow,
@@ -709,7 +743,13 @@ impl State {
             .block(popup::split(
                 popup::title(popup::elide(&sample.device.name, NAME_LIMIT), ctx),
                 [
-                    popup::title(temperature(sample.temp_c, sample.device.slowdown_c), ctx)
+                    popup::title(
+                        {
+                            let headline = sample.headline();
+                            temperature(headline.temp_c, headline.limit_c)
+                        },
+                        ctx,
+                    )
                         .class(cosmic::theme::Text::Color(temp_color))
                         .into(),
                 ],
@@ -726,7 +766,14 @@ impl State {
                         "vram %",
                     ),
                     (
-                        plot::Line::percent(self.temp.all(), palette.peach, plot::Style::Dashed),
+                        plot::Line {
+                            max: Some(sample.chart_top()),
+                            ..plot::Line::percent(
+                                self.temp.all(),
+                                palette.peach,
+                                plot::Style::Dashed,
+                            )
+                        },
                         "temperature °C",
                     ),
                 ],
@@ -756,15 +803,24 @@ impl State {
                 card = card.block(clocks);
             }
 
-            let temps = [("hotspot", sample.hotspot), ("mem temp", sample.mem_temp)];
-            if temps.iter().any(|(_, temp)| temp.is_some()) || detail.fan_percent.is_some() {
+            // The title shows the main reading only on a device without
+            // these, so it gets a row whenever they are there.
+            let secondary = sample.hotspot.is_some() || sample.mem_temp.is_some();
+            // The main reading is graded as the bar grades it, against the
+            // generic limit when the device publishes none.
+            let temps = [
+                ("edge", secondary.then(|| sample.main()), Some(TEMP_CRITICAL)),
+                ("hotspot", sample.hotspot, None),
+                ("mem temp", sample.mem_temp, None),
+            ];
+            if secondary || detail.fan_percent.is_some() {
                 let mut thermals = popup::column().push(popup::section("cooling", ctx));
-                for (label, temp) in temps {
+                for (label, temp, fallback) in temps {
                     let Some(temp) = temp else { continue };
-                    // Without a published limit there is nothing to judge this
-                    // sensor against, so it is shown plain rather than graded
-                    // against a fallback meant for the main reading.
-                    let color = match temp.limit_c {
+                    // A secondary sensor without a published limit has nothing
+                    // to be judged against, so it is shown plain rather than
+                    // graded against a fallback meant for the main reading.
+                    let color = match temp.limit_c.or(fallback) {
                         Some(limit) => level_style(level(temp.temp_c, limit), palette).1,
                         None => palette.fg(),
                     };
@@ -921,6 +977,15 @@ mod regression_tests {
     use super::*;
 
     fn sample(temp_c: u32, slowdown_c: Option<u32>, hotspot: Option<Temp>) -> Sample {
+        with_mem(temp_c, slowdown_c, hotspot, None)
+    }
+
+    fn with_mem(
+        temp_c: u32,
+        slowdown_c: Option<u32>,
+        hotspot: Option<Temp>,
+        mem_temp: Option<Temp>,
+    ) -> Sample {
         Sample {
             device: DeviceInfo {
                 name: "GPU".into(),
@@ -928,7 +993,7 @@ mod regression_tests {
             },
             temp_c,
             hotspot,
-            mem_temp: None,
+            mem_temp,
             gpu_percent: 90,
             vram_used: 1,
             vram_total: 2,
@@ -950,6 +1015,66 @@ mod regression_tests {
             limit_c: None,
         };
         assert_eq!(sample(50, None, Some(unlimited)).hottest(), (50, TEMP_CRITICAL));
+    }
+
+    #[test]
+    fn the_headline_is_the_hotter_of_hotspot_and_memory() {
+        let temp = |temp_c, limit_c| Temp { temp_c, limit_c };
+        let headline = |sample: Sample| {
+            let temp = sample.headline();
+            (temp.temp_c, temp.limit_c)
+        };
+        // Memory hotter than the hotspot: memory, with its own limit.
+        assert_eq!(
+            headline(with_mem(60, Some(100), Some(temp(75, Some(110))), Some(temp(80, Some(105))))),
+            (80, Some(105))
+        );
+        assert_eq!(
+            headline(with_mem(60, Some(100), Some(temp(85, Some(110))), Some(temp(80, Some(105))))),
+            (85, Some(110))
+        );
+        // A tie goes to the hotspot.
+        assert_eq!(
+            headline(with_mem(60, Some(100), Some(temp(80, Some(110))), Some(temp(80, Some(105))))),
+            (80, Some(110))
+        );
+        // Only one secondary sensor: that one, even below the main reading.
+        assert_eq!(
+            headline(with_mem(60, Some(100), None, Some(temp(55, None)))),
+            (55, None)
+        );
+        // Neither (NVML, an APU): the main reading and the slowdown point.
+        assert_eq!(headline(sample(60, Some(100), None)), (60, Some(100)));
+    }
+
+    #[test]
+    fn the_cell_and_chart_follow_the_headline() {
+        let mut state = State::default();
+        let hot_mem = with_mem(
+            60,
+            Some(100),
+            Some(Temp {
+                temp_c: 75,
+                limit_c: Some(110),
+            }),
+            Some(Temp {
+                temp_c: 82,
+                limit_c: Some(105),
+            }),
+        );
+        let _ = state.update(Event::Sample(Arc::new(hot_mem)));
+        assert_eq!(state.temp.latest(), Some(82.0));
+    }
+
+    #[test]
+    fn the_temperature_chart_reaches_the_highest_published_limit() {
+        let hot = |limit_c| Temp {
+            temp_c: 90,
+            limit_c,
+        };
+        assert_eq!(sample(60, Some(95), None).chart_top(), 100.0);
+        assert_eq!(sample(60, Some(95), Some(hot(Some(110)))).chart_top(), 110.0);
+        assert_eq!(sample(60, None, Some(hot(None))).chart_top(), 100.0);
     }
 
     #[test]

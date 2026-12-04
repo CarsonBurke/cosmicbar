@@ -20,8 +20,11 @@ pub fn data_dirs() -> impl Iterator<Item = PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
     let dirs = xdg_var("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    // The spec ignores relative entries, and an empty one - a stray `:` from
+    // a prepending script - would resolve against the working directory.
     home.into_iter()
         .chain(std::env::split_paths(&dirs).collect::<Vec<_>>())
+        .filter(|dir| dir.is_absolute())
 }
 
 /// `applications/` under every data directory, in precedence order.
@@ -40,16 +43,18 @@ pub fn find(id: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// The first entry in `dir` whose `StartupWMClass` is `app_id`: how an app
-/// declares a window class that does not match its file name. One directory
-/// scan, so callers cache what it finds.
-pub fn claiming(dir: &Path, app_id: &str) -> Option<PathBuf> {
+/// The entries in `dir` whose `StartupWMClass` is `app_id`: how an app
+/// declares a window class that does not match its file name. Several can
+/// claim one class (an app and its URL handler). One directory scan, so
+/// callers cache what they find.
+pub fn claiming(dir: &Path, app_id: &str) -> impl Iterator<Item = PathBuf> {
     std::fs::read_dir(dir)
-        .ok()?
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "desktop"))
-        .find(|path| {
+        .filter(move |path| {
             value(path, "StartupWMClass").is_some_and(|class| class.eq_ignore_ascii_case(app_id))
         })
 }

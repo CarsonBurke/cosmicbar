@@ -147,6 +147,9 @@ impl Source {
 
     /// Blocking: reads desktop entries and icon themes.
     fn look_up(desktop_entry: &str, app_name: &str) -> Self {
+        let desktop_entry = desktop_entry
+            .strip_suffix(".desktop")
+            .unwrap_or(desktop_entry);
         let entry = crate::desktop::find(desktop_entry);
         let read = |key| {
             entry
@@ -322,6 +325,11 @@ struct Timed {
     confirmed: bool,
 }
 
+/// The newest state-file entry asked for, by generation, and the generation
+/// last written; see `State::save`.
+static LATEST: Mutex<(u64, Option<Persisted>)> = Mutex::new((0, None));
+static WRITTEN: Mutex<u64> = Mutex::new(0);
+
 /// The state file's entry for this module. Every field is optional, so an
 /// entry written by an older bar (a deadline alone) still reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -353,7 +361,10 @@ pub enum Event {
     /// about.
     Open(u64),
     /// One of a notification's own action chips.
-    Act { seq: u64, action: String },
+    Act {
+        seq: u64,
+        action: String,
+    },
     /// Opening finished. `seqs` is the thread as it was when opened, so a
     /// notification that joined it meanwhile stays.
     Opened {
@@ -362,6 +373,10 @@ pub enum Event {
     },
     /// A row's dismiss chip: its whole thread goes.
     Dismiss(u64),
+    /// mako's id for a notification dealt with outside the popup: clicked or
+    /// dismissed on mako's own bubble, or withdrawn by its sender. One that
+    /// merely expired is not this.
+    Handled(u32),
     /// The bar cell's right-click, which has no popup to show anything in:
     /// what mako has on screen goes, and the list counts as read.
     DismissAll,
@@ -415,6 +430,9 @@ pub struct State {
     /// The ids mako has on screen, the only ones it can still invoke.
     live: Vec<u32>,
     cleared: Option<Cleared>,
+    /// What the bell's right-click took off the screen: mako reports those
+    /// as dismissed, but the user asked for the screen cleared, not the list.
+    spared: Vec<u32>,
     /// Threads whose older notifications are unfolded in the popup.
     expanded: Vec<u64>,
     /// The deadline of a timed do-not-disturb.
@@ -486,7 +504,10 @@ impl State {
                 self.images.entries.retain(|path, _| paths.contains(path));
                 let dnd = snapshot.dnd();
                 self.snapshot = Some(snapshot);
-                self.reconcile(dnd)
+                // `handled` loses what mako no longer lists, and a stale list
+                // left on disk would hide a later mako's reuse of those ids.
+                let save = self.save();
+                self.reconcile(dnd).chain(save)
             }
             Event::ImagesLoaded {
                 revision,
@@ -530,16 +551,37 @@ impl State {
             }
             Event::DismissAll => {
                 self.seen = self.next_seq;
+                self.spared = self.live.clone();
                 self.dismiss_live()
                     // Nothing is left to act on, so the list should not stay up.
                     .chain(Task::done(cosmic::Action::App(Message::ClosePopup)))
+            }
+            Event::Handled(id) => {
+                if let Some(index) = self.spared.iter().position(|spared| *spared == id) {
+                    self.spared.swap_remove(index);
+                    return Task::none();
+                }
+                match self.feed.iter().find(|entry| entry.mako == Some(id)) {
+                    Some(entry) => {
+                        let seq = entry.seq;
+                        self.remove(&[seq])
+                    }
+                    // Gone before a snapshot listed it, or already off the
+                    // list: either way the next snapshot must not add it.
+                    None if !self.handled.contains(&id) => {
+                        self.handled.push(id);
+                        Task::none()
+                    }
+                    None => Task::none(),
+                }
             }
             Event::Clear => {
                 let entries = std::mem::take(&mut self.feed);
                 if entries.is_empty() {
                     return Task::none();
                 }
-                self.handled.extend(entries.iter().filter_map(|entry| entry.mako));
+                self.handled
+                    .extend(entries.iter().filter_map(|entry| entry.mako));
                 let threads = std::mem::take(&mut self.threads).len();
                 let cleared = self.cleared.get_or_insert(Cleared {
                     entries: Vec::new(),
@@ -555,12 +597,8 @@ impl State {
                 let Some(cleared) = self.cleared.take() else {
                     return Task::none();
                 };
-                self.handled.retain(|id| {
-                    !cleared
-                        .entries
-                        .iter()
-                        .any(|entry| entry.mako == Some(*id))
-                });
+                self.handled
+                    .retain(|id| !cleared.entries.iter().any(|entry| entry.mako == Some(*id)));
                 self.feed.extend(cleared.entries);
                 self.settle();
                 self.save()
@@ -745,12 +783,9 @@ impl State {
         if !self.threads.is_empty() {
             card = card.list(crate::keyed::spaced(
                 popup::ROW_GAP,
-                self.threads.iter().map(|members| {
-                    (
-                        self.feed[members[0]].thread,
-                        self.thread(members, ctx),
-                    )
-                }),
+                self.threads
+                    .iter()
+                    .map(|members| (self.feed[members[0]].thread, self.thread(members, ctx))),
             ));
         }
 
@@ -803,7 +838,8 @@ impl State {
             .cloned()
             .collect::<Vec<_>>()
             .join(", ");
-        card = card.maybe((!modes.is_empty()).then(|| popup::detail(format!("mode: {modes}"), ctx)));
+        card =
+            card.maybe((!modes.is_empty()).then(|| popup::detail(format!("mode: {modes}"), ctx)));
 
         Some(
             card.maybe(self.error.as_ref().map(|error| {
@@ -830,7 +866,9 @@ impl State {
         let critical = members
             .iter()
             .any(|index| self.feed[*index].note.urgency >= 2);
-        let unseen = members.iter().any(|index| self.feed[*index].seq > self.seen);
+        let unseen = members
+            .iter()
+            .any(|index| self.feed[*index].seq > self.seen);
         let live = self.live_id(head);
         let icon_side = list_icon(ctx);
         let indent = f32::from(icon_side) + popup::ROW_GAP;
@@ -853,16 +891,14 @@ impl State {
         let when = head
             .arrived
             .map(|at| popup::detail(ago(ctx.now_ms, at), ctx).into());
-        let mut text = popup::lines()
-            .push(popup::split(sender, when))
-            .push(
-                popup::item(popup::elide(&note.summary, SUMMARY_LIMIT), ctx).class(
-                    cosmic::theme::Text::Color(match note.urgency {
-                        2 => palette.red,
-                        _ => palette.fg(),
-                    }),
-                ),
-            );
+        let mut text = popup::lines().push(popup::split(sender, when)).push(
+            popup::item(popup::elide(&note.summary, SUMMARY_LIMIT), ctx).class(
+                cosmic::theme::Text::Color(match note.urgency {
+                    2 => palette.red,
+                    _ => palette.fg(),
+                }),
+            ),
+        );
         if !note.body.is_empty() {
             text = text.push(popup::detail(popup::elide(&note.body, BODY_LIMIT), ctx));
         }
@@ -962,7 +998,8 @@ impl State {
             true => popup::elide(&note.summary, SUMMARY_LIMIT),
             false => popup::elide(&note.body, BODY_LIMIT),
         };
-        let open = openable(note, self.live_id(entry)).then(|| event_message(Event::Open(entry.seq)));
+        let open =
+            openable(note, self.live_id(entry)).then(|| event_message(Event::Open(entry.seq)));
         let line = popup::row(
             popup::split(
                 popup::detail(text, ctx),
@@ -999,7 +1036,10 @@ impl State {
 
     /// Arrivals since the popup was last open.
     fn unseen(&self) -> usize {
-        self.feed.iter().filter(|entry| entry.seq > self.seen).count()
+        self.feed
+            .iter()
+            .filter(|entry| entry.seq > self.seen)
+            .count()
     }
 
     fn unseen_critical(&self) -> bool {
@@ -1042,7 +1082,11 @@ impl State {
         if self.owner.as_deref() != Some(snapshot.owner.as_str()) {
             // A mako the bar has not read before: its ids start over, so the
             // ones the feed holds now name nothing in it.
-            for entry in &mut self.feed {
+            let cleared = self
+                .cleared
+                .iter_mut()
+                .flat_map(|cleared| &mut cleared.entries);
+            for entry in self.feed.iter_mut().chain(cleared) {
                 entry.mako = None;
             }
             self.handled = match self.restored.take() {
@@ -1052,6 +1096,7 @@ impl State {
                 _ => Vec::new(),
             };
             self.owner = Some(snapshot.owner.clone());
+            self.spared.clear();
         }
         self.restored = None;
         let first_look = !std::mem::replace(&mut self.looked, true);
@@ -1068,7 +1113,11 @@ impl State {
             if self.handled.contains(&note.id) {
                 continue;
             }
-            match self.feed.iter_mut().find(|entry| entry.mako == Some(note.id)) {
+            match self
+                .feed
+                .iter_mut()
+                .find(|entry| entry.mako == Some(note.id))
+            {
                 Some(entry) => {
                     entry.thread = thread_of(note);
                     entry.note = note.clone();
@@ -1095,7 +1144,13 @@ impl State {
     fn settle(&mut self) {
         self.feed
             .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.seq));
-        self.feed.truncate(FEED_LIMIT);
+        // What falls off the end is dealt with as far as the list goes; mako
+        // still listing it must not bring it back at the top.
+        if self.feed.len() > FEED_LIMIT {
+            let dropped = self.feed.split_off(FEED_LIMIT);
+            self.handled
+                .extend(dropped.into_iter().filter_map(|entry| entry.mako));
+        }
         self.threads = threads(&self.feed);
         let feed = &self.feed;
         self.expanded
@@ -1148,6 +1203,12 @@ impl State {
             return Task::none();
         };
         let plan = plan(&entry.note, self.live_id(entry), action.as_deref());
+        // A button drawn while mako had the notification, pressed after it
+        // let go: the action went with it, and the list keeps the thread.
+        if action.is_some() && plan.is_empty() {
+            self.error = Some("that button went when the notification expired".to_owned());
+            return Task::none();
+        }
         let raise = entry.note.source.app_ids.clone();
         let seqs = self.thread_seqs(seq);
         let connection = self.connection.clone();
@@ -1196,9 +1257,27 @@ impl State {
         }
         self.saved = Some(persisted.clone());
         let value = (persisted != Persisted::default()).then_some(persisted);
+        // Writes run on the blocking pool and can finish in any order, so
+        // each one writes whatever is newest when its turn comes rather than
+        // the value it was spawned with: the last to finish is the latest.
+        {
+            let mut latest = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
+            latest.0 += 1;
+            latest.1 = value;
+        }
         cosmic::iced::Task::future(async move {
             let saved = tokio::task::spawn_blocking(move || {
-                crate::persist::store(PERSIST_KEY, value.as_ref())
+                let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+                let (newest, value) = LATEST
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if newest <= *written {
+                    return Ok(());
+                }
+                crate::persist::store(PERSIST_KEY, value.as_ref())?;
+                *written = newest;
+                Ok(())
             })
             .await;
             if let Err(error) = saved.map_err(anyhow::Error::from).and_then(|saved| saved) {
@@ -1304,7 +1383,8 @@ enum Step {
 /// How to open a notification, best first; [`run`] stops at the first that
 /// works. With an `action`, that action and nothing else. Without one, the
 /// default action while mako can still invoke it, the app's own action after
-/// that, then the app itself: its window, the image it sent, or a fresh start.
+/// that, then the app itself: its window or a fresh start, or for a sender
+/// with no app, the image it sent.
 fn plan(note: &Notification, live: Option<u32>, action: Option<&str>) -> Vec<Step> {
     let mut steps = Vec::new();
     let Some(action) = action else {
@@ -1324,8 +1404,10 @@ fn plan(note: &Notification, live: Option<u32>, action: Option<&str>) -> Vec<Ste
         if !note.source.app_ids.is_empty() {
             steps.push(Step::Focus(note.source.app_ids.clone()));
         }
-        steps.extend(note.image_path.clone().map(Step::OpenFile));
+        // An app's own entry before its image: chat apps put a cached avatar
+        // where a screenshot tool puts its capture.
         steps.extend(note.source.entry.clone().map(Step::Launch));
+        steps.extend(note.image_path.clone().map(Step::OpenFile));
         return steps;
     };
     if let Some(id) = live {
@@ -1441,7 +1523,10 @@ async fn take(connection: Option<&zbus::Connection>, step: Step) -> Result<bool,
             action,
             target,
         } => {
-            let parameter: Vec<Value<'_>> = target.iter().map(|target| Value::from(target.as_str())).collect();
+            let parameter: Vec<Value<'_>> = target
+                .iter()
+                .map(|target| Value::from(target.as_str()))
+                .collect();
             let platform: HashMap<&str, Value<'_>> = HashMap::new();
             bus()?
                 .call_method(
@@ -1468,11 +1553,12 @@ async fn take(connection: Option<&zbus::Connection>, step: Step) -> Result<bool,
                 .map(|()| true)
                 .map_err(|error| format!("{error:#}"))
         }
-        Step::Launch(entry) => {
-            crate::programs::spawn_detached(&[std::ffi::OsStr::new("gio"), "launch".as_ref(), entry.as_os_str()])
+        Step::Launch(entry) => match crate::programs::launch_entry(&entry) {
+            Some(argv) => crate::programs::spawn_detached(&argv)
                 .map(|()| true)
-                .map_err(|error| format!("{error:#}"))
-        }
+                .map_err(|error| format!("{error:#}")),
+            None => Ok(false),
+        },
     }
 }
 
@@ -1538,9 +1624,7 @@ trait Mako {
     /// `history` (bool, default true).
     fn dismiss_notifications(&self, options: HashMap<&str, Value<'_>>) -> zbus::Result<()>;
     fn invoke_action(&self, id: u32, action: &str) -> zbus::Result<()>;
-    fn list_notifications(
-        &self,
-    ) -> zbus::Result<Vec<HashMap<String, zbus::zvariant::OwnedValue>>>;
+    fn list_notifications(&self) -> zbus::Result<Vec<HashMap<String, zbus::zvariant::OwnedValue>>>;
     fn list_history(&self) -> zbus::Result<Vec<HashMap<String, zbus::zvariant::OwnedValue>>>;
     fn list_modes(&self) -> zbus::Result<Vec<String>>;
     fn restore_notification(&self) -> zbus::Result<()>;
@@ -1680,9 +1764,10 @@ fn stream() -> impl Stream<Item = Event> {
         // user dealt with. Read before mako's first snapshot is, so one that
         // ran out meanwhile is lifted as soon as the bar sees the mode, and
         // nothing already dealt with is shown again.
-        let restored = tokio::task::spawn_blocking(|| crate::persist::load::<Persisted>(PERSIST_KEY))
-            .await
-            .unwrap_or_default();
+        let restored =
+            tokio::task::spawn_blocking(|| crate::persist::load::<Persisted>(PERSIST_KEY))
+                .await
+                .unwrap_or_default();
         if sender.send(Event::Restored(restored)).await.is_err() {
             return;
         }
@@ -1723,6 +1808,15 @@ async fn session(
         .build()
         .await?;
     let mut changed = properties.receive_properties_changed().await?;
+    // The spec's own signals say why a notification left the screen, which
+    // the lists cannot: expired, or dealt with on mako's bubble.
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(SERVICE)?
+        .interface("org.freedesktop.Notifications")?
+        .path("/org/freedesktop/Notifications")?
+        .build();
+    let mut closed = zbus::MessageStream::for_match_rule(rule, &connection, None).await?;
 
     if sender
         .send(Event::Connected(Bus(connection.clone())))
@@ -1741,6 +1835,18 @@ async fn session(
             // Any owner change for the name means mako appeared, vanished or
             // restarted; one refresh answers all three.
             signal = owner_changed.next() => signal.is_some(),
+            message = closed.next() => {
+                let Some(Ok(message)) = message else {
+                    return Ok(());
+                };
+                if let Some(id) = dealt_with(&message)
+                    && sender.send(Event::Handled(id)).await.is_err()
+                {
+                    return Ok(());
+                }
+                // The lists change too, and say so themselves.
+                continue;
+            }
         };
         if !refresh {
             // Both signal streams ended: the connection is finished.
@@ -1749,6 +1855,24 @@ async fn session(
         if publish(&connection, sender).await.is_err() {
             return Ok(());
         }
+    }
+}
+
+/// The notification a `NotificationClosed` or `ActionInvoked` says the user
+/// or its sender dealt with. Reason 1 is expiry, which leaves it on the list.
+fn dealt_with(message: &zbus::Message) -> Option<u32> {
+    let header = message.header();
+    match header.member()?.as_str() {
+        "NotificationClosed" => {
+            let (id, reason): (u32, u32) = message.body().deserialize().ok()?;
+            (reason != 1).then_some(id)
+        }
+        "ActionInvoked" => message
+            .body()
+            .deserialize::<(u32, String)>()
+            .ok()
+            .map(|(id, _)| id),
+        _ => None,
     }
 }
 
@@ -1769,15 +1893,23 @@ async fn publish(
 }
 
 async fn snapshot(connection: &zbus::Connection) -> anyhow::Result<Snapshot> {
-    let mako = MakoProxy::new(connection).await?;
+    // The owner first, and the lists from that owner alone: a mako that
+    // restarts midway fails this read rather than lending the old one's ids
+    // to the new one's name.
+    let dbus = zbus::fdo::DBusProxy::new(connection).await?;
+    let unique = dbus
+        .get_name_owner(zbus::names::BusName::try_from(SERVICE)?)
+        .await?;
+    let mako = MakoProxy::builder(connection)
+        .destination(unique.clone())?
+        .build()
+        .await?;
     let waiting = mako.list_notifications().await?;
     let history = mako.list_history().await?;
     let modes = mako.list_modes().await?;
-    let owner = zbus::fdo::DBusProxy::new(connection)
-        .await?
-        .get_name_owner(zbus::names::BusName::try_from(SERVICE)?)
-        .await?
-        .to_string();
+    // A unique name is unique to one bus, and a new login's bus hands the
+    // same ones out again; the bus's own id tells the two apart.
+    let owner = format!("{}/{unique}", dbus.get_id().await?);
     // Senders are looked up in desktop entries and icon themes on disk.
     let (waiting, history) = tokio::task::spawn_blocking(move || {
         (
@@ -1947,7 +2079,6 @@ fn actions(value: &zbus::zvariant::OwnedValue) -> Vec<(String, String)> {
         .collect()
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1956,7 +2087,12 @@ mod tests {
         local_image_path, modes_with_dnd, object_path, plain, plan,
     };
 
-    const MAKO: &str = ":1.7";
+    use cosmic::widget;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    const MAKO: &str = "bus/:1.7";
 
     fn source(key: &str) -> Arc<Source> {
         Arc::new(Source {
@@ -2100,7 +2236,10 @@ mod tests {
         let _ = state.update(Event::Snapshot(mako(Vec::new(), history.clone())));
         let _ = state.update(Event::Clear);
         assert!(state.feed.is_empty());
-        assert_eq!(state.cleared.as_ref().map(|cleared| cleared.threads), Some(2));
+        assert_eq!(
+            state.cleared.as_ref().map(|cleared| cleared.threads),
+            Some(2)
+        );
         let _ = state.update(Event::Snapshot(mako(Vec::new(), history.clone())));
         assert!(state.feed.is_empty(), "cleared stays cleared");
 
@@ -2119,7 +2258,10 @@ mod tests {
     #[test]
     fn a_new_mako_starts_its_ids_over_without_losing_the_feed() {
         let mut state = State::default();
-        let _ = state.update(Event::Snapshot(mako(Vec::new(), vec![note(1, "a", "x"), note(2, "b", "y")])));
+        let _ = state.update(Event::Snapshot(mako(
+            Vec::new(),
+            vec![note(1, "a", "x"), note(2, "b", "y")],
+        )));
         let seq = state.feed[0].seq;
         let _ = state.update(Event::Dismiss(seq));
         assert_eq!(state.handled, [2]);
@@ -2127,14 +2269,17 @@ mod tests {
         let _ = state.update(Event::Absent);
         assert!(state.view_hidden());
         let restarted = Arc::new(Snapshot {
-            owner: ":1.99".into(),
+            owner: "bus/:1.99".into(),
             ..(*mako(vec![note(2, "c", "z")], Vec::new())).clone()
         });
         let _ = state.update(Event::Snapshot(restarted));
         // The new mako's 2 is not the old one's dismissed 2.
         assert!(state.handled.is_empty());
         assert_eq!(listed(&state), [vec![2], vec![1]]);
-        assert_eq!(state.feed[1].mako, None, "the old mako's id names nothing now");
+        assert_eq!(
+            state.feed[1].mako, None,
+            "the old mako's id names nothing now"
+        );
     }
 
     #[test]
@@ -2154,11 +2299,93 @@ mod tests {
         // A different mako: the saved ids were someone else's.
         let mut state = State::default();
         let _ = state.update(Event::Restored(Some(Persisted {
-            mako: Some(":1.2".into()),
+            mako: Some("bus/:1.2".into()),
             ..saved
         })));
         let _ = state.update(Event::Snapshot(mako(Vec::new(), history)));
         assert_eq!(listed(&state), [vec![2], vec![1]]);
+    }
+
+    #[test]
+    fn what_mako_reports_dealt_with_leaves_the_list_but_the_bells_right_click_does_not() {
+        let mut state = State::default();
+        let _ = state.update(Event::Snapshot(mako(Vec::new(), Vec::new())));
+        let _ = state.update(Event::Snapshot(mako(
+            vec![note(2, "a", "x"), note(1, "b", "y")],
+            Vec::new(),
+        )));
+        // Clicked on mako's own bubble.
+        let _ = state.update(Event::Handled(2));
+        assert_eq!(listed(&state), [vec![1]]);
+        // Withdrawn before any snapshot listed it.
+        let _ = state.update(Event::Handled(3));
+        let _ = state.update(Event::Snapshot(mako(
+            vec![note(3, "c", "z")],
+            vec![note(1, "b", "y")],
+        )));
+        assert_eq!(listed(&state), [vec![1]]);
+
+        // The bell's right-click clears the screen, and mako calls that a
+        // dismissal; the list keeps it, read.
+        let _ = state.update(Event::Snapshot(mako(
+            vec![note(4, "d", "w")],
+            vec![note(1, "b", "y")],
+        )));
+        let _ = state.update(Event::DismissAll);
+        let _ = state.update(Event::Handled(4));
+        assert_eq!(listed(&state), [vec![4], vec![1]]);
+        assert_eq!(state.unseen(), 0);
+    }
+
+    #[test]
+    fn what_falls_off_the_end_stays_off() {
+        let mut state = State::default();
+        let _ = state.update(Event::Snapshot(mako(Vec::new(), Vec::new())));
+        let many: Vec<Notification> = (1..=super::FEED_LIMIT as u32 + 3)
+            .map(|id| note(id, "a", &id.to_string()))
+            .collect();
+        let _ = state.update(Event::Snapshot(mako(many.clone(), Vec::new())));
+        assert_eq!(state.feed.len(), super::FEED_LIMIT);
+        let mut dropped = state.handled.clone();
+        dropped.sort_unstable();
+        assert_eq!(dropped, [1, 2, 3]);
+        let newest = state.feed[0].seq;
+        let _ = state.update(Event::Snapshot(mako(many, Vec::new())));
+        assert_eq!(state.feed[0].seq, newest, "nothing came back at the top");
+    }
+
+    #[test]
+    fn a_button_pressed_after_its_notification_expired_says_so() {
+        let mut state = State::default();
+        let _ = state.update(Event::Snapshot(mako(Vec::new(), vec![note(1, "a", "x")])));
+        let seq = state.feed[0].seq;
+        let _ = state.update(Event::Act {
+            seq,
+            action: "reply".into(),
+        });
+        assert!(state.error.is_some());
+        assert_eq!(state.feed.len(), 1);
+    }
+
+    #[test]
+    fn undo_across_a_mako_restart_does_not_lend_old_ids_to_new_notifications() {
+        let mut state = State::default();
+        let _ = state.update(Event::Snapshot(mako(Vec::new(), vec![note(1, "a", "x")])));
+        let _ = state.update(Event::Clear);
+        let restarted = Arc::new(Snapshot {
+            owner: "bus/:1.99".into(),
+            ..(*mako(vec![note(1, "b", "new")], Vec::new())).clone()
+        });
+        let _ = state.update(Event::Snapshot(restarted.clone()));
+        let _ = state.update(Event::Undo);
+        let _ = state.update(Event::Snapshot(restarted));
+        assert_eq!(state.feed.len(), 2);
+        assert!(
+            state
+                .feed
+                .iter()
+                .any(|entry| entry.note.summary == "x" && entry.mako.is_none())
+        );
     }
 
     #[test]
@@ -2186,6 +2413,7 @@ mod tests {
 
     #[test]
     fn opening_prefers_mako_then_the_app_then_its_window() {
+        let shot = note;
         let open = ("app.open-notification::0a05", "Open conversation");
         let note = cagents(&[open, ("default", "")]);
         let app = Step::AppAction {
@@ -2215,7 +2443,7 @@ mod tests {
         // A screenshot with no app behind it opens the capture.
         let capture = Notification {
             image_path: Some("/tmp/shot.png".into()),
-            ..super::tests::note(1, "niri", "Screenshot captured")
+            ..shot(1, "niri", "Screenshot captured")
         };
         assert_eq!(
             plan(&capture, None, None),
@@ -2235,9 +2463,16 @@ mod tests {
             })
         );
         assert_eq!(app_action(&note.source, "default"), None);
-        assert_eq!(app_action(&note.source, "app.count(42)"), None, "GVariant text");
+        assert_eq!(
+            app_action(&note.source, "app.count(42)"),
+            None,
+            "GVariant text"
+        );
         assert_eq!(app_action(&source("x"), "app.quit"), None, "no bus name");
-        assert_eq!(object_path("org.gnome.Nautilus-Dev"), "/org/gnome/Nautilus_Dev");
+        assert_eq!(
+            object_path("org.gnome.Nautilus-Dev"),
+            "/org/gnome/Nautilus_Dev"
+        );
     }
 
     #[test]
@@ -2283,7 +2518,10 @@ mod tests {
     #[test]
     fn do_not_disturb_keeps_every_other_mode() {
         let modes = vec!["default".to_owned(), "work".to_owned()];
-        assert_eq!(modes_with_dnd(&modes, true), ["default", "work", "do-not-disturb"]);
+        assert_eq!(
+            modes_with_dnd(&modes, true),
+            ["default", "work", "do-not-disturb"]
+        );
         let on = modes_with_dnd(&modes, true);
         assert_eq!(modes_with_dnd(&on, false), ["default", "work"]);
         assert_eq!(modes_with_dnd(&[], false), ["default"]);
@@ -2294,12 +2532,24 @@ mod tests {
         let mut state = State::default();
         let _ = state.update(Event::Snapshot(snapshot(Vec::new(), false)));
         let _ = state.update(Event::Silence(Silence::Hour));
-        assert!(matches!(state.timed, Some(Timed { confirmed: false, .. })));
+        assert!(matches!(
+            state.timed,
+            Some(Timed {
+                confirmed: false,
+                ..
+            })
+        ));
         // A read from before mako took the mode.
         let _ = state.update(Event::Snapshot(snapshot(Vec::new(), false)));
         assert!(state.timed.is_some());
         let _ = state.update(Event::Snapshot(snapshot(Vec::new(), true)));
-        assert!(matches!(state.timed, Some(Timed { confirmed: true, .. })));
+        assert!(matches!(
+            state.timed,
+            Some(Timed {
+                confirmed: true,
+                ..
+            })
+        ));
         // `makoctl mode -r do-not-disturb`, or mako restarting.
         let _ = state.update(Event::Snapshot(snapshot(Vec::new(), false)));
         assert!(state.timed.is_none());
@@ -2365,12 +2615,6 @@ mod tests {
         }
     }
 
-    use cosmic::widget;
-    use std::collections::HashMap;
-    use std::path::{Path, PathBuf};
-    use std::sync::{Arc, atomic::AtomicBool};
-
-
     #[test]
     fn local_image_path_accepts_paths_and_file_uris_only() {
         assert_eq!(
@@ -2397,19 +2641,10 @@ mod tests {
         let image = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cover.png");
         let mut cache = ImageCache::default();
         cache
-            .refresh(
-                vec![image.clone()],
-                Arc::new(AtomicBool::new(false)),
-            )
+            .refresh(vec![image.clone()], Arc::new(AtomicBool::new(false)))
             .await;
 
-        let handle = cache
-            .entries
-            .get(&image)
-            .unwrap()
-            .handle
-            .clone()
-            .unwrap();
+        let handle = cache.entries.get(&image).unwrap().handle.clone().unwrap();
         let widget::image::Handle::Rgba { width, height, .. } = &handle else {
             panic!("thumbnail was not decoded to RGBA");
         };
@@ -2417,10 +2652,7 @@ mod tests {
         assert!(*height <= IMAGE_HEIGHT);
 
         cache
-            .refresh(
-                vec![image.clone()],
-                Arc::new(AtomicBool::new(false)),
-            )
+            .refresh(vec![image.clone()], Arc::new(AtomicBool::new(false)))
             .await;
         assert_eq!(
             cache.entries.get(&image).unwrap().handle.as_ref(),

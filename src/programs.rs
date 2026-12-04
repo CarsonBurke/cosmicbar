@@ -219,6 +219,18 @@ fn leaf(program: &str) -> &str {
     program.rsplit('/').next().unwrap_or(program)
 }
 
+/// The command that starts the app behind a desktop entry file. Its `Exec`
+/// line is not the bar's to reimplement: `gio launch` (glib) and `gtk-launch`
+/// (gtk) already handle field codes, `TryExec`, `Terminal=true` and startup
+/// notification. `None` with neither installed.
+pub fn launch_entry(entry: &Path) -> Option<Vec<std::ffi::OsString>> {
+    if installed("gio") {
+        return Some(vec!["gio".into(), "launch".into(), entry.into()]);
+    }
+    let id = entry.file_stem()?;
+    installed("gtk-launch").then(|| vec!["gtk-launch".into(), id.to_owned()])
+}
+
 /// Start `argv` detached: own process group, no stdio, reaped in the background
 /// so the bar neither blocks on it nor leaves a zombie behind. Must run on the
 /// executor's runtime, which `tokio::process` needs.

@@ -1059,7 +1059,7 @@ fn desktop_entry_icon(app_id: &str, names: &[String]) -> Option<PathBuf> {
             .find_map(|name| crate::desktop::value(&dir.join(format!("{name}.desktop")), "Icon"))
             .or_else(|| {
                 crate::desktop::claiming(&dir, app_id)
-                    .and_then(|entry| crate::desktop::value(&entry, "Icon"))
+                    .find_map(|entry| crate::desktop::value(&entry, "Icon"))
             })
     })?;
     match icon.starts_with('/') {

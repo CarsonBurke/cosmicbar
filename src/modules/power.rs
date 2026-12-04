@@ -915,7 +915,7 @@ async fn lock_session() -> anyhow::Result<()> {
         anyhow::bail!("session locked, but no locker is listening and none is installed");
     };
     log::info!("no lock handler answered LockSession; starting {locker}");
-    spawn_detached(locker, &[])
+    crate::programs::spawn_detached(&[locker])
 }
 
 /// First match for `binary` in `PATH`, or `None`.
@@ -925,24 +925,6 @@ fn which(binary: &str) -> Option<std::path::PathBuf> {
             .map(|directory| directory.join(binary))
             .find(|candidate| candidate.is_file())
     })
-}
-
-/// Start a program in its own process group with no stdio, then reap it in the
-/// background so the bar never collects a zombie and never waits on a child.
-fn spawn_detached(program: &str, args: &[&str]) -> anyhow::Result<()> {
-    let child = tokio::process::Command::new(program)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .process_group(0)
-        .kill_on_drop(false)
-        .spawn()?;
-    tokio::spawn(async move {
-        let mut child = child;
-        let _ = child.wait().await;
-    });
-    Ok(())
 }
 
 #[zbus::proxy(

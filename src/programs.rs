@@ -219,6 +219,30 @@ fn leaf(program: &str) -> &str {
     program.rsplit('/').next().unwrap_or(program)
 }
 
+/// Start `argv` detached: own process group, no stdio, reaped in the background
+/// so the bar neither blocks on it nor leaves a zombie behind. Must run on the
+/// executor's runtime, which `tokio::process` needs.
+pub fn spawn_detached(argv: &[impl AsRef<std::ffi::OsStr>]) -> anyhow::Result<()> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("empty command"))?;
+    let program = program.as_ref();
+    let child = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .kill_on_drop(false)
+        .spawn()
+        .map_err(|error| anyhow::anyhow!("{}: {error}", program.to_string_lossy()))?;
+    tokio::spawn(async move {
+        let mut child = child;
+        let _ = child.wait().await;
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -527,56 +527,68 @@ impl State {
         let dnd = snapshot.dnd();
 
         // The popup hangs under the bell glyph, so the header owes the count it
-        // is listing and whether mako is holding them back - and the way to
-        // hold them back, since that is the verb that applies to all of them.
-        let heading = popup::lines()
-            .push(
-                popup::title(format!("{waiting} waiting"), ctx).class(cosmic::theme::Text::Color(
-                    if waiting == 0 || dnd {
-                        palette.muted()
-                    } else if snapshot.critical() {
-                        palette.red
-                    } else {
-                        palette.accent()
-                    },
-                )),
-            )
-            .push(popup::detail(
-                match (dnd, self.timed) {
-                    (true, Some(timed)) => {
-                        Cow::Owned(format!("do not disturb · until {}", clock(timed.until_ms)))
-                    }
-                    (true, None) => Cow::Borrowed("do not disturb"),
-                    // The state, as the two lines above say theirs; the chips
-                    // beside it are the ways to turn it on.
-                    (false, _) => Cow::Borrowed("do not disturb · off"),
-                },
-                ctx,
-            ));
-        let silence: Vec<Element<'_, Message>> = match dnd {
-            true => vec![popup::chip(
-                "allow",
-                Chip::Plain,
-                ctx,
-                Some(event_message(Event::Silence(Silence::Off))),
-            )],
-            false => [
-                (Silence::Hour, "1h"),
-                (Silence::Morning, MORNING_LABEL),
-                (Silence::On, "on"),
-            ]
-            .into_iter()
-            .map(|(silence, label)| {
-                popup::chip(
-                    label,
-                    Chip::Plain,
-                    ctx,
-                    Some(event_message(Event::Silence(silence))),
-                )
-            })
-            .collect(),
+        // is listing and whether mako is holding them back, with the glyph
+        // the bar cell has for the same state: lit while something waits,
+        // muted while nothing does or mako is holding it back.
+        let (glyph, tint) = match (dnd, waiting) {
+            (true, 0) => (BELL_DND_IDLE, palette.muted()),
+            (true, _) => (BELL_DND_WAITING, palette.muted()),
+            (false, 0) => (BELL_IDLE, palette.muted()),
+            (false, _) if snapshot.critical() => (BELL_WAITING, palette.red),
+            (false, _) => (BELL_WAITING, palette.accent()),
         };
-        let mut card = Card::new().block(popup::split(heading, silence));
+        let count = match waiting {
+            0 => Cow::Borrowed("nothing waiting"),
+            1 => Cow::Borrowed("1 waiting"),
+            waiting => Cow::Owned(format!("{waiting} waiting")),
+        };
+        let state = match (dnd, self.timed) {
+            (true, Some(timed)) => format!("{count} · silenced until {}", clock(timed.until_ms)),
+            (true, None) => format!("{count} · silenced"),
+            (false, _) => count.into_owned(),
+        };
+        let mut card =
+            Card::new().block(popup::header(glyph, Some(tint), "Notifications", state, [], ctx));
+
+        // Do not disturb is a setting, so it is drawn as one: its name and
+        // state on the left, a switch on the right, and while it is off the
+        // two ways to turn it on for a while beside the switch.
+        // The chips come and go as a group in a row of their own, so the
+        // switch keeps its place in the header's children - and with it the
+        // keyboard focus that just pressed it.
+        let lasting = popup::actions(match dnd {
+            true => Vec::new(),
+            false => [(Silence::Hour, "1 h"), (Silence::Morning, MORNING_LABEL)]
+                .into_iter()
+                .map(|(silence, label)| {
+                    popup::chip(
+                        label,
+                        Chip::Plain,
+                        ctx,
+                        Some(event_message(Event::Silence(silence))),
+                    )
+                })
+                .collect(),
+        });
+        let switch = crate::toggle::toggle(
+            dnd,
+            Some(event_message(Event::Silence(match dnd {
+                true => Silence::Off,
+                false => Silence::On,
+            }))),
+            palette,
+        );
+        let dnd_state = match (dnd, self.timed) {
+            (true, Some(timed)) => Cow::Owned(format!("until {}", clock(timed.until_ms))),
+            (true, None) => Cow::Borrowed("until turned off"),
+            (false, _) => Cow::Borrowed("off"),
+        };
+        card = card.block(popup::split(
+            popup::lines()
+                .push(popup::item("Do not disturb", ctx))
+                .push(popup::detail(dnd_state, ctx)),
+            [lasting.into(), switch.into()],
+        ));
 
         let history: Vec<&Notification> = snapshot.history.iter().take(HISTORY_LIMIT).collect();
         if waiting > 0 || !history.is_empty() {
@@ -601,8 +613,11 @@ impl State {
                 for notification in &history {
                     list = list.push(popup::split(
                         popup::one_line(popup::detail(notification.recap(), ctx)),
-                        self.ago(notification.id, ctx)
-                            .map(|ago| popup::detail(ago, ctx).into()),
+                        self.ago(notification.id, ctx).map(|ago| {
+                            popup::detail(ago, ctx)
+                                .class(cosmic::theme::Text::Color(palette.faint()))
+                                .into()
+                        }),
                     ));
                 }
             }
@@ -617,39 +632,43 @@ impl State {
             .collect::<Vec<_>>()
             .join(", ");
         // Armed, the footer is the confirmation: it replaces the chip that
-        // armed it, in place. Nothing is left to arm once the list is empty.
-        let footer: Element<'_, Message> = if self.clear.is_armed(&()) && waiting > 0 {
-            popup::confirm(
-                match waiting {
-                    1 => "Dismiss 1 notification?".to_owned(),
-                    waiting => format!("Dismiss {waiting} notifications?"),
-                },
-                "dismiss all",
-                event_message(Event::ClearAll),
-                event_message(Event::CancelClear),
-            )
-            .detail("mako keeps them in its history; restore brings back the latest.")
-            .view(ctx)
-        } else {
-            popup::split(
-                popup::detail(
-                    if modes.is_empty() {
-                        "mode: default".to_owned()
-                    } else {
-                        format!("mode: {modes}")
+        // armed it, in place. With nothing waiting there is nothing to
+        // dismiss, and a mode other than the default is the only thing left
+        // worth a line, so the footer is only there when it has one of the two.
+        let mode = (!modes.is_empty()).then(|| popup::detail(format!("mode: {modes}"), ctx));
+        let footer: Option<Element<'_, Message>> = if self.clear.is_armed(&()) && waiting > 0 {
+            Some(
+                popup::confirm(
+                    match waiting {
+                        1 => "Dismiss 1 notification?".to_owned(),
+                        waiting => format!("Dismiss {waiting} notifications?"),
                     },
-                    ctx,
-                ),
-                [popup::chip(
                     "dismiss all",
-                    Chip::Danger,
-                    ctx,
-                    (waiting > 0).then(|| event_message(Event::ClearAll)),
-                )],
+                    event_message(Event::ClearAll),
+                    event_message(Event::CancelClear),
+                )
+                .detail("mako keeps them in its history; restore brings back the latest.")
+                .view(ctx),
             )
-            .into()
+        } else if waiting > 0 || mode.is_some() {
+            Some(
+                popup::split(
+                    mode.map_or_else(|| widget::Space::new().into(), Element::from),
+                    (waiting > 0).then(|| {
+                        popup::chip(
+                            "dismiss all",
+                            Chip::Danger,
+                            ctx,
+                            Some(event_message(Event::ClearAll)),
+                        )
+                    }),
+                )
+                .into(),
+            )
+        } else {
+            None
         };
-        card = card.block(footer);
+        card = card.maybe(footer);
 
         Some(
             card.maybe(self.error.as_ref().map(|error| {
@@ -815,7 +834,7 @@ impl State {
             .collect();
         actions.push(popup::icon_chip(
             DISMISS,
-            Chip::Danger,
+            Chip::Remove,
             ctx,
             Some(event_message(Event::Dismiss(notification.id))),
         ));

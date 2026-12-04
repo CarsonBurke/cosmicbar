@@ -919,6 +919,41 @@ async fn request(action: Action) -> Result<(), String> {
     .map_err(|error| format!("{error:#}"))
 }
 
+/// Focus the window of an app that was focused last, the one its user was
+/// most recently in, matching any of `app_ids` without regard to case.
+/// `Ok(false)` when the app has no window open.
+pub async fn focus_app(app_ids: Vec<String>) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let mut socket = Socket::connect().context("connecting to $NIRI_SOCKET")?;
+        let windows = match socket.send(Request::Windows).context("listing windows")? {
+            Ok(niri_ipc::Response::Windows(windows)) => windows,
+            Ok(other) => anyhow::bail!("niri answered a window list with {other:?}"),
+            Err(message) => anyhow::bail!("niri refused to list windows: {message}"),
+        };
+        let Some(window) = windows
+            .into_iter()
+            .filter(|window| {
+                window.app_id.as_deref().is_some_and(|app_id| {
+                    app_ids.iter().any(|want| want.eq_ignore_ascii_case(app_id))
+                })
+            })
+            .max_by_key(|window| window.focus_timestamp.map(|at| (at.secs, at.nanos)))
+        else {
+            return Ok(false);
+        };
+        // One request per connection, as `request` makes them.
+        Socket::connect()
+            .context("connecting to $NIRI_SOCKET")?
+            .send(Request::Action(Action::FocusWindow { id: window.id }))
+            .context("sending action")?
+            .map_err(|message| anyhow!("niri refused the action: {message}"))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| format!("{error:#}"))
+}
+
 /// `+N`, for the windows a strip had no room for. Shared and built once,
 /// because a frame happens on every message and these never change.
 pub fn more(hidden: usize) -> std::borrow::Cow<'static, str> {
